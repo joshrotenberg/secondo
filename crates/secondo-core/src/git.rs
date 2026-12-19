@@ -1437,11 +1437,15 @@ pub fn copy_ignored(start: &DelegateStart, paths: &[PathBuf]) -> (Vec<PathBuf>, 
 
 /// The destination must not exist, and every existing directory on the way
 /// to it must be a real directory, not a symlink: secondo copies outside
-/// any sandbox.
+/// any sandbox. Each existing directory must also have exactly the name
+/// given: on a filesystem that ignores case or Unicode form, `SRC` finds
+/// `src`, and a copy there lands at a path git sees as `src/...`, which
+/// the ignore rule for `SRC/` does not cover, so it would be committed.
 fn safe_destination(worktree: &Path, rel: &Path) -> Result<(), String> {
     let mut at = worktree.to_path_buf();
     let parts: Vec<_> = rel.components().collect();
     for (i, part) in parts.iter().enumerate() {
+        let parent = at.clone();
         at.push(part);
         match std::fs::symlink_metadata(&at) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1455,7 +1459,19 @@ fn safe_destination(worktree: &Path, rel: &Path) -> Result<(), String> {
                     at.display()
                 ));
             }
-            Ok(_) => {}
+            Ok(_) => {
+                let name = part.as_os_str();
+                let exact = std::fs::read_dir(&parent)
+                    .map_err(|e| e.to_string())?
+                    .filter_map(Result::ok)
+                    .any(|e| e.file_name() == name);
+                if !exact {
+                    return Err(format!(
+                        "`{}` in the worktree is a directory with a name that differs in case or Unicode form",
+                        at.display()
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -1614,6 +1630,21 @@ mod tests {
         run(dir.path(), &["add", "a.txt"]);
         run(dir.path(), &["commit", "-q", "-m", "first"]);
         dir
+    }
+
+    #[test]
+    fn copy_destination_must_match_existing_directory_names_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        assert!(super::safe_destination(dir.path(), Path::new("src/secret.env")).is_ok());
+        let found = super::safe_destination(dir.path(), Path::new("SRC/secret.env"));
+        if dir.path().join("SRC").exists() {
+            // A case-insensitive filesystem finds `src` for `SRC`.
+            let err = found.unwrap_err();
+            assert!(err.contains("differs in case"), "{err}");
+        } else {
+            assert!(found.is_ok());
+        }
     }
 
     #[cfg(unix)]
