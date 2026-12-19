@@ -55,6 +55,9 @@ fn claude_write_settings(protect: &[PathBuf], write_root: Option<&Path>) -> Stri
         "enabled": true,
         "autoAllowBashIfSandboxed": true,
         "allowUnsandboxedCommands": false,
+        // Without it Claude Code runs Bash unsandboxed when the sandbox's
+        // dependencies (bubblewrap, socat on Linux) are missing.
+        "failIfUnavailable": true,
     });
     let mut filesystem = serde_json::Map::new();
     if let Some(root) = write_root {
@@ -1577,6 +1580,7 @@ fn write_modes_open_exactly_the_sandbox_asked_for() {
     if CLAUDE_SANDBOX_AVAILABLE {
         let settings = &args[args.iter().position(|a| a == "--settings").unwrap() + 1];
         let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
+        assert_eq!(settings["sandbox"]["failIfUnavailable"], true, "{settings}");
         assert_eq!(
             settings["sandbox"]["filesystem"]["denyWrite"],
             serde_json::json!(["/repo/.git/refs"]),
