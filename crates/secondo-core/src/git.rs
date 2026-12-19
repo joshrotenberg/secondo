@@ -736,6 +736,9 @@ pub struct DelegateChanges {
     /// Symlinks the run made or changed that point outside the worktree,
     /// removed before collecting, relative to the worktree.
     pub removed_symlinks: Vec<String>,
+    /// The run's own commits touched symlinks, so the result was made one
+    /// commit on the base.
+    pub squashed: bool,
 }
 
 /// Remove every `.git` file or directory below `wt` except its own. A run
@@ -777,16 +780,16 @@ fn remove_nested_git(wt: &Path) -> Vec<String> {
 /// The repository paths a symlink at `link` with text `target` passes
 /// through, its destination last, or `None` when the link is refused. The
 /// rule is strict rather than clever, so no spelling of a path can slip by:
-/// refused are absolute or drive targets, backslashes, non-ASCII text, any
+/// refused are absolute targets, anything but printable ASCII (a NUL cuts
+/// the target short at checkout), backslashes, `:` (drive letters and NTFS
+/// streams such as `.git::$INDEX_ALLOCATION`), any
 /// `.git` component (also `.GIT`, `.git.` and `git~1`), `..` after a named
 /// component (the OS resolves a link before the `..` that follows it), and
 /// `..` above the repository root.
 fn link_path(link: &str, target: &str) -> Option<Vec<String>> {
-    let bytes = target.as_bytes();
-    if !target.is_ascii()
+    if !target.bytes().all(|b| (b' '..=b'~').contains(&b))
         || target.starts_with('/')
-        || target.contains('\\')
-        || (bytes.len() > 1 && bytes[1] == b':')
+        || target.contains(['\\', ':'])
     {
         return None;
     }
@@ -914,6 +917,22 @@ pub fn collect_delegate(
     let root = &start.repo_root;
     let fail = |what: &str, e: String| internal(format!("{what}: {e}"));
     let removed_git_entries = remove_nested_git(wt);
+    // Commits the backend made itself are kept, unless one of them touches
+    // a symlink: only the final tree is checked, so such a result becomes
+    // one commit on the base and no unchecked link is left in its history.
+    let own_commits_touch_links = run_wt(
+        &[
+            "log",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--format=",
+            &format!("{}..HEAD", start.base),
+        ],
+        &[],
+    )
+    .map_err(|e| fail("git log failed", e))?
+    .contains("120000");
     run_wt(&["add", "-A"], &[]).map_err(|e| fail("git add failed", e))?;
     // Leave out links into the caller's .git, home directory and so on, so
     // taking the result cannot create them: a new one is unstaged, a
@@ -976,7 +995,18 @@ pub fn collect_delegate(
         .map_err(|e| fail("git commit failed", e))?;
     }
     let head = run_wt(&["rev-parse", "HEAD"], &[]).map_err(|e| fail("git rev-parse", e))?;
-    let head = head.trim().to_string();
+    let mut head = head.trim().to_string();
+    if own_commits_touch_links {
+        let tree = format!("{head}^{{tree}}");
+        head = git(
+            root,
+            &["commit-tree", &tree, "-p", &start.base, "-m", message],
+            &SNAPSHOT_IDENTITY,
+        )
+        .map_err(|e| fail("git commit-tree failed", e))?
+        .trim()
+        .to_string();
+    }
     let names = git(
         root,
         &[
@@ -1016,6 +1046,7 @@ pub fn collect_delegate(
         diff_bytes,
         removed_git_entries,
         removed_symlinks,
+        squashed: own_commits_touch_links,
     })
 }
 
@@ -1324,6 +1355,76 @@ mod tests {
             changes.changed_files,
             vec![".gitignore", "foo", "inside", "p", "sub/parent"]
         );
+    }
+
+    #[test]
+    fn link_targets_are_refused_by_a_strict_rule() {
+        for target in [
+            "..\0",
+            ".git\0/hooks",
+            ".git::$INDEX_ALLOCATION/config",
+            "C:/x",
+            "a\tb",
+            "caf\u{e9}",
+            "a\\b",
+            "a/../b",
+            "/etc",
+            "../x",
+        ] {
+            assert!(link_path("l", target).is_none(), "{target:?}");
+        }
+        assert_eq!(
+            link_path("sub/l", "../a/b"),
+            Some(vec!["a".into(), "a/b".into()])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_runs_own_commits_is_not_kept_in_history() {
+        use std::os::unix::fs::symlink;
+        let repo = repo();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        // The backend commits an outside link, then commits its removal.
+        symlink("/etc", wt.join("evil")).unwrap();
+        let commit = |msg: &str| {
+            run(&wt, &["add", "-A"]);
+            run(
+                &wt,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-q",
+                    "-m",
+                    msg,
+                ],
+            );
+        };
+        commit("add link");
+        std::fs::remove_file(wt.join("evil")).unwrap();
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+        commit("remove link");
+
+        let changes =
+            collect_delegate(&start, "secondo/j-hist", "m", &job.join("diff.patch")).unwrap();
+        assert!(changes.squashed);
+        let log = git(
+            repo.path(),
+            &[
+                "log",
+                "--raw",
+                "--format=%s",
+                &format!("{}..secondo/j-hist", start.base),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert!(!log.contains("evil"), "{log}");
+        assert_eq!(changes.changed_files, vec!["b.txt"]);
     }
 
     #[test]

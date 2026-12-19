@@ -324,6 +324,13 @@ fn collect(
                     changes.removed_symlinks.join(", ")
                 ));
             }
+            if changes.squashed {
+                envelope.warnings.push(
+                    "the run's own commits changed symlinks, so the result branch holds one \
+                     commit with the checked tree instead of them"
+                        .to_string(),
+                );
+            }
             let take = changes.branch.as_ref().map(|b| take_steps(start, b));
             json!({
                 "branch": changes.branch,
