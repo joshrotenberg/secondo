@@ -2440,3 +2440,29 @@ async fn delegate_copies_ignored_paths_into_the_worktree() {
     );
     server.close().await;
 }
+
+#[tokio::test]
+async fn a_timed_out_delegate_still_lists_its_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let started = CODEX_FIXTURE
+        .lines()
+        .find(|l| l.contains("item.started"))
+        .unwrap();
+    let codex = format!("#version codex-cli 0.177.4\n{started}\n#hang\n");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (envelope, _, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "t", "workspace": work, "timeout_seconds": 2, "wait_seconds": 30}),
+        )
+        .await;
+    assert_eq!(envelope["error"]["code"], "job_timeout", "{envelope}");
+    let commands = &envelope["result"]["commands"];
+    assert_eq!(
+        commands[0]["command"], "/bin/zsh -lc 'cat notes.txt'",
+        "{envelope}"
+    );
+    assert_eq!(commands[0]["status"], "unknown", "{envelope}");
+    server.close().await;
+}

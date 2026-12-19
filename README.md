@@ -252,12 +252,15 @@ When the job ends, secondo commits what is left in the worktree to the branch
 from a job that failed or timed out is collected the same way.
 
 The result also lists the shell commands the backend ran: `commands` (the
-first 100, each with `command`, `exit_code` and `status`), `commands_total`
-and `commands_resource`, which has them all. They come from the CLI's event
-log: Claude Code `Bash` tool calls, whose exit code is 0 on success and
-read from the tool's "Exit code N" message on failure, and Codex
-`command_execution` items. A command still running when the job stopped
-has status `unknown`.
+first 100, each with `command` cut to 300 characters, `exit_code` and
+`status`), `commands_total` and `commands_resource`, which has them all
+(up to 2,000, each up to 2,000 characters; a cut one has `truncated`). They
+come from the CLI's event log: Claude Code `Bash` tool calls and Codex
+`command_execution` items. Claude Code reports an exit code only for a
+failed command, read from its "Exit code N" message. `status` is
+`completed`, `failed`, `declined` (refused before it ran), `background`
+(started in the background; its outcome is not in the log) or `unknown`
+(still running when the job stopped).
 
 When a server starts, it removes worktree directories that jobs left behind
 (a killed server, say) an hour after the job ended, and deletes the `secondo/<job-id>` branches of

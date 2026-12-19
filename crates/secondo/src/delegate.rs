@@ -330,11 +330,20 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
 /// Commands listed in the result; the resource has all of them.
 const RESULT_COMMANDS: usize = 100;
 
+/// Characters of each command line in the result.
+const RESULT_COMMAND_CHARS: usize = 300;
+
 /// Read the commands from the job log, write them all to `commands.json`,
 /// and add the first ones to the result.
 fn record_commands(backend: BackendKind, job_dir: &Path, job_id: &str, envelope: &mut Envelope) {
-    let log = std::fs::read_to_string(job_dir.join("log.jsonl")).unwrap_or_default();
-    let all = secondo_backends::commands::commands(backend, log.lines());
+    use std::io::BufRead;
+    let all = match std::fs::File::open(job_dir.join("log.jsonl")) {
+        Ok(f) => secondo_backends::commands::commands(
+            backend,
+            std::io::BufReader::new(f).lines().map_while(Result::ok),
+        ),
+        Err(_) => Vec::new(),
+    };
     let text = serde_json::to_string_pretty(&all).unwrap_or_else(|_| "[]".to_string());
     let written = std::fs::write(job_dir.join("commands.json"), text).is_ok();
     let result = envelope.result.get_or_insert_with(|| json!({}));
@@ -342,10 +351,17 @@ fn record_commands(backend: BackendKind, job_dir: &Path, job_id: &str, envelope:
         *result = json!({ "answer": result.clone() });
     }
     if let Some(obj) = result.as_object_mut() {
-        obj.insert(
-            "commands".to_string(),
-            json!(all.iter().take(RESULT_COMMANDS).collect::<Vec<_>>()),
-        );
+        // Short command lines in the result; the resource has them whole.
+        let shown: Vec<_> = all
+            .iter()
+            .take(RESULT_COMMANDS)
+            .cloned()
+            .map(|mut c| {
+                c.shorten(RESULT_COMMAND_CHARS);
+                c
+            })
+            .collect();
+        obj.insert("commands".to_string(), json!(shown));
         obj.insert("commands_total".to_string(), json!(all.len()));
         if written {
             obj.insert(
