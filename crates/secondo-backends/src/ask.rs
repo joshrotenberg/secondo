@@ -145,9 +145,11 @@ fn claude_write(
 }
 
 /// Give a Codex job write access: `-s` for `exec`, `-c sandbox_mode=` for
-/// `exec resume`.
+/// `exec resume`. New options go before the last `tail` arguments (`-`,
+/// and the thread ID when resuming).
 fn codex_write(
     args: &mut Vec<String>,
+    tail: usize,
     write: Write,
     write_root: Option<&Path>,
     tmp_dir: Option<&Path>,
@@ -160,12 +162,12 @@ fn codex_write(
     if write == Write::Workspace {
         // `/tmp` and `$TMPDIR` hold other repositories and sessions; the
         // run gets its own temporary directory instead.
-        args.extend([
+        let mut options = vec![
             "-c".to_string(),
             "sandbox_workspace_write.exclude_slash_tmp=true".to_string(),
             "-c".to_string(),
             "sandbox_workspace_write.exclude_tmpdir_env_var=true".to_string(),
-        ]);
+        ];
         let roots: Vec<serde_json::Value> = write_root
             .into_iter()
             .chain(tmp_dir)
@@ -173,7 +175,7 @@ fn codex_write(
             .collect();
         if !roots.is_empty() {
             // A TOML array of strings; JSON string escaping is valid TOML.
-            args.extend([
+            options.extend([
                 "-c".to_string(),
                 format!(
                     "sandbox_workspace_write.writable_roots={}",
@@ -181,6 +183,8 @@ fn codex_write(
                 ),
             ]);
         }
+        let at = args.len().saturating_sub(tail);
+        args.splice(at..at, options);
     }
     for i in 0..args.len().saturating_sub(1) {
         if args[i] == "-s" {
@@ -707,6 +711,7 @@ pub(crate) fn codex_job(req: AskRequest) -> AskJob {
     } else {
         codex_write(
             &mut args,
+            tail,
             req.write,
             req.write_root.as_deref(),
             req.tmp_dir.as_deref(),
@@ -1920,7 +1925,15 @@ fn write_modes_open_exactly_the_sandbox_asked_for() {
     // Writes leave out /tmp and $TMPDIR; the run gets its own TMPDIR.
     let mut tmp = req(BackendKind::Codex, Write::Workspace, None);
     tmp.tmp_dir = Some(PathBuf::from("/job/tmp"));
+    tmp.extra_args = vec!["--oss".to_string()];
     let job = ask_job(tmp);
+    // Every option stays before the trailing `-`, each `-c` next to its value.
+    assert_eq!(job.spec.args.last().map(String::as_str), Some("-"));
+    for w in job.spec.args.windows(2) {
+        if w[0] == "-c" {
+            assert!(w[1].contains('='), "{:?}", job.spec.args);
+        }
+    }
     let args = job.spec.args.join(" ");
     assert!(
         args.contains("sandbox_workspace_write.exclude_slash_tmp=true"),

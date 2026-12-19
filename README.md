@@ -221,7 +221,9 @@ Writes are limited to the worktree. When `workspace` is a subdirectory of
 the repository, the agent runs in the worktree's copy of it and may still
 write anywhere in the worktree. Codex runs with `workspace-write`, with
 `/tmp` and `$TMPDIR` taken out of its writable roots; the job gets its own
-`TMPDIR` in the job directory.
+`TMPDIR` in the job directory, removed when the job ends. The job's
+writable roots are set to the worktree and that directory, so
+`writable_roots` from your own Codex config do not apply to it.
 Claude Code runs with `acceptEdits` and file edits allowed only under the
 worktree (`Edit(./**)`), and Bash runs inside Claude Code's
 sandbox (with `failIfUnavailable`, so on Linux without bubblewrap or

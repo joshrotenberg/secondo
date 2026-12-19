@@ -492,8 +492,10 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     }) as secondo_core::AfterRun;
     let (root, wt) = (start.repo_root.clone(), start.worktree.clone());
     let finish_claim = claimed.clone();
+    let finish_tmp = dir.join("tmp");
     let on_finish = Box::new(move || {
         git::remove_worktree(&root, &wt);
+        let _ = std::fs::remove_dir_all(&finish_tmp);
         release(&finish_claim);
     }) as secondo_core::OnFinish;
     let info = sup.start(JobRequest {
