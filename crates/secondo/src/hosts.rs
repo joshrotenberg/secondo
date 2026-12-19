@@ -1,0 +1,302 @@
+//! `secondo doctor` checks of the state directory and the host plugins,
+//! read from files only: no CLI is started.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+/// The plugin name in both hosts' marketplaces.
+const PLUGIN: &str = "secondo@secondo";
+
+/// Codex's names for the hook events secondo's plugin registers.
+pub const CODEX_HOOK_EVENTS: [&str; 4] = [
+    "session_start",
+    "session_end",
+    "user_prompt_submit",
+    "post_tool_use",
+];
+
+/// Seconds a Codex tool call needs beyond `wait_seconds` to return.
+const TIMEOUT_MARGIN: u64 = 30;
+
+/// The state directory: where it is and whether secondo can write there.
+/// Returns the report and whether it is usable.
+pub fn render_state(dir: Option<&Path>) -> (String, bool) {
+    let mut out = String::from("state:\n");
+    let Some(dir) = dir else {
+        let _ = writeln!(
+            out,
+            "  problem: no state directory (set SECONDO_STATE_DIR or HOME)"
+        );
+        return (out, false);
+    };
+    let _ = writeln!(out, "  directory: {}", dir.display());
+    if !dir.exists() {
+        // Created on the first paid call; check the nearest parent instead.
+        let parent = dir.ancestors().find(|p| p.exists());
+        let ok = parent.is_some_and(writable);
+        if ok {
+            let _ = writeln!(out, "  not created yet; it will be on the first job");
+        } else {
+            let _ = writeln!(out, "  problem: cannot be created");
+        }
+        return (out, ok);
+    }
+    if !writable(dir) {
+        let _ = writeln!(out, "  problem: not writable");
+        return (out, false);
+    }
+    let db = dir.join("state.db");
+    let _ = writeln!(
+        out,
+        "  database: {}{}",
+        db.display(),
+        if db.exists() { "" } else { " (none yet)" }
+    );
+    (out, true)
+}
+
+fn writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".secondo-doctor-{}", std::process::id()));
+    let ok = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
+}
+
+/// Claude Code: is the plugin installed and not turned off.
+pub fn render_claude(claude_dir: Option<&Path>) -> String {
+    let mut out = String::from("claude plugin:\n");
+    let Some(dir) = claude_dir else {
+        let _ = writeln!(out, "  unknown (no home directory)");
+        return out;
+    };
+    let installed = read_json(&dir.join("plugins").join("installed_plugins.json"));
+    let entry = installed.as_ref().and_then(|v| {
+        v.pointer("/plugins")?
+            .get(PLUGIN)?
+            .as_array()?
+            .first()
+            .cloned()
+    });
+    let Some(entry) = entry else {
+        let _ = writeln!(
+            out,
+            "  not installed (optional): `secondo plugin install --host claude`"
+        );
+        return out;
+    };
+    let version = entry
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown version");
+    let disabled = read_json(&dir.join("settings.json"))
+        .and_then(|s| s.pointer("/enabledPlugins")?.get(PLUGIN)?.as_bool())
+        == Some(false);
+    if disabled {
+        let _ = writeln!(
+            out,
+            "  installed ({version}) but turned off in settings.json enabledPlugins"
+        );
+    } else {
+        let _ = writeln!(out, "  installed ({version})");
+    }
+    out
+}
+
+/// Codex: plugin enabled, hooks trusted, tool approval and timeout.
+/// `longest_wait` is the longest `wait_seconds` the config gives any verb.
+pub fn render_codex(codex_home: Option<&Path>, longest_wait: u64) -> String {
+    let mut out = String::from("codex plugin:\n");
+    let Some(home) = codex_home else {
+        let _ = writeln!(out, "  unknown (no home directory)");
+        return out;
+    };
+    let config: Option<toml::Table> = std::fs::read_to_string(home.join("config.toml"))
+        .ok()
+        .and_then(|t| toml::from_str(&t).ok());
+    let enabled = config
+        .as_ref()
+        .and_then(|c| c.get("plugins")?.get(PLUGIN)?.get("enabled")?.as_bool());
+    match enabled {
+        None => {
+            let _ = writeln!(
+                out,
+                "  not installed (optional): `secondo plugin install --host codex`"
+            );
+            return out;
+        }
+        Some(false) => {
+            let _ = writeln!(out, "  installed but disabled in config.toml");
+        }
+        Some(true) => {
+            let _ = writeln!(out, "  installed and enabled");
+        }
+    }
+
+    let trusted: Vec<&str> = CODEX_HOOK_EVENTS
+        .iter()
+        .copied()
+        .filter(|event| {
+            let prefix = format!("{PLUGIN}:hooks/hooks.json:{event}:");
+            config
+                .as_ref()
+                .and_then(|c| c.get("hooks")?.get("state")?.as_table())
+                .is_some_and(|state| state.keys().any(|k| k.starts_with(&prefix)))
+        })
+        .collect();
+    let untrusted: Vec<&str> = CODEX_HOOK_EVENTS
+        .iter()
+        .copied()
+        .filter(|e| !trusted.contains(e))
+        .collect();
+    if untrusted.is_empty() {
+        let _ = writeln!(out, "  hooks: all {} trusted", CODEX_HOOK_EVENTS.len());
+    } else {
+        let _ = writeln!(
+            out,
+            "  hooks: {} not trusted ({}); Codex skips them",
+            untrusted.len(),
+            untrusted.join(", ")
+        );
+        let _ = writeln!(
+            out,
+            "  next: open /hooks in Codex and trust secondo's hooks"
+        );
+    }
+
+    match installed_mcp(home) {
+        Some(server) => {
+            let approval = server
+                .get("default_tools_approval_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("not set (Codex asks)");
+            let _ = writeln!(out, "  tool approval: {approval}");
+            match server.get("tool_timeout_sec").and_then(Value::as_u64) {
+                Some(t) if t > longest_wait + TIMEOUT_MARGIN => {
+                    let _ = writeln!(out, "  tool timeout: {t} s");
+                }
+                Some(t) => {
+                    let _ = writeln!(
+                        out,
+                        "  problem: tool_timeout_sec is {t} s, but calls may wait {longest_wait} s; Codex may cut them off. Lower wait_seconds or raise tool_timeout_sec above {}",
+                        longest_wait + TIMEOUT_MARGIN
+                    );
+                }
+                None => {
+                    let _ = writeln!(
+                        out,
+                        "  problem: no tool_timeout_sec, so Codex's default applies and may cut off calls that wait {longest_wait} s"
+                    );
+                }
+            }
+        }
+        None => {
+            let _ = writeln!(out, "  installed plugin files not found");
+        }
+    }
+    out
+}
+
+/// The `secondo` entry of the most recently installed Codex plugin copy.
+fn installed_mcp(home: &Path) -> Option<Value> {
+    let cache = home
+        .join("plugins")
+        .join("cache")
+        .join("secondo")
+        .join("secondo");
+    let newest: PathBuf = std::fs::read_dir(&cache)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|e| e.path().join(".mcp.json").is_file())
+        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())?
+        .path();
+    read_json(&newest.join(".mcp.json"))?
+        .pointer("/mcpServers/secondo")
+        .cloned()
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn state_reports_missing_and_writable_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (out, ok) = render_state(Some(&dir.path().join("secondo")));
+        assert!(ok && out.contains("not created yet"), "{out}");
+        let (out, ok) = render_state(Some(dir.path()));
+        assert!(ok && out.contains("(none yet)"), "{out}");
+        let (out, ok) = render_state(None);
+        assert!(!ok && out.contains("problem"), "{out}");
+    }
+
+    #[test]
+    fn claude_plugin_installed_disabled_or_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(render_claude(Some(dir.path())).contains("not installed"));
+        write(
+            &dir.path().join("plugins/installed_plugins.json"),
+            r#"{"version":2,"plugins":{"secondo@secondo":[{"version":"abc123"}]}}"#,
+        );
+        let out = render_claude(Some(dir.path()));
+        assert!(
+            out.contains("installed (abc123)") && !out.contains("off"),
+            "{out}"
+        );
+        write(
+            &dir.path().join("settings.json"),
+            r#"{"enabledPlugins":{"secondo@secondo":false}}"#,
+        );
+        assert!(render_claude(Some(dir.path())).contains("turned off"));
+    }
+
+    #[test]
+    fn codex_plugin_trust_approval_and_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        assert!(render_codex(Some(home), 120).contains("not installed"));
+
+        write(
+            &home.join("config.toml"),
+            r#"
+[plugins."secondo@secondo"]
+enabled = true
+
+[hooks.state."secondo@secondo:hooks/hooks.json:session_start:0:0"]
+trusted_hash = "sha256:x"
+
+[hooks.state."secondo@secondo:hooks/hooks.json:post_tool_use:0:0"]
+trusted_hash = "sha256:y"
+
+[hooks.state."other@other:hooks/hooks.json:session_end:0:0"]
+trusted_hash = "sha256:z"
+"#,
+        );
+        write(
+            &home.join("plugins/cache/secondo/secondo/local/.mcp.json"),
+            r#"{"mcpServers":{"secondo":{"default_tools_approval_mode":"approve","tool_timeout_sec":660}}}"#,
+        );
+        let out = render_codex(Some(home), 120);
+        assert!(out.contains("installed and enabled"), "{out}");
+        assert!(
+            out.contains("2 not trusted (session_end, user_prompt_submit)"),
+            "{out}"
+        );
+        assert!(out.contains("next: open /hooks"), "{out}");
+        assert!(out.contains("tool approval: approve"), "{out}");
+        assert!(out.contains("tool timeout: 660 s"), "{out}");
+
+        let out = render_codex(Some(home), 640);
+        assert!(out.contains("problem: tool_timeout_sec is 660 s"), "{out}");
+    }
+}

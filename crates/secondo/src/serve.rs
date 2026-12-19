@@ -27,7 +27,7 @@ secondo_challenge argues against a plan, files or changes. Each runs as a \
 job; if it is still running when the call returns, collect it with \
 secondo_job_result. Findings are claims to check, not facts.";
 
-const DEFAULT_WAIT_SECONDS: u64 = 120;
+pub(crate) const DEFAULT_WAIT_SECONDS: u64 = 120;
 const MAX_WAIT_SECONDS: u64 = 600;
 pub(crate) const DEFAULT_TIMEOUT_SECONDS: u64 = 1800;
 
