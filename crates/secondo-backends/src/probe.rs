@@ -82,10 +82,16 @@ impl BackendKind {
     }
 
     /// Whether `version` is older than the minimum. `None` when there is no
-    /// minimum or the version cannot be compared.
+    /// minimum or the version cannot be compared. A pre-release of the
+    /// minimum (`2.1.83-rc.1`) is older than it, as in semver.
     pub fn below_minimum(self, version: &str) -> Option<bool> {
         let (min, _) = self.minimum_version()?;
-        Some(parse_triple(version)? < parse_triple(min)?)
+        let (have, want) = (parse_triple(version)?, parse_triple(min)?);
+        let prerelease = version
+            .trim()
+            .split_once('-')
+            .is_some_and(|(core, _)| parse_triple(core) == Some(have));
+        Some(have < want || (have == want && prerelease))
     }
 
     /// The problem to report for a version below the minimum.
@@ -413,6 +419,8 @@ mod tests {
         assert_eq!(claude.below_minimum("2.1.82"), Some(true));
         assert_eq!(claude.below_minimum("2.0.999"), Some(true));
         assert_eq!(claude.below_minimum("2.1.83"), Some(false));
+        assert_eq!(claude.below_minimum("2.1.83-rc.1"), Some(true));
+        assert_eq!(claude.below_minimum("2.1.84-rc.1"), Some(false));
         assert_eq!(claude.below_minimum("2.1.353"), Some(false));
         assert_eq!(claude.below_minimum("3.0"), Some(false));
         assert_eq!(claude.below_minimum("unknown"), None);
