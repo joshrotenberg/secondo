@@ -188,12 +188,7 @@ impl Supervisor {
     /// exists. The ID is checked first, so no path escapes the jobs
     /// directory.
     pub fn job_file(&self, id: &str, name: &str) -> Result<Option<PathBuf>, ErrorInfo> {
-        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-            return Err(ErrorInfo::new(
-                ErrorCode::InvalidArgument,
-                format!("{id:?} is not a job ID"),
-            ));
-        }
+        check_job_id(id)?;
         self.record(id)?;
         let path = self.jobs_dir.join(id).join(name);
         Ok(path.is_file().then_some(path))
@@ -810,6 +805,27 @@ fn platform_state_dir() -> Option<PathBuf> {
     }
 }
 
+/// The longest job ID accepted from a caller.
+const MAX_JOB_ID_LEN: usize = 64;
+
+/// Refuse a caller-supplied job ID that secondo could not have made:
+/// empty, too long, or with characters other than ASCII letters, digits
+/// and `-`. A long ID is cut in the message.
+pub fn check_job_id(id: &str) -> Result<(), ErrorInfo> {
+    let ok = !id.is_empty()
+        && id.len() <= MAX_JOB_ID_LEN
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if ok {
+        return Ok(());
+    }
+    let shown: String = id.chars().take(MAX_JOB_ID_LEN).collect();
+    let more = if shown.len() < id.len() { "..." } else { "" };
+    Err(ErrorInfo::new(
+        ErrorCode::InvalidArgument,
+        format!("{shown:?}{more} is not a job ID"),
+    ))
+}
+
 /// The job directory for a job ID.
 pub fn job_dir(state_dir: &Path, id: &str) -> PathBuf {
     state_dir.join("jobs").join(id)
@@ -837,6 +853,22 @@ fn rfc3339_now() -> String {
 #[cfg(test)]
 mod state_dir_tests {
     use super::*;
+
+    #[test]
+    fn job_ids_are_checked_and_long_ones_cut() {
+        assert!(check_job_id("j-1a2b3c4d").is_ok());
+        for bad in ["", "..", "a/b", "j 1"] {
+            assert!(check_job_id(bad).is_err(), "{bad:?}");
+        }
+        let long = "a".repeat(5000);
+        let err = check_job_id(&long).unwrap_err();
+        assert!(err.message.len() < 100, "{}", err.message);
+        assert!(
+            err.message.ends_with("... is not a job ID"),
+            "{}",
+            err.message
+        );
+    }
 
     #[test]
     fn state_dir_env_must_be_absolute() {

@@ -16,5 +16,5 @@ pub use host::{alive, kill_group, parent_pid, start_time};
 pub use process::ProcessSpec;
 pub use supervisor::{
     Exit, JobRequest, OnFinish, OutputParser, Parsed, StopReason, Supervisor, SupervisorConfig,
-    default_state_dir, home_dir, job_dir,
+    check_job_id, default_state_dir, home_dir, job_dir,
 };

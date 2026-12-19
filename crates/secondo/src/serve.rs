@@ -401,6 +401,11 @@ pub fn router(app: Arc<App>) -> McpRouter {
     for template in crate::resources::templates(&app) {
         router = router.resource_template(template);
     }
+    // Job resources are read on demand: there is no update stream to
+    // subscribe to and the template list never changes.
+    router = router
+        .resource_subscriptions(false)
+        .resources_list_changed(false);
     for prompt in crate::resources::prompts() {
         router = router.prompt(prompt);
     }
@@ -920,6 +925,16 @@ mod tests {
                 codex_home: Some(dir.join("codex-home")),
             },
         }
+    }
+
+    #[tokio::test]
+    async fn does_not_advertise_resource_subscriptions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = TestClient::from_router(router(Arc::new(test_app(dir.path()))));
+        let init = client.initialize().await;
+        let resources = &init["capabilities"]["resources"];
+        assert_eq!(resources["subscribe"], false, "{init}");
+        assert_eq!(resources["listChanged"], false, "{init}");
     }
 
     #[tokio::test]
