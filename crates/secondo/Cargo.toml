@@ -1,0 +1,16 @@
+[package]
+name = "secondo"
+description = "MCP server that lets one coding agent ask another to review, challenge or take on work."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+include.workspace = true
+
+[lints]
+workspace = true

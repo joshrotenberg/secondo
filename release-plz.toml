@@ -1,0 +1,32 @@
+[workspace]
+changelog_config = "cliff.toml"
+publish = true
+release_always = false
+git_tag_enable = true
+# cargo-dist creates the GitHub release from the tag.
+git_release_enable = false
+
+[[package]]
+name = "secondo"
+version_group = "secondo"
+git_tag_name = "v{{ version }}"
+changelog_path = "CHANGELOG.md"
+changelog_include = ["secondo-core", "secondo-backends", "secondo-hooks"]
+
+[[package]]
+name = "secondo-core"
+version_group = "secondo"
+git_tag_name = "secondo-core-v{{ version }}"
+changelog_update = false
+
+[[package]]
+name = "secondo-backends"
+version_group = "secondo"
+git_tag_name = "secondo-backends-v{{ version }}"
+changelog_update = false
+
+[[package]]
+name = "secondo-hooks"
+version_group = "secondo"
+git_tag_name = "secondo-hooks-v{{ version }}"
+changelog_update = false

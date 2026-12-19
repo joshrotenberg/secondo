@@ -1,0 +1,16 @@
+[package]
+name = "secondo-hooks"
+description = "Host hook events, delivery rules and gate logic for secondo."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+include.workspace = true
+
+[lints]
+workspace = true
