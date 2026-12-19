@@ -120,8 +120,21 @@ fn invalid(message: impl Into<String>) -> ErrorInfo {
     ErrorInfo::new(ErrorCode::InvalidArgument, message)
 }
 
-/// Run the tool.
+/// Run the tool without a lock.
+#[cfg(test)]
 pub fn run(user: Option<&Path>, workspace: &Path, set: Option<&SetRequest>) -> ConfigOutput {
+    run_locked(user, workspace, set, None)
+}
+
+/// Run the tool, holding a lock under `lock_dir` (the state directory) across
+/// the read, edit and write of `set`, so concurrent servers do not lose
+/// each other's changes.
+pub fn run_locked(
+    user: Option<&Path>,
+    workspace: &Path,
+    set: Option<&SetRequest>,
+    lock_dir: Option<&Path>,
+) -> ConfigOutput {
     let repo = repo_path(workspace);
     let mut changed = None;
     let mut error = None;
@@ -131,7 +144,7 @@ pub fn run(user: Option<&Path>, workspace: &Path, set: Option<&SetRequest>) -> C
             Scope::Repository => Some(repo.clone()),
         };
         match path {
-            Some(path) => match apply(&path, req) {
+            Some(path) => match apply(&path, req, lock_dir) {
                 Ok(change) => changed = Some(change),
                 Err(e) => error = Some(e),
             },
@@ -219,7 +232,7 @@ fn to_value(value: &Value) -> Result<Option<toml_edit::Value>, ErrorInfo> {
     Ok(Some(v))
 }
 
-fn apply(path: &Path, req: &SetRequest) -> Result<Change, ErrorInfo> {
+fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Change, ErrorInfo> {
     crate::serve::refuse_unknown(&req.unknown, "set.", "")?;
     let parts: Vec<&str> = req.key.split('.').collect();
     if parts.len() > 3
@@ -239,7 +252,10 @@ fn apply(path: &Path, req: &SetRequest) -> Result<Change, ErrorInfo> {
             req.key
         )));
     }
-    let old_text = match std::fs::read_to_string(path) {
+    // Write through a symlink to its target, so the link stays.
+    let target = resolve_link(path);
+    let _lock = lock(lock_dir, &target)?;
+    let old_text = match std::fs::read_to_string(&target) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(invalid(format!("could not read {}: {e}", path.display()))),
@@ -319,7 +335,7 @@ fn apply(path: &Path, req: &SetRequest) -> Result<Change, ErrorInfo> {
             added.join("; ")
         )));
     }
-    write_atomic(path, &new_text)?;
+    write_atomic(&target, &new_text)?;
     Ok(Change {
         key: req.key.clone(),
         path: path.display().to_string(),
@@ -337,6 +353,48 @@ fn toml_value_json(text: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// The file `path` names: itself, or the end of its symlink chain, even
+/// when that file does not exist yet.
+fn resolve_link(path: &Path) -> PathBuf {
+    let mut p = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::read_link(&p) {
+            Ok(next) => {
+                p = match p.parent() {
+                    Some(dir) if next.is_relative() => dir.join(next),
+                    _ => next,
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    p
+}
+
+/// Take the lock for config file `target`: a file under `dir/locks`
+/// named by a hash of the path, so nothing is added beside the config.
+fn lock(dir: Option<&Path>, target: &Path) -> Result<Option<std::fs::File>, ErrorInfo> {
+    let Some(dir) = dir else { return Ok(None) };
+    let dir = dir.join("locks");
+    let fail = |e: std::io::Error| invalid(format!("could not lock {}: {e}", target.display()));
+    std::fs::create_dir_all(&dir).map_err(fail)?;
+    // FNV-1a: stable across builds, unlike the std hasher.
+    let hash = target
+        .to_string_lossy()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(format!("config-{hash:016x}.lock")))
+        .map_err(fail)?;
+    file.lock().map_err(fail)?;
+    Ok(Some(file))
+}
+
 fn write_atomic(path: &Path, text: &str) -> Result<(), ErrorInfo> {
     let fail = |e: std::io::Error| invalid(format!("could not write {}: {e}", path.display()));
     if let Some(dir) = path.parent() {
@@ -344,6 +402,10 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), ErrorInfo> {
     }
     let tmp: PathBuf = path.with_extension(format!("toml.tmp-{}", std::process::id()));
     std::fs::write(&tmp, text).map_err(fail)?;
+    // Keep the file's mode, for example 0600.
+    if let Ok(meta) = std::fs::metadata(path) {
+        std::fs::set_permissions(&tmp, meta.permissions()).map_err(fail)?;
+    }
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         fail(e)
@@ -494,6 +556,67 @@ mod tests {
         );
         assert!(!out.ok);
         assert!(out.error.unwrap().message.contains("is a table"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_writes_through_a_symlink_and_keeps_the_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("dotfiles").join("real.toml");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, "wait_seconds = 10\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink("dotfiles/real.toml", &link).unwrap();
+
+        let out = run(
+            Some(&link),
+            dir.path(),
+            Some(&set("wait_seconds", Value::from(11), Scope::User)),
+        );
+        assert!(out.ok, "{:?}", out.error);
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&real).unwrap(),
+            "wait_seconds = 11\n"
+        );
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn concurrent_sets_all_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        let locks = dir.path().join("state");
+        let keys = [
+            ("wait_seconds", Value::from(1)),
+            ("timeout_seconds", Value::from(100)),
+            ("default_backend", Value::from("claude")),
+            ("claude.model", Value::from("opus")),
+            ("codex.effort", Value::from("high")),
+            ("review.max_findings", Value::from(5)),
+            ("hooks.session", Value::Bool(true)),
+            ("hooks.inbox", Value::Bool(true)),
+        ];
+        let barrier = std::sync::Barrier::new(keys.len());
+        std::thread::scope(|scope| {
+            for (key, value) in &keys {
+                let (user, locks, barrier, ws) = (&user, &locks, &barrier, dir.path());
+                scope.spawn(move || {
+                    let req = set(key, value.clone(), Scope::User);
+                    barrier.wait();
+                    let out = run_locked(Some(user), ws, Some(&req), Some(locks));
+                    assert!(out.ok, "{key}: {:?}", out.error);
+                });
+            }
+        });
+        let out = run(Some(&user), dir.path(), None);
+        let set_keys: Vec<&str> = out.settings.iter().map(|s| s.key.as_str()).collect();
+        for (key, _) in &keys {
+            assert!(set_keys.contains(key), "{key} missing from {set_keys:?}");
+        }
     }
 
     #[test]

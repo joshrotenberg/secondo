@@ -567,10 +567,11 @@ pub fn router(app: Arc<App>) -> McpRouter {
                             resolve_workspace(input.workspace.as_deref(), &app.default_workspace)
                         });
                     let output = match workspace {
-                        Ok(ws) => crate::config_tool::run(
+                        Ok(ws) => crate::config_tool::run_locked(
                             app.user_config.as_deref(),
                             &ws,
                             input.set.as_ref(),
+                            app.setup_paths.state_dir.as_deref().ok(),
                         ),
                         Err(e) => crate::config_tool::ConfigOutput {
                             ok: false,
