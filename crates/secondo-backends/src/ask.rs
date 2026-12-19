@@ -874,7 +874,11 @@ fn signed_out_fix(text: &str, login: &str, key_var: &str) -> Option<String> {
         if line.starts_with("Invalid API key") {
             Some(format!("check or unset {key_var}"))
         } else if line.starts_with("unexpected status 401") {
-            Some(format!("check or unset {key_var}, or run `{login}`"))
+            // Any configured provider answers this way, so name both.
+            Some(format!(
+                "the credentials were rejected: check {key_var} or the configured \
+                 provider's key, or run `{login}`"
+            ))
         } else if line.starts_with("Not logged in") {
             Some(format!("run `{login}`"))
         } else {
