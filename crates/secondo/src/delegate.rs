@@ -248,13 +248,17 @@ fn continuation(
     })
 }
 
-fn continue_prompt(job_id: &str, task: &str, context: Option<&str>) -> String {
+/// The prompt for a continuation, which runs at `dir`: the chain's first
+/// worktree path, which the earlier job's ID does not name.
+fn continue_prompt(dir: &Path, task: &str, context: Option<&str>) -> String {
     let mut p = format!(
-        "This continues secondo job {job_id}. You are in a fresh temporary git worktree at the \
-         same path, holding your earlier changes as committed. Ignored files you made earlier \
+        "This continues your earlier work on this task. You are in a fresh temporary git \
+         worktree; your working directory is {}, the same path as before, and it holds your \
+         earlier changes as committed. Ignored files you made earlier \
          are not here. Make the change described below. Do not commit, push or create \
          branches. End with a short summary of what you changed and what you checked.\n\n\
-         ## Task\n\n"
+         ## Task\n\n",
+        dir.display()
     );
     p.push_str(task.trim());
     p.push('\n');
@@ -441,16 +445,17 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     // ones hold other repositories and sessions.
     let tmp_dir = dir.join("tmp");
     let tmp_dir = std::fs::create_dir_all(&tmp_dir).ok().map(|()| tmp_dir);
+    let run_dir = cwd.unwrap_or_else(|| start.worktree.clone());
     let job = ask_job(AskRequest {
         protect,
         write_root,
         tmp_dir,
         backend,
         program,
-        workspace: cwd.unwrap_or_else(|| start.worktree.clone()),
+        workspace: run_dir.clone(),
         prompt: match &cont {
-            Some(c) => continue_prompt(
-                &c.job_id,
+            Some(_) => continue_prompt(
+                &run_dir,
                 &input.task,
                 packed.with_context(input.context.as_deref()).as_deref(),
             ),

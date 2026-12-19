@@ -2790,7 +2790,14 @@ async fn delegate_continues_an_earlier_delegate_on_its_branch() {
     );
     let stdin = server.file("secondo-fake-codex.stdin").unwrap();
     assert!(
-        stdin.contains(&format!("continues secondo job {first_id}")),
+        stdin.contains(&format!(
+            "your working directory is {}",
+            dir.path()
+                .join("state")
+                .join("worktrees")
+                .join(&first_id)
+                .display()
+        )) && !stdin.contains("secondo job"),
         "{stdin}"
     );
     assert_eq!(worktrees_left(dir.path()), 0);
