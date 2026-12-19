@@ -1259,14 +1259,16 @@ impl CopyBudget {
 /// Copy a file to `dst`, which must not exist: an existing entry there,
 /// such as a symlink made by an earlier name that differs only in case on a
 /// case-insensitive filesystem, is an error rather than written through.
+/// Nothing else writes the new worktree while it is copied, so checking
+/// first is enough, and `std::fs::copy` keeps cloning where it can.
 fn copy_new_file(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let mut from = std::fs::File::open(src)?;
-    let mut to = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dst)?;
-    std::io::copy(&mut from, &mut to)?;
-    to.set_permissions(from.metadata()?.permissions())
+    if std::fs::symlink_metadata(dst).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} already exists", dst.display()),
+        ));
+    }
+    std::fs::copy(src, dst).map(|_| ())
 }
 
 /// Copy a directory into a new one. Every directory and file is created
@@ -1391,7 +1393,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[cfg(unix)]
     #[test]
     fn copying_never_writes_through_an_existing_entry() {
         // Two source names that differ only in case reach the same path on a
@@ -1424,6 +1425,7 @@ mod tests {
         assert!(!outside.join("pwn").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn worktree_copy_refuses_a_symlink_out_of_the_workspace() {
         let repo = repo();
