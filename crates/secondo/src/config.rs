@@ -656,20 +656,38 @@ mod tests {
                 && stop_review_interval_seconds.is_some()
         );
 
-        // Each user-only key says so in the comment above it.
-        let lines: Vec<&str> = SAMPLE.lines().collect();
+        // A key is marked "User file only" in the comment above it exactly
+        // when it is in USER_ONLY, examples included.
+        let full = sample_with_everything();
+        let mut table = String::new();
+        let mut comment: Vec<&str> = Vec::new();
+        let mut seen = Vec::new();
+        for line in full.lines() {
+            let line = line.trim_end();
+            if line.starts_with('#') {
+                comment.push(line);
+                continue;
+            }
+            if let Some(header) = line.strip_prefix('[') {
+                table = header.split(']').next().unwrap().to_string();
+            } else if let Some((key, _)) = line.split_once(" = ") {
+                let dotted = if table.is_empty() {
+                    key.to_string()
+                } else {
+                    format!("{table}.{key}")
+                };
+                let marked = comment.iter().any(|l| l.contains("User file only"));
+                let user_only = USER_ONLY.contains(&dotted.as_str());
+                assert_eq!(
+                    marked, user_only,
+                    "{dotted}: marked {marked}, user-only {user_only}"
+                );
+                seen.push(dotted);
+            }
+            comment.clear();
+        }
         for key in USER_ONLY {
-            let name = key.rsplit('.').next().unwrap();
-            let at = lines
-                .iter()
-                .position(|l| l.starts_with(&format!("{name} = ")))
-                .unwrap_or_else(|| panic!("{key} not in the sample"));
-            let comment = lines[..at]
-                .iter()
-                .rev()
-                .take_while(|l| l.starts_with('#'))
-                .any(|l| l.contains("User file only"));
-            assert!(comment, "{key} is not marked user file only");
+            assert!(seen.iter().any(|k| k == key), "{key} not in the sample");
         }
         assert!(
             problems_in(SAMPLE, false).is_empty(),
