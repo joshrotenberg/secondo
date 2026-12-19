@@ -130,6 +130,74 @@ fn arg<'a>(args: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
     args.get(name).map(|s| s.trim()).filter(|s| !s.is_empty())
 }
 
+/// A required argument: blank counts as missing.
+fn required<'a>(args: &'a HashMap<String, String>, name: &str) -> Result<&'a str, String> {
+    arg(args, name).ok_or_else(|| format!("missing required argument: {name}"))
+}
+
+/// The review targets `secondo_review` accepts.
+const TARGETS: [&str; 4] = ["working_tree", "staged", "branch", "commit"];
+
+fn ask_text(args: &HashMap<String, String>) -> Result<String, String> {
+    let question = required(args, "question")?;
+    Ok(format!(
+        "Call the secondo_ask tool with question: {question}\n\
+         Show its answer, and collect it with secondo_job_result if it is still running."
+    ))
+}
+
+fn review_text(args: &HashMap<String, String>) -> Result<String, String> {
+    let mut parts = Vec::new();
+    let target = arg(args, "target");
+    if let Some(t) = target {
+        if !TARGETS.contains(&t) {
+            return Err(format!(
+                "unknown target `{t}`; use one of {}",
+                TARGETS.join(", ")
+            ));
+        }
+        parts.push(format!("target: {t}"));
+    }
+    let base = arg(args, "base");
+    if target == Some("branch") && base.is_none() {
+        return Err("target `branch` needs `base`".to_string());
+    }
+    if let Some(b) = base {
+        parts.push(format!("base: {b}"));
+    }
+    if let Some(c) = arg(args, "commit") {
+        parts.push(format!("commit: {c}"));
+    }
+    if let Some(f) = arg(args, "focus") {
+        parts.push(format!("focus: {f}"));
+    }
+    let mut text = String::from("Call the secondo_review tool");
+    if !parts.is_empty() {
+        text.push_str(" with ");
+        text.push_str(&parts.join(", "));
+    }
+    text.push_str(
+        ".\nList its findings by severity. They are claims to check against the code, not \
+         facts.",
+    );
+    Ok(text)
+}
+
+fn challenge_text(args: &HashMap<String, String>) -> Result<String, String> {
+    let subject = required(args, "subject")?;
+    let mut text = format!("Call the secondo_challenge tool with subject.text: {subject}");
+    if let Some(f) = arg(args, "focus") {
+        text.push_str(&format!("\nand focus: {f}"));
+    }
+    text.push_str("\nReport its strongest objections and say which ones hold up.");
+    Ok(text)
+}
+
+fn prompt_result(text: Result<String, String>) -> Result<GetPromptResult, tower_mcp::Error> {
+    text.map(GetPromptResult::user_message)
+        .map_err(tower_mcp::Error::invalid_params)
+}
+
 /// One prompt per verb.
 pub fn prompts() -> Vec<Prompt> {
     vec![
@@ -137,55 +205,72 @@ pub fn prompts() -> Vec<Prompt> {
             .title("Ask another agent")
             .description("Ask the other coding agent a read-only question.")
             .required_arg("question", "The question")
-            .handler(|args: HashMap<String, String>| async move {
-                let question = arg(&args, "question").unwrap_or("(no question given)");
-                Ok(GetPromptResult::user_message(format!(
-                    "Call the secondo_ask tool with question: {question}\n\
-                     Show its answer, and collect it with secondo_job_result if it is still \
-                     running."
-                )))
-            })
+            .handler(|args: HashMap<String, String>| async move { prompt_result(ask_text(&args)) })
             .build(),
         PromptBuilder::new("secondo_review")
             .title("Review changes")
             .description("Ask the other coding agent to review the current git changes.")
             .optional_arg("target", "working_tree (default), staged, branch or commit")
+            .optional_arg("base", "The base ref for target branch")
+            .optional_arg("commit", "The commit for target commit (default HEAD)")
             .optional_arg("focus", "What to look at hardest")
-            .handler(|args: HashMap<String, String>| async move {
-                let mut text = String::from("Call the secondo_review tool");
-                let mut parts = Vec::new();
-                if let Some(t) = arg(&args, "target") {
-                    parts.push(format!("target: {t}"));
-                }
-                if let Some(f) = arg(&args, "focus") {
-                    parts.push(format!("focus: {f}"));
-                }
-                if !parts.is_empty() {
-                    text.push_str(" with ");
-                    text.push_str(&parts.join(", "));
-                }
-                text.push_str(
-                    ".\nList its findings by severity. They are claims to check against the \
-                     code, not facts.",
-                );
-                Ok(GetPromptResult::user_message(text))
-            })
+            .handler(
+                |args: HashMap<String, String>| async move { prompt_result(review_text(&args)) },
+            )
             .build(),
         PromptBuilder::new("secondo_challenge")
             .title("Challenge a plan")
             .description("Ask the other coding agent to argue against a plan or decision.")
             .required_arg("subject", "The plan, decision or claim, as text")
             .optional_arg("focus", "What to press on")
-            .handler(|args: HashMap<String, String>| async move {
-                let subject = arg(&args, "subject").unwrap_or("(no subject given)");
-                let mut text =
-                    format!("Call the secondo_challenge tool with subject.text: {subject}");
-                if let Some(f) = arg(&args, "focus") {
-                    text.push_str(&format!("\nand focus: {f}"));
-                }
-                text.push_str("\nReport its strongest objections and say which ones hold up.");
-                Ok(GetPromptResult::user_message(text))
-            })
+            .handler(
+                |args: HashMap<String, String>| async move { prompt_result(challenge_text(&args)) },
+            )
             .build(),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn blank_required_arguments_are_missing() {
+        let err = ask_text(&args(&[("question", "  ")])).unwrap_err();
+        assert_eq!(err, "missing required argument: question");
+        let err = challenge_text(&args(&[("subject", "\t")])).unwrap_err();
+        assert_eq!(err, "missing required argument: subject");
+        assert!(
+            ask_text(&args(&[("question", "why?")]))
+                .unwrap()
+                .contains("why?")
+        );
+    }
+
+    #[test]
+    fn review_checks_target_and_passes_base_and_commit() {
+        let err = review_text(&args(&[("target", "bogus")])).unwrap_err();
+        assert!(
+            err.contains("working_tree, staged, branch, commit"),
+            "{err}"
+        );
+        let err = review_text(&args(&[("target", "branch")])).unwrap_err();
+        assert!(err.contains("needs `base`"), "{err}");
+        let text = review_text(&args(&[("target", "branch"), ("base", "main")])).unwrap();
+        assert!(text.contains("target: branch, base: main"), "{text}");
+        let text = review_text(&args(&[("target", "commit"), ("commit", "abc123")])).unwrap();
+        assert!(text.contains("target: commit, commit: abc123"), "{text}");
+        let text = review_text(&args(&[])).unwrap();
+        assert!(
+            text.starts_with("Call the secondo_review tool.\n"),
+            "{text}"
+        );
+    }
 }
