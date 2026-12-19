@@ -92,6 +92,11 @@ native = false         # review only: Codex's built-in reviewer (codex exec revi
 # User file only: days to keep the secondo/<job> branch of a finished
 # delegate job. A branch you moved or checked out is kept. 0 keeps all.
 branch_ttl_days = 7
+# Ignored paths copied into each job's worktree before the backend starts,
+# relative to the workspace, such as [".env", "node_modules"]. Added to the
+# call's worktree_copy and to the other config file's list. Paths the job's
+# base commit does not ignore are not copied.
+worktree_copy = []
 # backend = "codex"
 # wait_seconds = 600
 # timeout_seconds = 3600

@@ -77,6 +77,11 @@ pub struct DelegateInput {
     /// config sets `allow_extra_args = true`.
     #[serde(default)]
     pub extra_args: Option<Vec<String>>,
+    /// Ignored paths the task needs, such as `.env` or `node_modules`,
+    /// relative to the workspace: copied into the worktree before the
+    /// backend starts, added to `[delegate] worktree_copy`.
+    #[serde(default)]
+    pub worktree_copy: Option<Vec<String>>,
     /// Arguments this tool does not have; refused before anything runs.
     #[serde(flatten)]
     #[schemars(skip)]
@@ -178,6 +183,13 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         check_sandbox_version(backend, &program).await?;
     }
     let defaults = config.backend_defaults(Verb::Delegate, backend);
+    let mut copy_paths = config.worktree_copy();
+    for p in input.worktree_copy.unwrap_or_default() {
+        if !copy_paths.contains(&p) {
+            copy_paths.push(p);
+        }
+    }
+    let (copy, missing) = git::check_worktree_copy(&workspace, &copy_paths)?;
     let packed = crate::context::pack(
         &sup,
         &workspace,
@@ -197,13 +209,16 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         );
         let include = input.include_uncommitted.unwrap_or(true);
         tokio::task::spawn_blocking(move || {
-            git::prepare_delegate(&ws, base.as_deref(), include, &d, &wt)
+            let mut start = git::prepare_delegate(&ws, base.as_deref(), include, &d, &wt)?;
+            let (copied, warnings) = git::copy_ignored(&start, &copy);
+            start.copied = copied;
+            Ok((start, warnings))
         })
         .await
         .map_err(|e| ErrorInfo::new(ErrorCode::Internal, format!("snapshot task failed: {e}")))
         .and_then(|r| r)
     };
-    let start = match start {
+    let (start, copy_warnings) = match start {
         Ok(s) => s,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&dir);
@@ -239,7 +254,16 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
             packed.with_context(input.context.as_deref()).as_deref(),
         ),
         resume: None,
-        warnings: packed.warnings,
+        warnings: packed
+            .warnings
+            .into_iter()
+            .chain(
+                missing
+                    .iter()
+                    .map(|p| format!("worktree_copy `{p}` does not exist")),
+            )
+            .chain(copy_warnings)
+            .collect(),
         model: input.model.or(defaults.model),
         effort: input.effort.or(defaults.effort),
         profile: input.profile.or(defaults.profile),
