@@ -8,6 +8,7 @@ pub mod ask;
 mod backend;
 mod claude;
 mod codex;
+pub mod commands;
 pub mod findings;
 mod probe;
 mod run;

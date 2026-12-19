@@ -28,7 +28,7 @@ secondo_delegate has the other agent make a change in a temporary git \
 worktree and returns it as a branch and a diff, never applied to your tree. \
 Each runs as a job; if it is still running when the call returns, collect it with \
 secondo_job_result. A job's result, raw log and reviewed diff are also \
-resources at secondo://jobs/{id}/result, /log and /diff, and each verb has \
+resources at secondo://jobs/{id}/result, /log, /diff and /commands, and each verb has \
 a prompt of the same name. Findings are claims to check, not facts.";
 
 pub(crate) const DEFAULT_WAIT_SECONDS: u64 = 120;
@@ -649,6 +649,14 @@ pub async fn run() -> Result<(), tower_mcp::BoxError> {
     let app = Arc::new(App::from_env());
     if let Ok(sup) = &app.supervisor {
         sup.spawn_heartbeat();
+        // Leftover worktrees and expired delegate branches, off the request
+        // path. Only the user file decides the branch TTL, and a user file
+        // that does not load prunes no branches.
+        let ttl = crate::config::load(app.user_config.as_deref(), None)
+            .ok()
+            .and_then(|c| c.branch_ttl());
+        let sup = Arc::clone(sup);
+        tokio::task::spawn_blocking(move || sup.cleanup(ttl));
     }
     let mut transport = StdioTransport::new(router(Arc::clone(&app)));
     let transport = transport.run();

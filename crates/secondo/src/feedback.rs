@@ -282,6 +282,10 @@ mod tests {
                 );
             }
             assert!(text.contains("secondo feedback"), "{command}");
+            // The gh path labels issues as the forms and CONTRIBUTING.md do.
+            for label in ["--label area/<area>", "--label bug"] {
+                assert!(text.contains(label), "{command} lacks {label}");
+            }
         }
         // Every form in the directory is covered.
         for entry in std::fs::read_dir(&forms).unwrap() {

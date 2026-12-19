@@ -179,9 +179,26 @@ pub fn git_command(dir: &Path) -> Command {
 /// process group, so git can remove its lock files, then SIGKILL after a
 /// grace period. Stdout and stderr are captured unless the command
 /// already redirects them.
-pub fn run_git(mut cmd: Command, timeout: Duration) -> Result<std::process::Output, String> {
-    use std::io::Read;
+pub fn run_git(cmd: Command, timeout: Duration) -> Result<std::process::Output, String> {
+    run_git_input(cmd, timeout, None)
+}
+
+/// [`run_git`], writing `input` to the command's stdin when given.
+fn run_git_input(
+    mut cmd: Command,
+    timeout: Duration,
+    input: Option<Vec<u8>>,
+) -> Result<std::process::Output, String> {
+    use std::io::{Read, Write};
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
     let mut child = cmd.spawn().map_err(|e| format!("could not run git: {e}"))?;
+    if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&input);
+        });
+    }
     let reader = |pipe: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -251,6 +268,26 @@ fn stop(child: &mut std::process::Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// [`git`] with stdout as bytes, for paths that need not be UTF-8.
+fn git_raw(
+    dir: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let mut cmd = git_command(dir);
+    cmd.args(args)
+        .envs(envs.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = run_git_input(cmd, GIT_TIMEOUT, input.map(<[u8]>::to_vec))?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
 }
 
 fn git(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String, String> {
@@ -629,6 +666,9 @@ pub struct DelegateStart {
     pub git_dir: PathBuf,
     /// Whether `base` holds the caller's uncommitted changes.
     pub includes_uncommitted: bool,
+    /// Paths copied in by [`copy_ignored`], relative to the repository
+    /// root; collecting never stages anything under them.
+    pub copied: Vec<PathBuf>,
 }
 
 /// Prepare a delegate worktree. With no `base` the worktree starts at
@@ -699,6 +739,7 @@ pub fn prepare_delegate(
         worktree: worktree.to_path_buf(),
         git_dir,
         includes_uncommitted,
+        copied: Vec::new(),
     })
 }
 
@@ -718,6 +759,13 @@ pub struct DelegateChanges {
     /// `.git` entries the run left below the worktree root, removed before
     /// collecting, relative to the worktree.
     pub removed_git_entries: Vec<String>,
+    /// Symlink changes left out before collecting, relative to the
+    /// worktree: links that point outside it or could redirect an existing
+    /// link, and base links the run turned into directories.
+    pub removed_symlinks: Vec<String>,
+    /// The run's own commits touched symlinks, so the result was made one
+    /// commit on the base.
+    pub squashed: bool,
 }
 
 /// Remove every `.git` file or directory below `wt` except its own. A run
@@ -756,6 +804,313 @@ fn remove_nested_git(wt: &Path) -> Vec<String> {
     out
 }
 
+/// The repository paths a symlink at `link` with text `target` passes
+/// through, its destination last, or `None` when the link is refused. The
+/// rule is strict rather than clever, so no spelling of a path can slip by:
+/// refused are absolute targets, anything but printable ASCII (a NUL cuts
+/// the target short at checkout), backslashes, `:` (drive letters and NTFS
+/// streams such as `.git::$INDEX_ALLOCATION`), any
+/// `.git` component (also `.GIT`, `.git.` and `git~1`), `..` after a named
+/// component (the OS resolves a link before the `..` that follows it), and
+/// `..` above the repository root.
+fn link_path(link: &str, target: &str) -> Option<Vec<String>> {
+    if !target.bytes().all(|b| (b' '..=b'~').contains(&b))
+        || target.starts_with('/')
+        || target.contains(['\\', ':'])
+    {
+        return None;
+    }
+    let mut parts: Vec<String> = link.split('/').map(str::to_string).collect();
+    parts.pop();
+    let mut visited = Vec::new();
+    let mut named = false;
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if named {
+                    return None;
+                }
+                parts.pop()?;
+            }
+            name => {
+                let trimmed = name.trim_end_matches(['.', ' ']);
+                if trimmed.eq_ignore_ascii_case(".git") || trimmed.eq_ignore_ascii_case("git~1") {
+                    return None;
+                }
+                named = true;
+                parts.push(name.to_string());
+                visited.push(parts.join("/"));
+            }
+        }
+    }
+    Some(visited)
+}
+
+/// The paths, lowercased, that resolving the link at `link` with `target`
+/// visits, following `links` (lowercased path to the targets of the base
+/// links with that name) through chains. A new link at any of them would
+/// change where this link resolves: `d -> a/b/../..` points above the root
+/// once `a/b -> .` exists, and `docs -> X/kept/bin` reaches `kept -> /usr`
+/// once `X -> .` exists. `None` when the walk is too long to finish, which
+/// the caller treats as unsafe.
+fn redirectable(
+    link: &str,
+    target: &str,
+    links: &std::collections::HashMap<String, Vec<String>>,
+    root: &str,
+) -> Option<Vec<String>> {
+    // An absolute target into the repository is walked from its root.
+    let inside = |t: &str| -> Option<String> {
+        let rest = t.strip_prefix(root)?;
+        (rest.is_empty() || rest.starts_with('/')).then(|| rest.trim_start_matches('/').to_string())
+    };
+    let (link, target) = match inside(target) {
+        Some(rest) => ("", rest),
+        None => (link, target.to_string()),
+    };
+    type State = (Vec<String>, std::collections::VecDeque<String>, usize);
+    let mut parts: Vec<String> = link.split('/').map(str::to_string).collect();
+    parts.pop();
+    let mut stack: Vec<State> = vec![(parts, target.split('/').map(str::to_string).collect(), 0)];
+    let mut out = Vec::new();
+    let mut steps = 0;
+    while let Some((mut parts, mut queue, hops)) = stack.pop() {
+        while let Some(part) = queue.pop_front() {
+            steps += 1;
+            if steps > 4096 {
+                return None;
+            }
+            match part.as_str() {
+                "" | "." => {}
+                ".." => {
+                    if parts.pop().is_none() {
+                        break;
+                    }
+                }
+                _ => {
+                    parts.push(part);
+                    let path = parts.join("/").to_lowercase();
+                    out.push(path.clone());
+                    if let Some(next) = links.get(&path) {
+                        // Follow every base link with this name; a name that
+                        // differs only in case may resolve to either.
+                        parts.pop();
+                        if hops >= 64 {
+                            return None;
+                        }
+                        {
+                            for t in next.iter() {
+                                let mut parts = parts.clone();
+                                let t = if let Some(rest) = inside(t) {
+                                    parts.clear();
+                                    rest
+                                } else if t.starts_with('/') {
+                                    continue;
+                                } else {
+                                    t.clone()
+                                };
+                                let mut q: std::collections::VecDeque<String> =
+                                    t.split('/').map(str::to_string).collect();
+                                q.extend(queue.iter().cloned());
+                                stack.push((parts, q, hops + 1));
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// A staged symlink [`collect_delegate`] leaves out of the result.
+struct UnsafeLink {
+    path: String,
+    /// The base commit has an entry at `path`, restored instead of removed.
+    in_base: bool,
+}
+
+/// Runs a git command in the job worktree and returns its stdout.
+type RunRaw<'a> = &'a dyn Fn(&[&str], Option<&[u8]>) -> Result<Vec<u8>, String>;
+
+/// Staged symlinks that are new or changed since `base` and are refused by
+/// [`link_path`] or pass through another link: one in the index (compared
+/// without case, as macOS and Windows resolve paths), or one in the
+/// caller's tree at `caller`, which holds ignored links the run never saw.
+/// A new link is also refused where it could redirect another link: where
+/// the base or the caller's tree has any entry (the caller's ignored links
+/// may pass through it), or at a path that resolving a base link visits,
+/// following chains of base links, and the name must be ASCII. A base link
+/// the run replaced with a directory is restored, with any path under it
+/// that differs only in case. What remains open is a link in the caller's
+/// tree that is not in the base (an ignored link, or a tracked one when the
+/// job's base is older than HEAD or leaves out uncommitted work) passing
+/// through a path that exists nowhere.
+/// Read from the index, not the filesystem, so a link the run made hard to
+/// delete, or a placeholder file standing in for a link where
+/// `core.symlinks` is off, is judged as git will commit it. A path or
+/// target that is not UTF-8 is an error: it cannot be checked or named.
+fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<Vec<UnsafeLink>, String> {
+    let utf8 = |b: &[u8]| {
+        std::str::from_utf8(b)
+            .map(str::to_string)
+            .map_err(|_| "a staged symlink has a name or target that is not UTF-8".to_string())
+    };
+    let raw = run(
+        &["diff", "--cached", "--raw", "-z", "--no-renames", base],
+        None,
+    )?;
+    let mut fields = raw.split(|b| *b == 0);
+    let mut candidates = Vec::new();
+    let mut gone_links = Vec::new();
+    while let Some(meta) = fields.next() {
+        let Some(path) = fields.next() else { break };
+        let meta = String::from_utf8_lossy(meta);
+        let cols: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        if cols[1] == "120000" && !cols[4].starts_with('D') {
+            candidates.push((utf8(path)?, cols[3].to_string(), cols[0] != "000000"));
+        } else if cols[0] == "120000" {
+            gone_links.push(String::from_utf8_lossy(path).into_owned());
+        }
+    }
+    let mut index_links = std::collections::HashSet::new();
+    let mut index_paths = Vec::new();
+    for entry in run(&["ls-files", "-s", "-z"], None)?.split(|b| *b == 0) {
+        let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let path = String::from_utf8_lossy(&entry[tab + 1..]).into_owned();
+        if entry.starts_with(b"120000 ") {
+            index_links.insert(path.to_lowercase());
+        }
+        index_paths.push(path);
+    }
+    // A base link the run turned into a directory changes where every link
+    // through it resolves (`d -> e/../..` with `e -> a/b`), so the whole
+    // path goes back to its base version.
+    // Paths under it that differ only in case are unstaged too, since a
+    // case-insensitive checkout would make the same directory.
+    let mut flagged = Vec::new();
+    for gone in gone_links {
+        let lower = gone.to_lowercase();
+        let prefix = format!("{lower}/");
+        let under: Vec<&String> = index_paths
+            .iter()
+            .filter(|p| p.to_lowercase().starts_with(&prefix))
+            .collect();
+        if under.is_empty() {
+            continue;
+        }
+        for p in under {
+            if !p.starts_with(&format!("{gone}/")) {
+                flagged.push(UnsafeLink {
+                    path: p.clone(),
+                    in_base: false,
+                });
+            }
+        }
+        flagged.push(UnsafeLink {
+            path: gone,
+            in_base: true,
+        });
+    }
+    if candidates.is_empty() {
+        return Ok(flagged);
+    }
+    // The base tree's directories and links, with every link's target read
+    // in one process. Names that are not UTF-8 are compared lossily.
+    let mut occupied = std::collections::HashSet::new();
+    let mut base_links = Vec::new();
+    for entry in run(&["ls-tree", "-r", "-t", "-z", base], None)?.split(|b| *b == 0) {
+        let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let meta = String::from_utf8_lossy(&entry[..tab]);
+        let path = String::from_utf8_lossy(&entry[tab + 1..]).into_owned();
+        let mut cols = meta.split(' ');
+        let (mode, oid) = (cols.next().unwrap_or(""), cols.nth(1).unwrap_or(""));
+        occupied.insert(path.to_lowercase());
+        if mode == "120000" {
+            base_links.push((path, oid.to_string()));
+        }
+    }
+    let mut links: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut targets = Vec::new();
+    if !base_links.is_empty() {
+        let input: String = base_links
+            .iter()
+            .map(|(_, oid)| format!("{oid}\n"))
+            .collect();
+        let out = run(&["cat-file", "--batch"], Some(input.as_bytes()))?;
+        let mut rest = &out[..];
+        for (path, _) in &base_links {
+            let nl = rest
+                .iter()
+                .position(|b| *b == b'\n')
+                .ok_or("short cat-file output")?;
+            let header = String::from_utf8_lossy(&rest[..nl]);
+            let size: usize = header
+                .rsplit(' ')
+                .next()
+                .and_then(|n| n.parse().ok())
+                .ok_or("bad cat-file output")?;
+            let body = rest
+                .get(nl + 1..nl + 1 + size)
+                .ok_or("short cat-file output")?;
+            let target = String::from_utf8_lossy(body).into_owned();
+            links
+                .entry(path.to_lowercase())
+                .or_default()
+                .push(target.clone());
+            targets.push((path.clone(), target));
+            rest = rest.get(nl + 2 + size..).unwrap_or_default();
+        }
+    }
+    let mut sensitive = std::collections::HashSet::new();
+    let mut complete = true;
+    let root = std::fs::canonicalize(caller)
+        .unwrap_or_else(|_| caller.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    for (path, target) in &targets {
+        match redirectable(path, target, &links, &root) {
+            Some(paths) => sensitive.extend(paths),
+            None => complete = false,
+        }
+    }
+    let redirects = |p: &str| {
+        let lower = p.to_lowercase();
+        occupied.contains(&lower)
+            || sensitive.contains(&lower)
+            || std::fs::symlink_metadata(caller.join(p)).is_ok()
+    };
+    let through_link = |p: &str| {
+        index_links.contains(&p.to_lowercase())
+            || std::fs::symlink_metadata(caller.join(p)).is_ok_and(|m| m.file_type().is_symlink())
+    };
+    for (path, blob, in_base) in candidates {
+        let target = utf8(&run(&["cat-file", "blob", &blob], None)?)?;
+        // Names are compared lowercased, which matches the filesystem's
+        // folding only for ASCII, so a new link needs an ASCII name.
+        let safe = complete
+            && path.is_ascii()
+            && !redirects(&path)
+            && link_path(&path, &target)
+                .is_some_and(|visited| visited.iter().all(|p| !through_link(p)));
+        if !safe {
+            flagged.push(UnsafeLink { path, in_base });
+        }
+    }
+    flagged.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(flagged)
+}
+
 /// After a delegate run: commit everything left in the worktree, point
 /// `branch` at the result, and write the diff from `start.base` to
 /// `diff_path`. Commits the backend made itself are kept.
@@ -790,7 +1145,78 @@ pub fn collect_delegate(
     let root = &start.repo_root;
     let fail = |what: &str, e: String| internal(format!("{what}: {e}"));
     let removed_git_entries = remove_nested_git(wt);
+    // Commits the backend made itself are kept, unless one of them touches
+    // a symlink: only the final tree is checked, so such a result becomes
+    // one commit on the base and no unchecked link is left in its history.
+    let own_commits_touch_links = run_wt(
+        &[
+            "log",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--format=",
+            &format!("{}..HEAD", start.base),
+        ],
+        &[],
+    )
+    .map_err(|e| fail("git log failed", e))?
+    .contains("120000");
     run_wt(&["add", "-A"], &[]).map_err(|e| fail("git add failed", e))?;
+    // Copies from worktree_copy never go in the commit, even if the run
+    // changed .gitignore. Nothing under them was tracked at the base.
+    if !start.copied.is_empty() {
+        let mut args = vec!["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--"];
+        let paths: Vec<String> = start
+            .copied
+            .iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        args.extend(paths.iter().map(String::as_str));
+        run_wt(&args, &[]).map_err(|e| fail("git rm --cached failed", e))?;
+    }
+    // Leave out links into the caller's .git, home directory and so on, so
+    // taking the result cannot create them: a new one is unstaged, a
+    // changed tracked entry goes back to its base version. Fails closed: an
+    // error, or a link still staged afterwards, stops the collection.
+    let run_raw = |args: &[&str], input: Option<&[u8]>| -> Result<Vec<u8>, String> {
+        let envs = in_wt(&[]);
+        let envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        git_raw(wt, args, &envs, input)
+    };
+    let check = || {
+        unsafe_symlinks(&run_raw, &start.base, root)
+            .map_err(|e| fail("could not check the symlinks", e))
+    };
+    let unsafe_links = check()?;
+    for link in &unsafe_links {
+        let args: Vec<&str> = if link.in_base {
+            vec![
+                "--literal-pathspecs",
+                "reset",
+                "-q",
+                &start.base,
+                "--",
+                &link.path,
+            ]
+        } else {
+            vec![
+                "--literal-pathspecs",
+                "rm",
+                "--cached",
+                "-q",
+                "--",
+                &link.path,
+            ]
+        };
+        run_wt(&args, &[]).map_err(|e| fail("could not leave out a symlink", e))?;
+    }
+    if !unsafe_links.is_empty() && !check()?.is_empty() {
+        return Err(fail(
+            "could not leave out a symlink",
+            "it was still staged".to_string(),
+        ));
+    }
+    let removed_symlinks: Vec<String> = unsafe_links.into_iter().map(|l| l.path).collect();
     let staged = run_wt(&["diff", "--cached", "--name-only"], &[])
         .map_err(|e| fail("git diff --cached failed", e))?;
     if !staged.trim().is_empty() {
@@ -809,7 +1235,18 @@ pub fn collect_delegate(
         .map_err(|e| fail("git commit failed", e))?;
     }
     let head = run_wt(&["rev-parse", "HEAD"], &[]).map_err(|e| fail("git rev-parse", e))?;
-    let head = head.trim().to_string();
+    let mut head = head.trim().to_string();
+    if own_commits_touch_links {
+        let tree = format!("{head}^{{tree}}");
+        head = git(
+            root,
+            &["commit-tree", &tree, "-p", &start.base, "-m", message],
+            &SNAPSHOT_IDENTITY,
+        )
+        .map_err(|e| fail("git commit-tree failed", e))?
+        .trim()
+        .to_string();
+    }
     let names = git(
         root,
         &[
@@ -832,6 +1269,7 @@ pub fn collect_delegate(
         let _ = std::fs::write(diff_path, "");
         return Ok(DelegateChanges {
             removed_git_entries,
+            removed_symlinks,
             ..DelegateChanges::default()
         });
     }
@@ -847,7 +1285,305 @@ pub fn collect_delegate(
         stat,
         diff_bytes,
         removed_git_entries,
+        removed_symlinks,
+        squashed: own_commits_touch_links,
     })
+}
+
+/// Limits on one job's `worktree_copy`.
+const COPY_MAX_FILES: usize = 200_000;
+const COPY_MAX_TIME: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Check `worktree_copy` paths before anything runs: each is relative to
+/// `workspace`, stays inside it after symlinks are resolved, and names no
+/// `.git` entry. Returns the requested paths relative to the repository
+/// root, and the ones that do not exist.
+pub fn check_worktree_copy(
+    workspace: &Path,
+    paths: &[String],
+) -> Result<(Vec<PathBuf>, Vec<String>), ErrorInfo> {
+    let invalid = |p: &str, why: &str| {
+        ErrorInfo::new(
+            ErrorCode::InvalidArgument,
+            format!("worktree_copy `{p}` {why}"),
+        )
+    };
+    let names_git = |path: &Path| {
+        path.components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+    };
+    let root = repo_root(workspace)?;
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let ws_in_repo = ws
+        .strip_prefix(&root)
+        .unwrap_or(Path::new(""))
+        .to_path_buf();
+    let mut out = Vec::new();
+    let mut missing = Vec::new();
+    for p in paths {
+        let rel = Path::new(p);
+        if p.trim().is_empty() || rel.is_absolute() || rel.has_root() {
+            return Err(invalid(p, "must be a path relative to the workspace"));
+        }
+        if names_git(rel)
+            || rel.components().any(|c| {
+                !matches!(
+                    c,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            })
+        {
+            return Err(invalid(p, "may not contain `..` or `.git`"));
+        }
+        let Ok(real) = std::fs::canonicalize(ws.join(rel)) else {
+            missing.push(p.clone());
+            continue;
+        };
+        match real.strip_prefix(&ws) {
+            Ok(inside) if !names_git(inside) => {}
+            Ok(_) => return Err(invalid(p, "resolves into `.git`")),
+            Err(_) => return Err(invalid(p, "resolves outside the workspace")),
+        }
+        out.push(ws_in_repo.join(rel));
+    }
+    Ok((out, missing))
+}
+
+/// Copy ignored paths (relative to the repository root) from the
+/// repository into a fresh worktree, before the backend starts. A path is
+/// copied only when the worktree's own git ignores it, nothing in it is
+/// tracked at the base, nothing is at its destination yet, and no existing
+/// part of its destination is a symlink. Inside a copied directory only
+/// regular files, directories and (on Unix) symlinks are copied.
+/// `std::fs::copy` clones where the filesystem supports it. Returns the
+/// paths copied and warnings.
+pub fn copy_ignored(start: &DelegateStart, paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
+    let wt = &start.worktree;
+    let (git_dir, work_tree) = (
+        start.git_dir.to_string_lossy().into_owned(),
+        wt.to_string_lossy().into_owned(),
+    );
+    let envs = [
+        ("GIT_DIR", git_dir.as_str()),
+        ("GIT_WORK_TREE", work_tree.as_str()),
+    ];
+    let mut budget = CopyBudget {
+        files: 0,
+        deadline: std::time::Instant::now() + COPY_MAX_TIME,
+        skipped: 0,
+    };
+    let mut copied = Vec::new();
+    let mut warnings = Vec::new();
+    for rel in paths {
+        let shown = rel.to_string_lossy().replace('\\', "/");
+        let src = start.repo_root.join(rel);
+        // A directory pattern (`node_modules/`) matches a path that does not
+        // exist in the worktree yet only with the trailing slash.
+        let probe = if src.is_dir() {
+            format!("{shown}/")
+        } else {
+            shown.clone()
+        };
+        let ignored = git(wt, &["check-ignore", "-q", "--", &probe], &envs).is_ok();
+        let tracked = git(wt, &["ls-files", "--", &shown], &envs)
+            .map(|out| !out.trim().is_empty())
+            .unwrap_or(true);
+        if !ignored || tracked {
+            warnings.push(format!(
+                "worktree_copy `{shown}` is not ignored at the job's base commit, so it was not copied"
+            ));
+            continue;
+        }
+        let dst = wt.join(rel);
+        if let Err(why) = safe_destination(wt, rel) {
+            warnings.push(format!("worktree_copy `{shown}` was not copied: {why}"));
+            continue;
+        }
+        if let Some(parent) = dst.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            warnings.push(format!("worktree_copy `{shown}` was not copied: {e}"));
+            continue;
+        }
+        // The requested path itself may be a symlink inside the workspace:
+        // copy what it points to, at the requested path.
+        let result = match std::fs::metadata(&src) {
+            Ok(m) if m.is_dir() => copy_dir(&src, &dst, &mut budget),
+            Ok(m) if m.is_file() => budget.file(&src, &dst),
+            Ok(_) => Err("not a regular file or directory".to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        copied.push(rel.clone());
+        if let Err(why) = result {
+            warnings.push(format!(
+                "worktree_copy `{shown}` was not fully copied: {why}"
+            ));
+        }
+    }
+    if budget.skipped > 0 {
+        warnings.push(format!(
+            "worktree_copy skipped {} entries that are not regular files or directories{}",
+            budget.skipped,
+            if cfg!(unix) {
+                ""
+            } else {
+                " (symlinks and junctions are not copied on this OS)"
+            }
+        ));
+    }
+    (copied, warnings)
+}
+
+/// The destination must not exist, and every existing directory on the way
+/// to it must be a real directory, not a symlink: secondo copies outside
+/// any sandbox.
+fn safe_destination(worktree: &Path, rel: &Path) -> Result<(), String> {
+    let mut at = worktree.to_path_buf();
+    let parts: Vec<_> = rel.components().collect();
+    for (i, part) in parts.iter().enumerate() {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+            Ok(_) if i + 1 == parts.len() => {
+                return Err("something is already at its place in the worktree".to_string());
+            }
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+                return Err(format!(
+                    "`{}` in the worktree is not a directory",
+                    at.display()
+                ));
+            }
+            Ok(_) => {}
+        }
+    }
+    Ok(())
+}
+
+struct CopyBudget {
+    files: usize,
+    deadline: std::time::Instant,
+    skipped: usize,
+}
+
+impl CopyBudget {
+    fn file(&mut self, src: &Path, dst: &Path) -> Result<(), String> {
+        if self.files >= COPY_MAX_FILES {
+            return Err(format!("stopped after {COPY_MAX_FILES} files"));
+        }
+        if std::time::Instant::now() > self.deadline {
+            return Err(format!("stopped after {} seconds", COPY_MAX_TIME.as_secs()));
+        }
+        self.files += 1;
+        copy_new_file(src, dst).map_err(|e| e.to_string())
+    }
+}
+
+/// Copy a file to `dst`, which must not exist: an existing entry there,
+/// such as a symlink made by an earlier name that differs only in case on a
+/// case-insensitive filesystem, is an error rather than written through.
+/// Nothing else writes the new worktree while it is copied, so checking
+/// first is enough, and `std::fs::copy` keeps cloning where it can.
+fn copy_new_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(dst).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} already exists", dst.display()),
+        ));
+    }
+    std::fs::copy(src, dst).map(|_| ())
+}
+
+/// Copy a directory into a new one. Every directory and file is created
+/// new, so an entry already at the destination fails instead of being
+/// followed: two source names that differ only in case land on the same
+/// path on a case-insensitive filesystem, and the first may be a symlink.
+fn copy_dir(src: &Path, dst: &Path, budget: &mut CopyBudget) -> Result<(), String> {
+    std::fs::create_dir(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    let entries = std::fs::read_dir(src).map_err(|e| e.to_string())?;
+    let mut first_error = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.eq_ignore_ascii_case(".git") {
+            continue;
+        }
+        let (from, to) = (entry.path(), dst.join(&name));
+        let Ok(kind) = entry.file_type() else {
+            budget.skipped += 1;
+            continue;
+        };
+        let result = if kind.is_symlink() {
+            copy_link(&from, &to, budget)
+        } else if kind.is_dir() {
+            copy_dir(&from, &to, budget)
+        } else if kind.is_file() {
+            budget.file(&from, &to)
+        } else {
+            // FIFOs, sockets, devices: opening a FIFO would block.
+            budget.skipped += 1;
+            Ok(())
+        };
+        if let Err(e) = result {
+            let stop = e.starts_with("stopped after");
+            first_error.get_or_insert(e);
+            if stop {
+                break;
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+#[cfg(unix)]
+fn copy_link(from: &Path, to: &Path, _budget: &mut CopyBudget) -> Result<(), String> {
+    let target = std::fs::read_link(from).map_err(|e| e.to_string())?;
+    std::os::unix::fs::symlink(target, to).map_err(|e| e.to_string())
+}
+
+#[cfg(not(unix))]
+fn copy_link(_from: &Path, _to: &Path, budget: &mut CopyBudget) -> Result<(), String> {
+    budget.skipped += 1;
+    Ok(())
+}
+
+/// What happened to a delegate branch at cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchPrune {
+    /// Deleted.
+    Deleted,
+    /// Gone already.
+    Missing,
+    /// Kept: it moved past the commit secondo made, or it is checked out,
+    /// rebased or bisected somewhere.
+    Kept,
+    /// The repository could not be read now (an unmounted volume, say);
+    /// try again later.
+    Unavailable,
+}
+
+/// Delete `branch` in the repository at `workspace` if it still points at
+/// `commit`. `git branch -D` refuses a branch that a worktree has checked
+/// out or is rebasing or bisecting.
+pub fn prune_branch(workspace: &Path, branch: &str, commit: &str) -> BranchPrune {
+    if !workspace.is_dir() || git(workspace, &["rev-parse", "--git-dir"], &[]).is_err() {
+        return BranchPrune::Unavailable;
+    }
+    let reference = format!("refs/heads/{branch}");
+    let Ok(tip) = git(
+        workspace,
+        &["rev-parse", "--verify", "--quiet", &reference],
+        &[],
+    ) else {
+        return BranchPrune::Missing;
+    };
+    if tip.trim() != commit {
+        return BranchPrune::Kept;
+    }
+    match git(workspace, &["branch", "-D", "--", branch], &[]) {
+        Ok(_) => BranchPrune::Deleted,
+        Err(_) => BranchPrune::Kept,
+    }
 }
 
 /// Remove a worktree made by [`prepare`]. Errors are ignored: a leftover
@@ -878,6 +1614,218 @@ mod tests {
         run(dir.path(), &["add", "a.txt"]);
         run(dir.path(), &["commit", "-q", "-m", "first"]);
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copying_never_writes_through_an_existing_entry() {
+        // Two source names that differ only in case reach the same path on a
+        // case-insensitive filesystem; the first may be a symlink.
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("victim"), "original\n").unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("zd")).unwrap();
+        std::fs::write(src.join("b"), "OVERWRITTEN\n").unwrap();
+        std::fs::write(src.join("zd/pwn"), "x\n").unwrap();
+        let dst = dir.path().join("dst");
+        std::fs::create_dir(&dst).unwrap();
+        symlink(outside.join("victim"), dst.join("b")).unwrap();
+        symlink(&outside, dst.join("zd")).unwrap();
+
+        assert!(super::copy_new_file(&src.join("b"), &dst.join("b")).is_err());
+        let mut budget = super::CopyBudget {
+            files: 0,
+            deadline: std::time::Instant::now() + super::COPY_MAX_TIME,
+            skipped: 0,
+        };
+        assert!(super::copy_dir(&src.join("zd"), &dst.join("zd"), &mut budget).is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("victim")).unwrap(),
+            "original\n"
+        );
+        assert!(!outside.join("pwn").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_copy_refuses_a_symlink_out_of_the_workspace() {
+        let repo = repo();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "x").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), repo.path().join("link"))
+            .unwrap();
+        let err = check_worktree_copy(repo.path(), &["link".to_string()]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(
+            err.message.contains("outside the workspace"),
+            "{}",
+            err.message
+        );
+        let (ok, missing) =
+            check_worktree_copy(repo.path(), &["a.txt".to_string(), "nope".to_string()]).unwrap();
+        assert_eq!(ok, vec![PathBuf::from("a.txt")]);
+        assert_eq!(missing, vec!["nope".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_copy_never_writes_through_a_symlink_or_opens_a_fifo() {
+        let repo = repo();
+        std::fs::write(repo.path().join(".gitignore"), "cache/\nlinked\n").unwrap();
+        run(repo.path(), &["add", ".gitignore"]);
+        run(repo.path(), &["commit", "-q", "-m", "ignore"]);
+        let cache = repo.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("ok.txt"), "ok").unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(cache.join("pipe"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::create_dir_all(repo.path().join("linked")).unwrap();
+        std::fs::write(repo.path().join("linked/f"), "f").unwrap();
+
+        let scratch = tempfile::tempdir().unwrap();
+        let wt = scratch.path().join("wt");
+        std::fs::create_dir_all(scratch.path().join("s")).unwrap();
+        let start =
+            prepare_delegate(repo.path(), None, true, &scratch.path().join("s"), &wt).unwrap();
+        // A symlink already at a destination, as a tracked link at the base
+        // would be.
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), wt.join("linked")).unwrap();
+        let (copied, warnings) =
+            copy_ignored(&start, &[PathBuf::from("cache"), PathBuf::from("linked")]);
+        assert_eq!(copied, vec![PathBuf::from("cache")]);
+        assert_eq!(
+            std::fs::read_to_string(wt.join("cache/ok.txt")).unwrap(),
+            "ok"
+        );
+        assert!(!wt.join("cache/pipe").exists());
+        assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+        let all = warnings.join("\n");
+        assert!(all.contains("`linked`"), "{all}");
+        // Checked again before copying, whatever git says.
+        assert!(safe_destination(&wt, Path::new("linked/x")).is_err());
+        assert!(safe_destination(&wt, Path::new("linked")).is_err());
+        assert!(safe_destination(&wt, Path::new("fresh/x")).is_ok());
+        assert!(all.contains("skipped 1 entries"), "{all}");
+        remove_worktree(repo.path(), &wt);
+    }
+
+    #[test]
+    fn a_branch_from_a_removed_linked_worktree_is_pruned_from_the_git_dir() {
+        let repo = repo();
+        let linked = tempfile::tempdir().unwrap();
+        let linked = linked.path().join("linked");
+        run(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat",
+                linked.to_str().unwrap(),
+            ],
+        );
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(&linked, None, false, &job, &wt).unwrap();
+        std::fs::write(wt.join("n.txt"), "n\n").unwrap();
+        let changes =
+            collect_delegate(&start, "secondo/j-linked", "m", &job.join("diff.patch")).unwrap();
+        let head = changes.head.unwrap();
+        // What the delegate result records as `repository`.
+        let common = start.git_dir.parent().and_then(Path::parent).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(common).unwrap(),
+            std::fs::canonicalize(repo.path().join(".git")).unwrap()
+        );
+        remove_worktree(repo.path(), &wt);
+        run(
+            repo.path(),
+            &["worktree", "remove", "-f", linked.to_str().unwrap()],
+        );
+        assert_eq!(
+            prune_branch(&linked, "secondo/j-linked", &head),
+            BranchPrune::Unavailable
+        );
+        assert_eq!(
+            prune_branch(common, "secondo/j-linked", &head),
+            BranchPrune::Deleted
+        );
+    }
+
+    #[test]
+    fn a_branch_is_pruned_only_where_secondo_left_it() {
+        let repo = repo();
+        let head = git(repo.path(), &["rev-parse", "HEAD"], &[]).unwrap();
+        let head = head.trim();
+        run(repo.path(), &["branch", "secondo/j-1"]);
+        assert_eq!(
+            prune_branch(repo.path(), "secondo/j-1", head),
+            BranchPrune::Deleted
+        );
+        assert_eq!(
+            prune_branch(repo.path(), "secondo/j-1", head),
+            BranchPrune::Missing
+        );
+
+        // Moved past secondo's commit: kept.
+        run(repo.path(), &["branch", "secondo/j-2"]);
+        let other = repo.path().join("b.txt");
+        std::fs::write(&other, "two\n").unwrap();
+        run(repo.path(), &["checkout", "-q", "secondo/j-2"]);
+        run(repo.path(), &["add", "b.txt"]);
+        run(repo.path(), &["commit", "-q", "-m", "mine"]);
+        run(repo.path(), &["checkout", "-q", "main"]);
+        assert_eq!(
+            prune_branch(repo.path(), "secondo/j-2", head),
+            BranchPrune::Kept
+        );
+
+        // Checked out in a worktree: kept.
+        run(repo.path(), &["branch", "secondo/j-3"]);
+        let wt = tempfile::tempdir().unwrap();
+        let wt_path = wt.path().join("wt");
+        run(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                wt_path.to_str().unwrap(),
+                "secondo/j-3",
+            ],
+        );
+        assert_eq!(
+            prune_branch(repo.path(), "secondo/j-3", head),
+            BranchPrune::Kept
+        );
+
+        // Being rebased, so HEAD is detached: kept.
+        run(repo.path(), &["branch", "secondo/j-4"]);
+        run(repo.path(), &["checkout", "-q", "--detach"]);
+        let rebase = repo.path().join(".git").join("rebase-merge");
+        std::fs::create_dir_all(&rebase).unwrap();
+        std::fs::write(rebase.join("head-name"), "refs/heads/secondo/j-4\n").unwrap();
+        assert_eq!(
+            prune_branch(repo.path(), "secondo/j-4", head),
+            BranchPrune::Kept
+        );
+        std::fs::remove_dir_all(&rebase).unwrap();
+        assert_eq!(
+            prune_branch(repo.path(), "secondo/j-4", head),
+            BranchPrune::Deleted
+        );
+
+        assert_eq!(
+            prune_branch(&repo.path().join("gone"), "secondo/j-1", head),
+            BranchPrune::Unavailable
+        );
     }
 
     #[test]
@@ -1077,6 +2025,301 @@ mod tests {
             !removed.iter().any(|r| r == "GIT_CONFIG_GLOBAL"),
             "{removed:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_removes_new_symlinks_that_point_outside() {
+        use std::os::unix::fs::symlink;
+        let repo = repo();
+        // The base tracks an outside link and an inside one.
+        symlink("/usr", repo.path().join("kept")).unwrap();
+        symlink("a.txt", repo.path().join("tracked")).unwrap();
+        run(repo.path(), &["add", "kept", "tracked"]);
+        run(repo.path(), &["commit", "-q", "-m", "links"]);
+        // An ignored link in the caller's tree that the run never sees.
+        std::fs::write(repo.path().join(".git/info/exclude"), ".venv\n").unwrap();
+        symlink("/usr", repo.path().join(".venv")).unwrap();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        std::fs::create_dir_all(wt.join("sub")).unwrap();
+        std::fs::create_dir_all(wt.join("venv")).unwrap();
+        std::fs::write(wt.join(".gitignore"), "venv/\n").unwrap();
+        std::fs::write(wt.join("foo"), "decoy\n").unwrap();
+        std::fs::remove_file(wt.join("tracked")).unwrap();
+        for (target, link) in [
+            ("/etc", "abs"),
+            ("../../outside", "rel"),
+            ("../../x", "sub/up"),
+            (".git/config", "gitlink"),
+            ("../.GIT", "sub/gitcase"),
+            (".", "p"),
+            ("p/p/p/../../..", "chain"),
+            ("P/..", "case_chain"),
+            ("d\\e/..", "backslash"),
+            ("kept/bin", "through_kept"),
+            ("KEPT/bin", "through_kept_case"),
+            ("kept", "to_kept"),
+            (".venv/bin", "through_caller"),
+            ("/etc", ":(icase)FOO"),
+            ("/etc", "tracked"),
+            ("a.txt", "inside"),
+            ("../a.txt", "sub/parent"),
+            ("/usr", "venv/python"),
+        ] {
+            symlink(target, wt.join(link)).unwrap();
+        }
+        // A link the run made hard to delete is still left out.
+        std::fs::create_dir_all(wt.join("locked")).unwrap();
+        symlink("/etc", wt.join("locked").join("evil")).unwrap();
+        let perms = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(wt.join("locked"), perms(0o555)).unwrap();
+
+        let changes =
+            collect_delegate(&start, "secondo/j-links", "m", &job.join("diff.patch")).unwrap();
+        std::fs::set_permissions(wt.join("locked"), perms(0o755)).unwrap();
+        assert_eq!(
+            changes.removed_symlinks,
+            vec![
+                ":(icase)FOO",
+                "abs",
+                "backslash",
+                "case_chain",
+                "chain",
+                "gitlink",
+                "locked/evil",
+                "rel",
+                "sub/gitcase",
+                "sub/up",
+                "through_caller",
+                "through_kept",
+                "through_kept_case",
+                "to_kept",
+                "tracked",
+            ]
+        );
+        // The decoy and the tracked link's base version are kept.
+        assert_eq!(
+            changes.changed_files,
+            vec![".gitignore", "foo", "inside", "p", "sub/parent"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_removes_new_links_that_redirect_existing_ones() {
+        use std::os::unix::fs::symlink;
+        let repo = repo();
+        // The base tracks a/b/f and d -> a/b/../.., which resolves to the root.
+        std::fs::create_dir_all(repo.path().join("a/b")).unwrap();
+        std::fs::write(repo.path().join("a/b/f"), "f\n").unwrap();
+        symlink("a/b/../..", repo.path().join("d")).unwrap();
+        run(repo.path(), &["add", "a", "d"]);
+        run(repo.path(), &["commit", "-q", "-m", "base"]);
+        // Only the caller's tree has x/y and an ignored link through it.
+        std::fs::write(repo.path().join(".git/info/exclude"), "cache\nx/y/\n").unwrap();
+        std::fs::create_dir_all(repo.path().join("x/y")).unwrap();
+        symlink("x/y/../..", repo.path().join("cache")).unwrap();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        std::fs::remove_dir_all(wt.join("a/b")).unwrap();
+        symlink(".", wt.join("a/b")).unwrap();
+        std::fs::create_dir_all(wt.join("x")).unwrap();
+        symlink("..", wt.join("x/y")).unwrap();
+        symlink("a", wt.join("ok")).unwrap();
+
+        let changes =
+            collect_delegate(&start, "secondo/j-redir", "m", &job.join("diff.patch")).unwrap();
+        assert_eq!(changes.removed_symlinks, vec!["a/b", "x/y"]);
+        assert_eq!(changes.changed_files, vec!["a/b/f", "ok"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_removes_new_links_that_redirect_through_a_chain() {
+        use std::os::unix::fs::symlink;
+        let repo = repo();
+        // f -> x, e -> f, d -> e/..: d is the root. g2 dangles; h -> g2, k -> h/..
+        std::fs::create_dir_all(repo.path().join("x")).unwrap();
+        std::fs::write(repo.path().join("x/1"), "1\n").unwrap();
+        for (target, link) in [
+            ("x", "f"),
+            ("f", "e"),
+            ("e/..", "d"),
+            ("g2", "h"),
+            ("h/..", "k"),
+            ("/usr", "kept"),
+            ("Y/kept/bin", "docs"),
+        ] {
+            symlink(target, repo.path().join(link)).unwrap();
+        }
+        run(repo.path(), &["add", "-A"]);
+        run(repo.path(), &["commit", "-q", "-m", "chains"]);
+        // The caller's ignored link climbs through the tracked e.
+        std::fs::write(repo.path().join(".git/info/exclude"), "cache\n").unwrap();
+        symlink("e/..", repo.path().join("cache")).unwrap();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        // Retarget the tracked f, make the dangling g2 a link, and give
+        // docs -> Y/kept/bin (no ..) a Y that leads to kept -> /usr.
+        std::fs::remove_file(wt.join("f")).unwrap();
+        symlink(".", wt.join("f")).unwrap();
+        symlink(".", wt.join("g2")).unwrap();
+        symlink(".", wt.join("Y")).unwrap();
+
+        let changes =
+            collect_delegate(&start, "secondo/j-chain", "m", &job.join("diff.patch")).unwrap();
+        assert_eq!(changes.removed_symlinks, vec!["Y", "f", "g2"]);
+        assert!(
+            changes.changed_files.is_empty(),
+            "{:?}",
+            changes.changed_files
+        );
+    }
+
+    #[test]
+    fn redirectable_paths_are_the_ones_resolving_a_link_visits() {
+        let r = |link, target, links| super::redirectable(link, target, links, "/repo").unwrap();
+        let none = std::collections::HashMap::new();
+        assert_eq!(r("d", "a/b/../..", &none), vec!["a", "a/b"]);
+        assert_eq!(r("s/d", "A/../c", &none), vec!["s/a", "s/c"]);
+        assert_eq!(
+            r("d", "X/kept/bin", &none),
+            vec!["x", "x/kept", "x/kept/bin"]
+        );
+        assert!(r("d", "../a", &none).is_empty());
+        // Through a chain e -> g, d -> e/..: both e and g matter.
+        let links = std::collections::HashMap::from([
+            ("e".to_string(), vec!["g".to_string()]),
+            ("loop".to_string(), vec!["loop".to_string()]),
+            ("c".to_string(), vec!["p".to_string(), "q".to_string()]),
+        ]);
+        assert_eq!(r("d", "e/..", &links), vec!["e", "g"]);
+        // A walk too long to finish is reported, not cut short.
+        assert!(super::redirectable("d", "loop/..", &links, "/repo").is_none());
+        // An absolute target into the repository is walked from its root.
+        assert_eq!(r("s/d", "/repo/Y/kept", &none), vec!["y", "y/kept"]);
+        assert!(
+            r("d", "/usr/bin", &none)
+                .iter()
+                .all(|p| !p.starts_with('y'))
+        );
+        // Both of two links that differ only in case are followed.
+        let mut both = r("d", "c", &links);
+        both.sort();
+        assert_eq!(both, vec!["c", "p", "q"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_restores_a_base_link_turned_into_a_directory() {
+        use std::os::unix::fs::symlink;
+        let repo = repo();
+        std::fs::create_dir_all(repo.path().join("a/b")).unwrap();
+        std::fs::write(repo.path().join("a/b/f"), "f\n").unwrap();
+        symlink("a/b", repo.path().join("e")).unwrap();
+        symlink("e/../..", repo.path().join("d")).unwrap();
+        run(repo.path(), &["add", "-A"]);
+        run(repo.path(), &["commit", "-q", "-m", "base"]);
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        std::fs::remove_file(wt.join("e")).unwrap();
+        std::fs::create_dir_all(wt.join("e")).unwrap();
+        std::fs::write(wt.join("e/file"), "x\n").unwrap();
+        symlink(".", wt.join("e/x")).unwrap();
+        // A path that differs only in case goes too: a case-insensitive
+        // checkout would make it the same directory.
+        std::fs::write(wt.join("e/upper"), "u\n").unwrap();
+        let blob = git(&wt, &["hash-object", "-w", "e/upper"], &[]).unwrap();
+        let entry = format!("100644,{},E/upper", blob.trim());
+        run(&wt, &["update-index", "--add", "--cacheinfo", &entry]);
+        std::fs::write(wt.join("kept.txt"), "k\n").unwrap();
+
+        let changes =
+            collect_delegate(&start, "secondo/j-dir", "m", &job.join("diff.patch")).unwrap();
+        // On a case-sensitive filesystem `add -A` drops E/upper itself.
+        assert!(changes.removed_symlinks.contains(&"e".to_string()));
+        assert_eq!(changes.changed_files, vec!["kept.txt"]);
+        let tree = git(
+            repo.path(),
+            &["ls-tree", "-r", "--name-only", "secondo/j-dir"],
+            &[],
+        )
+        .unwrap();
+        assert!(
+            !tree.lines().any(|l| l.to_lowercase().starts_with("e/")),
+            "{tree}"
+        );
+    }
+
+    #[test]
+    fn link_targets_are_refused_by_a_strict_rule() {
+        for target in [
+            "..\0",
+            ".git\0/hooks",
+            ".git::$INDEX_ALLOCATION/config",
+            "C:/x",
+            "a\tb",
+            "caf\u{e9}",
+            "a\\b",
+            "a/../b",
+            "/etc",
+            "../x",
+        ] {
+            assert!(link_path("l", target).is_none(), "{target:?}");
+        }
+        assert_eq!(
+            link_path("sub/l", "../a/b"),
+            Some(vec!["a".into(), "a/b".into()])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_runs_own_commits_is_not_kept_in_history() {
+        use std::os::unix::fs::symlink;
+        let repo = repo();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        // The backend commits an outside link, then commits its removal.
+        symlink("/etc", wt.join("evil")).unwrap();
+        let commit = |msg: &str| {
+            run(&wt, &["add", "-A"]);
+            run(
+                &wt,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-q",
+                    "-m",
+                    msg,
+                ],
+            );
+        };
+        commit("add link");
+        std::fs::remove_file(wt.join("evil")).unwrap();
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+        commit("remove link");
+
+        let changes =
+            collect_delegate(&start, "secondo/j-hist", "m", &job.join("diff.patch")).unwrap();
+        assert!(changes.squashed);
+        let log = git(
+            repo.path(),
+            &[
+                "log",
+                "--raw",
+                "--format=%s",
+                &format!("{}..secondo/j-hist", start.base),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert!(!log.contains("evil"), "{log}");
+        assert_eq!(changes.changed_files, vec!["b.txt"]);
     }
 
     #[test]

@@ -5,8 +5,7 @@ a task, from Claude Code, Codex or any MCP client.
 
 > Status: in development. `secondo serve`, `secondo doctor`, `secondo_backends`,
 > `secondo_config`, `secondo_ask`, `secondo_review`, `secondo_challenge`, `secondo_delegate`
-> and the job tools work; delegate's cleanup TTLs, `worktree_copy` and slash
-> command are still to come. This README
+> and the job tools work. This README
 > describes the v0.1 target and is written first, so the code can be built to
 > it. The tool table says what works today.
 
@@ -86,7 +85,7 @@ claude plugin install secondo@secondo
 
 Or in a session: `/plugin install secondo --marketplace joshrotenberg/secondo`.
 Slash commands: `/secondo:review`, `/secondo:challenge`, `/secondo:ask`,
-`/secondo:jobs`, `/secondo:setup`, `/secondo:feedback`.
+`/secondo:delegate`, `/secondo:jobs`, `/secondo:setup`, `/secondo:feedback`.
 
 Codex:
 
@@ -197,7 +196,7 @@ secondo never silently starts over.
 | `secondo_ask` | Read-only question or second opinion. Works today |
 | `secondo_review` | Reviews the working tree, staged changes, a branch or a commit. Returns findings and coverage. Works today |
 | `secondo_challenge` | Argues against a plan, a decision, files or a diff. Returns a verdict, findings and the assumptions tested. Works today |
-| `secondo_delegate` | Does a task in a temporary worktree and returns the change as a branch and a diff, never applied to your tree. Works today, without cleanup TTLs or `worktree_copy` yet |
+| `secondo_delegate` | Does a task in a temporary worktree and returns the change as a branch and a diff, never applied to your tree. Works today |
 | `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free. Work today |
 
 ### Resources and prompts
@@ -209,6 +208,7 @@ For clients that read MCP resources, each job's files are available by URI:
 | `secondo://jobs/{id}/result` | The result envelope as JSON: final once the job has finished, its current state while it runs |
 | `secondo://jobs/{id}/log` | The backend's raw output, one JSON event per line; the last 1 MiB |
 | `secondo://jobs/{id}/diff` | The diff a review (or a challenge of git changes) read, or the change a delegate job made |
+| `secondo://jobs/{id}/commands` | The shell commands a delegate job's backend ran, as JSON |
 
 ### Delegate
 
@@ -231,12 +231,51 @@ not exist, Bash is not allowed and the result says so. `sandbox: "inherit"`
 leaves it to the CLI's own config, and `sandbox: "full"` needs
 `allow_full_access = true` in the user config.
 
+The worktree has your tracked files (and, by default, your uncommitted and
+untracked ones), but not ignored ones. List those the task needs in
+`worktree_copy`, such as `[".env", "node_modules"]`, relative to the
+workspace; `[delegate] worktree_copy` in the config adds to it. They are
+copied (cloned on APFS and on Linux filesystems with reflinks) before the
+backend starts, up to 200,000 files or 120 seconds. A path that leaves the
+workspace or names `.git` is refused. A path that the job's base commit does
+not ignore, that has tracked files, or whose place in the worktree is taken
+is skipped with a warning. Copies never go in the job's commit, even if the
+run edits `.gitignore`. Inside a copied directory only files, directories
+and, on Unix, symlinks are copied.
+
 When the job ends, secondo commits what is left in the worktree to the branch
 `secondo/<job-id>`, removes the worktree and keeps the branch. The result adds
-`branch`, `base`, `changed_files`, `diff_stat`, `diff` (the resource URI) and
+`branch`, `commit` (the branch tip), `base`, `changed_files`, `diff_stat`,
+`diff` (the resource URI) and
 `take`, the commands to bring the change in: `git cherry-pick` or
 `git diff ... | git apply`. A job that changed nothing makes no branch. Work
 from a job that failed or timed out is collected the same way.
+
+To build on a delegate job, pass its ID as `continue_from`. secondo
+resumes that job's backend session in a fresh worktree at the same path
+(Claude Code finds a session by its directory), starting from the earlier
+result. The new work goes on a new branch on top of the earlier one; the
+result names `continued_from`, and its `take` brings in the whole chain.
+The backend and workspace come from the earlier job, and `base` and
+`include_uncommitted` do not apply. Delegate jobs keep their backend
+session for this, so they show up in the CLI's own session list.
+
+The result also lists the shell commands the backend ran: `commands` (the
+first 100, each with `command` cut to 300 characters, `exit_code` and
+`status`), `commands_total` and `commands_resource`, which has them all
+(up to 2,000, each up to 2,000 characters; a cut one has `truncated`). They
+come from the CLI's event log: Claude Code `Bash` tool calls and Codex
+`command_execution` items. Claude Code reports an exit code only for a
+failed command, read from its "Exit code N" message. `status` is
+`completed`, `failed`, `declined` (refused before it ran), `background`
+(started in the background; its outcome is not in the log) or `unknown`
+(still running when the job stopped).
+
+When a server starts, it removes worktree directories that jobs left behind
+(a killed server, say) an hour after the job ended, and deletes the `secondo/<job-id>` branches of
+delegate jobs that finished more than `[delegate] branch_ttl_days` ago
+(default 7, user config only, 0 keeps them). A branch that moved past the
+commit secondo made, or that is checked out, rebased or bisected, is kept. A user config that fails to load deletes no branches.
 
 Resources are read on demand; secondo does not offer resource subscriptions.
 
@@ -248,6 +287,7 @@ prompt per verb. Each returns an instruction to call the matching tool:
 | `secondo_ask` | `question` (required) |
 | `secondo_review` | `target` (`working_tree`, `staged`, `branch` or `commit`), `base` (needed for `branch`), `commit`, `focus` |
 | `secondo_challenge` | `subject` (required, text), `focus` |
+| `secondo_delegate` | `task` (required), `from_job` |
 
 ## Hooks
 

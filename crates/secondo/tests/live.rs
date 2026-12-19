@@ -302,3 +302,72 @@ async fn live_codex() {
         smoke("codex").await;
     }
 }
+
+/// A delegate job and a continuation of it: the continuation resumes the
+/// same backend session (it knows what it did) and builds on the branch.
+async fn delegate_continue(backend: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let work = repo(dir.path());
+    let mut server = Server::start(dir.path(), &work).await;
+    let first = server
+        .call(
+            "secondo_delegate",
+            args(
+                backend,
+                json!({"task": "Create a file named codeword.txt containing the single word: heron"}),
+            ),
+        )
+        .await;
+    report("delegate", &first);
+    assert_eq!(first["ok"], true, "{first}");
+    assert!(first["result"]["branch"].is_string(), "{first}");
+    let id = first["job"]["id"].as_str().unwrap();
+    let second = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "Add a second line to the file you created in your previous turn: done. \
+                Then state that file's name.", "continue_from": id}),
+        )
+        .await;
+    report("delegate continue_from", &second);
+    assert_eq!(second["ok"], true, "{second}");
+    assert_eq!(second["result"]["continued_from"], id);
+    let branch = second["result"]["branch"].as_str().unwrap();
+    let out = std::process::Command::new("git")
+        .current_dir(&work)
+        .args(["show", &format!("{branch}:codeword.txt")])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("heron") && text.contains("done"), "{text}");
+
+    // A chain: the third job resumes the same session at the same path.
+    let second_id = second["job"]["id"].as_str().unwrap();
+    let third = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "Add a third line to that same file: end", "continue_from": second_id}),
+        )
+        .await;
+    report("delegate chain", &third);
+    assert_eq!(third["ok"], true, "{third}");
+    let branch = third["result"]["branch"].as_str().unwrap();
+    let out = std::process::Command::new("git")
+        .current_dir(&work)
+        .args(["show", &format!("{branch}:codeword.txt")])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("heron") && text.contains("done") && text.contains("end"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "calls a real model; run with SECONDO_LIVE=1 and --ignored"]
+async fn live_claude_delegate_continue() {
+    if live() {
+        delegate_continue("claude").await;
+    }
+}

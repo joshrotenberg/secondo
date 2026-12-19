@@ -142,6 +142,32 @@ struct Handle {
 }
 
 /// Owns this server's jobs.
+/// How old a worktree directory with no job record must be before cleanup
+/// removes it.
+const UNRECORDED_WORKTREE_GRACE: Duration = Duration::from_secs(600);
+
+/// How long after a job finished cleanup waits before removing a worktree
+/// it left.
+const FINISHED_WORKTREE_GRACE: Duration = Duration::from_secs(60 * 60);
+
+/// The claim file next to a worktree directory.
+fn claim_file(worktree: &Path) -> PathBuf {
+    let mut name = worktree.file_name().unwrap_or_default().to_os_string();
+    name.push(".claim");
+    worktree.with_file_name(name)
+}
+
+/// What [`Supervisor::cleanup`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Cleanup {
+    /// Worktree directories removed.
+    pub worktrees_removed: usize,
+    /// `secondo/*` branches deleted.
+    pub branches_deleted: usize,
+    /// Branches past their TTL kept because they moved or are checked out.
+    pub branches_kept: usize,
+}
+
 pub struct Supervisor {
     state_dir: PathBuf,
     db: Arc<Db>,
@@ -241,6 +267,170 @@ impl Supervisor {
         self.record(id)?;
         let path = self.jobs_dir.join(id).join(name);
         Ok(path.is_file().then_some(path))
+    }
+
+    /// Remove what finished delegate and review jobs left behind: worktree
+    /// directories of jobs that are no longer running, and, with
+    /// `branch_ttl`, the `secondo/<job>` branches of delegate jobs that
+    /// finished longer ago than that and still point at the commit secondo
+    /// made. Blocking; run it off the request path.
+    pub fn cleanup(&self, branch_ttl: Option<Duration>) -> Cleanup {
+        self.cleanup_with(branch_ttl, FINISHED_WORKTREE_GRACE)
+    }
+
+    /// [`Supervisor::cleanup`], removing the worktree of a job only once it
+    /// finished `grace` ago.
+    pub fn cleanup_with(&self, branch_ttl: Option<Duration>, grace: Duration) -> Cleanup {
+        let grace_ms = i64::try_from(duration_ms(grace)).unwrap_or(i64::MAX);
+        let mut report = Cleanup::default();
+        let now = now_ms();
+        if let Ok(entries) = std::fs::read_dir(self.state_dir.join("worktrees")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                // Claim files, and worktrees a live claim holds (a continued
+                // delegate job works under the earlier job's name).
+                if !path.is_dir() || self.worktree_claimed(&path) {
+                    continue;
+                }
+                let id = entry.file_name().to_string_lossy().into_owned();
+                let record = self.db.get(&id);
+                let stale = match &record {
+                    // Finished a while ago: a job the orphan sweep failed
+                    // may still be collected by its own server for a moment
+                    // (a heartbeat that looks stale after system sleep).
+                    Ok(Some(record)) => {
+                        record.info.state.is_terminal()
+                            && self
+                                .db
+                                .finished_at(&id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|t| now.saturating_sub(t) >= grace_ms)
+                    }
+                    // A job being started has its worktree before its
+                    // record: leave young directories alone.
+                    Ok(None) => entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > UNRECORDED_WORKTREE_GRACE),
+                    Err(_) => false,
+                };
+                if !stale {
+                    continue;
+                }
+                // Never trust the worktree's own `.git` file to say where its
+                // repository is: the backend could write it.
+                match record {
+                    Ok(Some(record)) => crate::git::remove_worktree(&repository(&record), &path),
+                    _ => {
+                        let _ = std::fs::remove_dir_all(&path);
+                    }
+                }
+                report.worktrees_removed += 1;
+            }
+        }
+        let Some(ttl) = branch_ttl else {
+            return report;
+        };
+        let before = now.saturating_sub(i64::try_from(duration_ms(ttl)).unwrap_or(i64::MAX));
+        for record in self.db.delegates_to_prune(before).unwrap_or_default() {
+            let result = record.envelope.as_ref().and_then(|e| e.result.as_ref());
+            let branch = result.and_then(|r| r["branch"].as_str());
+            let commit = result.and_then(|r| r["commit"].as_str());
+            let workspace = Path::new(&record.info.workspace);
+            let outcome = match (branch, commit) {
+                (Some(branch), Some(commit)) => {
+                    let repo = repository(&record);
+                    match crate::git::prune_branch(&repo, branch, commit) {
+                        // Git may refuse the git directory itself (a bare
+                        // repository with safe.bareRepository=explicit).
+                        crate::git::BranchPrune::Unavailable if repo != workspace => {
+                            crate::git::prune_branch(workspace, branch, commit)
+                        }
+                        outcome => outcome,
+                    }
+                }
+                // No branch was made, or the job predates `commit`.
+                _ => crate::git::BranchPrune::Missing,
+            };
+            match outcome {
+                crate::git::BranchPrune::Deleted => report.branches_deleted += 1,
+                crate::git::BranchPrune::Kept | crate::git::BranchPrune::Unavailable => {
+                    report.branches_kept += 1;
+                    continue;
+                }
+                crate::git::BranchPrune::Missing => {}
+            }
+            // The branch is gone: the stored result stops offering it. Only
+            // where git was asked; a job without `commit` was not checked.
+            let updated = (branch.is_some() && commit.is_some())
+                .then(|| {
+                    let diff = job_dir(&self.state_dir, &record.info.id).join("diff.patch");
+                    let deleted = outcome == crate::git::BranchPrune::Deleted;
+                    pruned_envelope(&record, &diff, deleted)
+                })
+                .flatten();
+            let _ = self
+                .db
+                .mark_branch_pruned(&record.info.id, updated.as_ref());
+        }
+        report
+    }
+
+    /// Claim the worktree path `path` for job `job_id`, which will work
+    /// there under another job's name. Fails when a running job, or one
+    /// still starting, holds it. A claim left by a job that ended is taken
+    /// over. Release it with [`Supervisor::release_worktree`].
+    pub fn claim_worktree(&self, path: &Path, job_id: &str) -> Result<(), String> {
+        let claim = claim_file(path);
+        if let Some(parent) = claim.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&claim)
+            {
+                Ok(mut f) => {
+                    use std::io::Write as _;
+                    return f.write_all(job_id.as_bytes()).map_err(|e| e.to_string());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if self.worktree_claimed(path) {
+                        return Err("in use".to_string());
+                    }
+                    let _ = std::fs::remove_file(&claim);
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("in use".to_string())
+    }
+
+    /// Release a claim made by [`Supervisor::claim_worktree`].
+    pub fn release_worktree(path: &Path) {
+        let _ = std::fs::remove_file(claim_file(path));
+    }
+
+    /// Whether a live claim holds `path`: its job is running, or has no
+    /// record yet and claimed it recently.
+    pub fn worktree_claimed(&self, path: &Path) -> bool {
+        let claim = claim_file(path);
+        let Ok(id) = std::fs::read_to_string(&claim) else {
+            return false;
+        };
+        match self.db.get(id.trim()) {
+            Ok(Some(record)) => !record.info.state.is_terminal(),
+            Ok(None) => std::fs::metadata(&claim)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_none_or(|age| age < UNRECORDED_WORKTREE_GRACE),
+            Err(_) => true,
+        }
     }
 
     /// Where a job's worktree goes.
@@ -509,6 +699,11 @@ impl Supervisor {
                 }
             }
         }
+    }
+
+    /// A finished delegate job that continued job `id`, if any.
+    pub fn continued_by(&self, id: &str) -> Option<String> {
+        self.db.continued_by(id).ok().flatten()
     }
 
     /// One job's record.
@@ -916,6 +1111,47 @@ fn rfc3339_now() -> String {
 
 fn duration_ms(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1)
+}
+
+/// Where to run git for a delegate job's cleanup: the repository's git
+/// directory as the result recorded it, since a job started from a linked
+/// worktree outlives that worktree; else the workspace.
+fn repository(record: &JobRecord) -> PathBuf {
+    record
+        .envelope
+        .as_ref()
+        .and_then(|e| e.result.as_ref())
+        .and_then(|r| r["repository"].as_str())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| PathBuf::from(&record.info.workspace))
+}
+
+/// A delegate result whose branch cleanup deleted, or that was gone
+/// already: `branch` is null and `take` applies the whole patch from the
+/// job's directory (the diff resource serves only its last MiB).
+fn pruned_envelope(record: &JobRecord, diff: &Path, deleted: bool) -> Option<Envelope> {
+    let mut envelope = record.envelope.clone()?;
+    let result = envelope.result.as_mut()?;
+    let branch = result["branch"].as_str()?.to_string();
+    let mut take = vec![format!("git apply '{}'", diff.display())];
+    if result["includes_uncommitted"].as_bool() == Some(true) {
+        take.push(
+            "The diff starts from a snapshot of your uncommitted changes, so apply it to a \
+             tree that still has them."
+                .to_string(),
+        );
+    }
+    result["branch"] = serde_json::Value::Null;
+    result["take"] = serde_json::json!(take);
+    envelope.warnings.push(if deleted {
+        format!(
+            "branch {branch} was deleted by cleanup after branch_ttl_days; take the diff instead"
+        )
+    } else {
+        format!("branch {branch} no longer exists; take the diff instead")
+    });
+    Some(envelope)
 }
 
 #[cfg(test)]

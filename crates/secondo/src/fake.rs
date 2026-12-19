@@ -13,7 +13,8 @@
 //!   time), `#child` (start a grandchild that sleeps a long time and
 //!   write its PID to `<file stem>.child`), and `#write <path>=<text>`
 //!   (write `<text>` and a newline to `<path>`, relative to the working
-//!   directory, as a backend editing files would).
+//!   directory, as a backend editing files would), and `#copy <from>=<to>`
+//!   (copy a file, so a test can see what the run could read).
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -85,6 +86,11 @@ pub fn run(script: &Path) -> ExitCode {
         } else if let Some(spec) = line.strip_prefix("#write ") {
             if let Some((path, body)) = spec.split_once('=') {
                 let _ = std::fs::write(path.trim(), format!("{body}\n"));
+            }
+        } else if let Some(spec) = line.strip_prefix("#copy ") {
+            // `#copy from=to`: shows a later check what the run could see.
+            if let Some((from, to)) = spec.split_once('=') {
+                let _ = std::fs::copy(from.trim(), to.trim());
             }
         } else if line == "#hang" {
             let _ = out.flush();

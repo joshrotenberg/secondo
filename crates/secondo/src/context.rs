@@ -243,6 +243,15 @@ pub(crate) fn resolve_continue(
                 ),
             ));
         }
+        if record.info.kind == "delegate" && tool != "secondo_delegate" {
+            return Err(ErrorInfo::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "job {id} is a delegate job: continue it with secondo_delegate, or pass it as \
+                     `from_job` to discuss its result"
+                ),
+            ));
+        }
         let session = record
             .envelope
             .as_ref()
