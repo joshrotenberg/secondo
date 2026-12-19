@@ -351,8 +351,15 @@ impl Supervisor {
                 }
                 crate::git::BranchPrune::Missing => {}
             }
-            // The branch is gone: the stored result stops offering it.
-            let updated = branch.and_then(|_| pruned_envelope(&record));
+            // The branch is gone: the stored result stops offering it. Only
+            // where git was asked; a job without `commit` was not checked.
+            let updated = (branch.is_some() && commit.is_some())
+                .then(|| {
+                    let diff = job_dir(&self.state_dir, &record.info.id).join("diff.patch");
+                    let deleted = outcome == crate::git::BranchPrune::Deleted;
+                    pruned_envelope(&record, &diff, deleted)
+                })
+                .flatten();
             let _ = self
                 .db
                 .mark_branch_pruned(&record.info.id, updated.as_ref());
@@ -1050,20 +1057,29 @@ fn repository(record: &JobRecord) -> PathBuf {
 }
 
 /// A delegate result whose branch cleanup deleted, or that was gone
-/// already: `branch` is null and `take` applies the diff resource, which
-/// stays served.
-fn pruned_envelope(record: &JobRecord) -> Option<Envelope> {
+/// already: `branch` is null and `take` applies the whole patch from the
+/// job's directory (the diff resource serves only its last MiB).
+fn pruned_envelope(record: &JobRecord, diff: &Path, deleted: bool) -> Option<Envelope> {
     let mut envelope = record.envelope.clone()?;
     let result = envelope.result.as_mut()?;
     let branch = result["branch"].as_str()?.to_string();
-    let diff = format!("secondo://jobs/{}/diff", record.info.id);
+    let mut take = vec![format!("git apply '{}'", diff.display())];
+    if result["includes_uncommitted"].as_bool() == Some(true) {
+        take.push(
+            "The diff starts from a snapshot of your uncommitted changes, so apply it to a \
+             tree that still has them."
+                .to_string(),
+        );
+    }
     result["branch"] = serde_json::Value::Null;
-    result["take"] = serde_json::json!([format!(
-        "Read {diff} and apply it with `git apply`; the branch is no longer there."
-    )]);
-    envelope.warnings.push(format!(
-        "branch {branch} was deleted by cleanup after branch_ttl_days; the diff is still at {diff}"
-    ));
+    result["take"] = serde_json::json!(take);
+    envelope.warnings.push(if deleted {
+        format!(
+            "branch {branch} was deleted by cleanup after branch_ttl_days; take the diff instead"
+        )
+    } else {
+        format!("branch {branch} no longer exists; take the diff instead")
+    });
     Some(envelope)
 }
 
