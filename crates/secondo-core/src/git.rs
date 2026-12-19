@@ -763,6 +763,10 @@ pub struct DelegateChanges {
     /// worktree: links that point outside it or could redirect an existing
     /// link, and base links the run turned into directories.
     pub removed_symlinks: Vec<String>,
+    /// Base links whose resolution could not be followed to the end (too
+    /// many links or steps, or an outside link that cannot be read or
+    /// depends on the process following it), so every new link was left out.
+    pub unresolved_links: Vec<String>,
     /// The run's own commits touched symlinks, so the result was made one
     /// commit on the base.
     pub squashed: bool,
@@ -868,15 +872,23 @@ fn redirectable(
     let split = |t: &str| -> Queue { t.split('/').map(str::to_string).collect() };
     let mut out = Vec::new();
     let mut stack: Vec<State> = Vec::new();
+    // A state seen before leads nowhere new: a looping link, such as
+    // `loop -> loop`, ends its own branch of the walk rather than all of it.
+    let mut seen: std::collections::HashSet<(Vec<String>, Vec<String>)> =
+        std::collections::HashSet::new();
     let mut parts: Vec<String> = link.split('/').map(str::to_string).collect();
     parts.pop();
     let mut steps = 0;
     if target.starts_with('/') {
         match walk_outside(Path::new("/"), split(target), root, &mut steps)? {
-            Some(rest) => stack.push((Vec::new(), rest, 0)),
+            Some(rest) => {
+                seen.insert((Vec::new(), rest.iter().cloned().collect()));
+                stack.push((Vec::new(), rest, 0));
+            }
             None => return Some(out),
         }
     } else {
+        seen.insert((parts.clone(), split(target).into_iter().collect()));
         stack.push((parts, split(target), 0));
     }
     while let Some((mut parts, mut queue, hops)) = stack.pop() {
@@ -915,10 +927,11 @@ fn redirectable(
                             if t.starts_with('/') {
                                 if let Some(rest) =
                                     walk_outside(Path::new("/"), q, root, &mut steps)?
+                                    && seen.insert((Vec::new(), rest.iter().cloned().collect()))
                                 {
                                     stack.push((Vec::new(), rest, hops + 1));
                                 }
-                            } else {
+                            } else if seen.insert((parts.clone(), q.iter().cloned().collect())) {
                                 stack.push((parts.clone(), q, hops + 1));
                             }
                         }
@@ -1031,7 +1044,7 @@ type RunRaw<'a> = &'a dyn Fn(&[&str], Option<&[u8]>) -> Result<Vec<u8>, String>;
 /// delete, or a placeholder file standing in for a link where
 /// `core.symlinks` is off, is judged as git will commit it. A path or
 /// target that is not UTF-8 is an error: it cannot be checked or named.
-fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<Vec<UnsafeLink>, String> {
+fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<LinkCheck, String> {
     let utf8 = |b: &[u8]| {
         std::str::from_utf8(b)
             .map(str::to_string)
@@ -1099,7 +1112,10 @@ fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<Vec<Uns
         });
     }
     if candidates.is_empty() {
-        return Ok(flagged);
+        return Ok(LinkCheck {
+            flagged,
+            unresolved: Vec::new(),
+        });
     }
     // The base tree's directories and links, with every link's target read
     // in one process. Names that are not UTF-8 are compared lossily.
@@ -1152,14 +1168,15 @@ fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<Vec<Uns
         }
     }
     let mut sensitive = std::collections::HashSet::new();
-    let mut complete = true;
+    let mut unresolved = Vec::new();
     let root = std::fs::canonicalize(caller).unwrap_or_else(|_| caller.to_path_buf());
     for (path, target) in &targets {
         match redirectable(path, target, &links, &root) {
             Some(paths) => sensitive.extend(paths),
-            None => complete = false,
+            None => unresolved.push(path.clone()),
         }
     }
+    let complete = unresolved.is_empty();
     let redirects = |p: &str| {
         let lower = p.to_lowercase();
         occupied.contains(&lower)
@@ -1184,7 +1201,19 @@ fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<Vec<Uns
         }
     }
     flagged.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(flagged)
+    unresolved.sort();
+    Ok(LinkCheck {
+        flagged,
+        unresolved,
+    })
+}
+
+/// What [`unsafe_symlinks`] found.
+struct LinkCheck {
+    flagged: Vec<UnsafeLink>,
+    /// Base links whose resolution could not be followed to the end, which
+    /// leaves every new link out.
+    unresolved: Vec<String>,
 }
 
 /// After a delegate run: commit everything left in the worktree, point
@@ -1263,7 +1292,10 @@ pub fn collect_delegate(
         unsafe_symlinks(&run_raw, &start.base, root)
             .map_err(|e| fail("could not check the symlinks", e))
     };
-    let unsafe_links = check()?;
+    let LinkCheck {
+        flagged: unsafe_links,
+        unresolved: unresolved_links,
+    } = check()?;
     for link in &unsafe_links {
         let args: Vec<&str> = if link.in_base {
             vec![
@@ -1286,7 +1318,7 @@ pub fn collect_delegate(
         };
         run_wt(&args, &[]).map_err(|e| fail("could not leave out a symlink", e))?;
     }
-    if !unsafe_links.is_empty() && !check()?.is_empty() {
+    if !unsafe_links.is_empty() && !check()?.flagged.is_empty() {
         return Err(fail(
             "could not leave out a symlink",
             "it was still staged".to_string(),
@@ -1346,6 +1378,7 @@ pub fn collect_delegate(
         return Ok(DelegateChanges {
             removed_git_entries,
             removed_symlinks,
+            unresolved_links,
             ..DelegateChanges::default()
         });
     }
@@ -1362,6 +1395,7 @@ pub fn collect_delegate(
         diff_bytes,
         removed_git_entries,
         removed_symlinks,
+        unresolved_links,
         squashed: own_commits_touch_links,
     })
 }
@@ -2281,6 +2315,42 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_looping_base_link_does_not_leave_out_every_new_link() {
+        use std::os::unix::fs::symlink;
+        let repo = repo();
+        std::fs::write(repo.path().join("a.txt"), "a\n").unwrap();
+        symlink("loop", repo.path().join("loop")).unwrap();
+        symlink("y", repo.path().join("x")).unwrap();
+        symlink("x", repo.path().join("y")).unwrap();
+        run(repo.path(), &["add", "-A"]);
+        run(repo.path(), &["commit", "-q", "-m", "base"]);
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        symlink("a.txt", wt.join("ok")).unwrap();
+        let changes =
+            collect_delegate(&start, "secondo/j-loop", "m", &job.join("diff.patch")).unwrap();
+        assert!(changes.removed_symlinks.is_empty(), "{changes:?}");
+        assert!(changes.unresolved_links.is_empty(), "{changes:?}");
+        assert_eq!(changes.changed_files, vec!["ok"]);
+
+        // One that grows without repeating cannot be followed: every new
+        // link is left out, and the base link is named.
+        let repo = super::tests::repo();
+        std::fs::write(repo.path().join("a.txt"), "a\n").unwrap();
+        symlink("grow/a", repo.path().join("grow")).unwrap();
+        run(repo.path(), &["add", "-A"]);
+        run(repo.path(), &["commit", "-q", "-m", "base"]);
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        symlink("a.txt", wt.join("ok")).unwrap();
+        let changes =
+            collect_delegate(&start, "secondo/j-grow", "m", &job.join("diff.patch")).unwrap();
+        assert_eq!(changes.removed_symlinks, vec!["ok"]);
+        assert_eq!(changes.unresolved_links, vec!["grow"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn collect_removes_new_links_that_redirect_through_a_chain() {
         use std::os::unix::fs::symlink;
         let repo = repo();
@@ -2341,11 +2411,19 @@ mod tests {
         let links = std::collections::HashMap::from([
             ("e".to_string(), vec!["g".to_string()]),
             ("loop".to_string(), vec!["loop".to_string()]),
+            ("x".to_string(), vec!["y".to_string()]),
+            ("y".to_string(), vec!["x".to_string()]),
+            ("grow".to_string(), vec!["grow/a".to_string()]),
             ("c".to_string(), vec!["p".to_string(), "q".to_string()]),
         ]);
         assert_eq!(r("d", "e/..", &links), vec!["e", "g"]);
-        // A walk too long to finish is reported, not cut short.
-        assert!(super::redirectable("d", "loop/..", &links, &root).is_none());
+        // A loop ends its own walk.
+        assert_eq!(r("d", "loop/..", &links), vec!["loop"]);
+        let mut cycle = r("d", "x/..", &links);
+        cycle.sort();
+        assert_eq!(cycle, vec!["x", "y"]);
+        // A walk that grows without repeating is reported, not cut short.
+        assert!(super::redirectable("d", "grow/..", &links, &root).is_none());
         // Under any spelling the filesystem resolves to the root: an
         // absolute path, a `..` detour, a symlinked directory outside, `..`
         // back in from above.

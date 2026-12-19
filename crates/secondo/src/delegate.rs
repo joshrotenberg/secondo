@@ -629,6 +629,14 @@ fn collect(
                     changes.removed_symlinks.join(", ")
                 ));
             }
+            if !changes.unresolved_links.is_empty() {
+                envelope.warnings.push(format!(
+                    "could not follow these base links to the end (too many links, or a target \
+                     that cannot be read or depends on the process following it), so every \
+                     new symlink was left out: {}",
+                    changes.unresolved_links.join(", ")
+                ));
+            }
             if changes.squashed {
                 envelope.warnings.push(
                     "the run's own commits changed symlinks, so the result branch holds one \
