@@ -176,9 +176,29 @@ pub fn render_codex(codex_home: Option<&Path>, longest_wait: u64) -> String {
         let _ = writeln!(out, "  unknown (no home directory)");
         return out;
     };
-    let config: Option<toml::Table> = std::fs::read_to_string(home.join("config.toml"))
-        .ok()
-        .and_then(|t| toml::from_str(&t).ok());
+    let path = home.join("config.toml");
+    // A missing file is no plugin; a broken one is a problem, since Codex
+    // itself will not start with it.
+    let config: Option<toml::Table> = match std::fs::read_to_string(&path) {
+        Err(_) => None,
+        Ok(text) => match toml::from_str(&text) {
+            Ok(table) => Some(table),
+            Err(e) => {
+                let line = e
+                    .span()
+                    .map(|s| text[..s.start.min(text.len())].matches('\n').count() + 1)
+                    .map(|n| format!(" (line {n})"))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "  problem: {} does not parse{line}: {}",
+                    path.display(),
+                    e.message()
+                );
+                return out;
+            }
+        },
+    };
     let enabled = config
         .as_ref()
         .and_then(|c| c.get("plugins")?.get(PLUGIN)?.get("enabled")?.as_bool());
@@ -191,7 +211,13 @@ pub fn render_codex(codex_home: Option<&Path>, longest_wait: u64) -> String {
             return out;
         }
         Some(false) => {
-            let _ = writeln!(out, "  installed but disabled in config.toml");
+            // Hooks and timeouts do not matter while the plugin is off.
+            let _ = writeln!(
+                out,
+                "  installed but disabled; to use it set `enabled = true` under [plugins.\"{PLUGIN}\"] in {}",
+                path.display()
+            );
+            return out;
         }
         Some(true) => {
             let _ = writeln!(out, "  installed and enabled");
@@ -396,5 +422,27 @@ trusted_hash = "sha256:z"
         let (out, _) = render_setup(&paths, dir.path(), Some(&user));
         assert!(out.contains("tool timeout: 660 s"), "{out}");
         assert!(!out.contains("problem: tool_timeout_sec"), "{out}");
+    }
+
+    #[test]
+    fn codex_broken_config_is_a_problem_and_disabled_is_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        write(&home.join("config.toml"), "model = \"x\"\nnot toml [[[\n");
+        let out = render_codex(Some(home), 120);
+        assert!(
+            out.contains("problem:") && out.contains("does not parse (line 2)"),
+            "{out}"
+        );
+        assert!(!out.contains("not installed"), "{out}");
+
+        write(
+            &home.join("config.toml"),
+            "[plugins.\"secondo@secondo\"]\nenabled = false\n",
+        );
+        let out = render_codex(Some(home), 120);
+        assert_eq!(out.lines().count(), 2, "{out}");
+        assert!(out.contains("enabled = true"), "{out}");
+        assert!(action_lines(&out).is_empty(), "{out}");
     }
 }
