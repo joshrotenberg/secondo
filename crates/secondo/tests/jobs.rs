@@ -1230,7 +1230,17 @@ async fn a_killed_servers_jobs_are_stopped_by_the_next_server() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(secondo_core::alive(pid), "backend died with the server");
 
-    let second = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    // Its own fakes: on Linux the running fake binary cannot be overwritten.
+    let other = dir.path().join("second");
+    std::fs::create_dir_all(&other).unwrap();
+    let state = dir.path().join("state");
+    let second = Server::start(
+        &other,
+        &claude_script(),
+        &codex_script(),
+        &[("SECONDO_STATE_DIR", state.to_str().unwrap())],
+    )
+    .await;
     assert!(
         gone(pid).await,
         "the next server left backend {pid} running"
