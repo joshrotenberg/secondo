@@ -162,12 +162,10 @@ fn internal(message: String) -> ErrorInfo {
 }
 
 /// The caller's git data a job in linked worktree `worktree` must not
-/// change: every existing entry of the repository's common git directory
-/// (refs, `HEAD`, index, logs, info and so on) except `objects` and the
-/// worktree's own directory under `worktrees`. Empty when `worktree` is not
-/// a linked worktree. Only existing paths are listed: on Linux the sandbox
-/// creates a placeholder file at a denied path that does not exist, and an
-/// empty `MERGE_HEAD` or `packed-refs` would break the repository.
+/// change: the repository's whole common git directory, which holds the
+/// caller's refs, `HEAD`, index, config and every worktree's state, the
+/// job's own included. Empty when `worktree` is not a linked worktree. The
+/// directory exists, so the Linux sandbox creates no placeholder for it.
 pub fn protected_git_paths(worktree: &Path) -> Vec<PathBuf> {
     let Ok(out) = git(
         worktree,
@@ -188,21 +186,12 @@ pub fn protected_git_paths(worktree: &Path) -> Vec<PathBuf> {
     if common == own {
         return Vec::new();
     }
-    let entries = |dir: &Path| -> Vec<PathBuf> {
-        std::fs::read_dir(dir)
-            .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect())
-            .unwrap_or_default()
-    };
-    let mut out = Vec::new();
-    for path in entries(&common) {
-        match path.file_name().and_then(|n| n.to_str()) {
-            Some("objects") => {}
-            Some("worktrees") => out.extend(entries(&path).into_iter().filter(|p| *p != own)),
-            _ => out.push(path),
-        }
-    }
-    out.sort();
-    out
+    // The whole common dir: a write deny cannot be narrowed by an allow,
+    // and listing its entries misses files created later (packed-refs,
+    // FETCH_HEAD, a new ref directory). The backend then cannot stage or
+    // commit in the worktree either; secondo stages and commits the
+    // result itself.
+    vec![common]
 }
 
 /// The repository root of `workspace`.
@@ -735,7 +724,7 @@ mod tests {
     }
 
     #[test]
-    fn protected_git_paths_cover_the_callers_git_but_not_the_job() {
+    fn protected_git_paths_cover_the_whole_common_dir() {
         let repo = repo();
         assert!(
             protected_git_paths(repo.path()).is_empty(),
@@ -743,54 +732,10 @@ mod tests {
         );
         let (_s, job, wt) = scratch();
         prepare_delegate(repo.path(), None, true, &job, &wt).unwrap();
-        // Another worktree of the caller's.
-        let other = tempfile::tempdir().unwrap();
-        run(
-            repo.path(),
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "--detach",
-                &other.path().join("o").to_string_lossy(),
-            ],
-        );
         let paths = protected_git_paths(&wt);
         let common = std::fs::canonicalize(repo.path().join(".git")).unwrap();
-        let names: Vec<String> = paths
-            .iter()
-            .map(|p| {
-                std::fs::canonicalize(p)
-                    .unwrap()
-                    .strip_prefix(&common)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/")
-            })
-            .collect();
-        for name in ["HEAD", "index", "refs", "info"] {
-            assert!(names.contains(&name.to_string()), "{name}: {names:?}");
-        }
-        assert!(!names.iter().any(|n| n == "objects"), "{names:?}");
-        let own = std::fs::canonicalize(
-            git_line(
-                &wt,
-                &["rev-parse", "--path-format=absolute", "--git-dir"],
-                &[],
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert!(
-            !paths
-                .iter()
-                .any(|p| std::fs::canonicalize(p).unwrap() == own),
-            "the job's own gitdir stays writable: {names:?}"
-        );
-        assert!(
-            names.iter().any(|n| n.starts_with("worktrees/")),
-            "other worktrees are protected: {names:?}"
-        );
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        assert_eq!(std::fs::canonicalize(&paths[0]).unwrap(), common);
     }
 
     #[test]
