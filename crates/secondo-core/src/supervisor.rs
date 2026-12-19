@@ -739,12 +739,32 @@ fn orphan_envelope(record: &JobRecord) -> Envelope {
 
 /// The default state directory: `$XDG_STATE_HOME/secondo` on Linux,
 /// `~/Library/Application Support/secondo` on macOS, `%LOCALAPPDATA%\secondo`
-/// on Windows. `SECONDO_STATE_DIR` overrides it.
-pub fn default_state_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("SECONDO_STATE_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(dir));
+/// on Windows. `SECONDO_STATE_DIR` overrides it and must be absolute: a
+/// relative one would put each server's jobs under its own working directory.
+pub fn default_state_dir() -> Result<PathBuf, String> {
+    state_dir_from(
+        std::env::var_os("SECONDO_STATE_DIR").filter(|v| !v.is_empty()),
+        platform_state_dir(),
+    )
+}
+
+fn state_dir_from(
+    env: Option<std::ffi::OsString>,
+    platform: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = env {
+        let dir = PathBuf::from(dir);
+        if !dir.is_absolute() {
+            return Err(format!(
+                "SECONDO_STATE_DIR must be an absolute path, not {}",
+                dir.display()
+            ));
+        }
+        return Ok(dir);
     }
-    platform_state_dir().map(|d| d.join("secondo"))
+    platform.map(|d| d.join("secondo")).ok_or_else(|| {
+        "no state directory could be determined; set SECONDO_STATE_DIR or HOME".to_string()
+    })
 }
 
 fn env_dir(name: &str) -> Option<PathBuf> {
@@ -797,4 +817,27 @@ fn rfc3339_now() -> String {
         .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod state_dir_tests {
+    use super::*;
+
+    #[test]
+    fn state_dir_env_must_be_absolute() {
+        let abs = std::env::temp_dir().join("secondo-state");
+        assert_eq!(state_dir_from(Some(abs.clone().into()), None), Ok(abs));
+        let err = state_dir_from(Some("relstate".into()), Some(PathBuf::from("/x"))).unwrap_err();
+        assert!(err.contains("must be an absolute path"), "{err}");
+        let platform = std::env::temp_dir();
+        assert_eq!(
+            state_dir_from(None, Some(platform.clone())),
+            Ok(platform.join("secondo"))
+        );
+        assert!(
+            state_dir_from(None, None)
+                .unwrap_err()
+                .contains("set SECONDO_STATE_DIR")
+        );
+    }
 }

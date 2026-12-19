@@ -58,7 +58,7 @@ impl App {
         // broken file is reported by every paid call, not here.
         let file = crate::config::load(user_config.as_deref(), None).unwrap_or_default();
         let supervisor = match default_state_dir() {
-            Some(dir) => {
+            Ok(dir) => {
                 let mut config = SupervisorConfig::new(dir);
                 if let Some(n) = file.max_jobs() {
                     config.max_jobs = n;
@@ -74,9 +74,7 @@ impl App {
                 }
                 Supervisor::open(config)
             }
-            None => {
-                Err("no state directory could be determined; set SECONDO_STATE_DIR".to_string())
-            }
+            Err(e) => Err(e),
         };
         App {
             probe: ProbeConfig::from_env(),

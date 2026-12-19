@@ -67,3 +67,24 @@ fn a_bad_hook_invocation_exits_0_with_no_output() {
         assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{args:?}");
     }
 }
+
+#[test]
+fn doctor_rejects_a_relative_state_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+        .arg("doctor")
+        .current_dir(dir.path())
+        .env("SECONDO_STATE_DIR", "relstate")
+        .env("HOME", dir.path())
+        .env("SECONDO_CLAUDE_BIN", dir.path().join("no-claude"))
+        .env("SECONDO_CODEX_BIN", dir.path().join("no-codex"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("problem: SECONDO_STATE_DIR must be an absolute path, not relstate"),
+        "{text}"
+    );
+    assert!(!dir.path().join("relstate").exists());
+}

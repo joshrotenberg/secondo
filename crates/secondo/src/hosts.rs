@@ -22,14 +22,14 @@ const TIMEOUT_MARGIN: u64 = 30;
 
 /// The state directory: where it is and whether secondo can write there.
 /// Returns the report and whether it is usable.
-pub fn render_state(dir: Option<&Path>) -> (String, bool) {
+pub fn render_state(dir: Result<&Path, &str>) -> (String, bool) {
     let mut out = String::from("state:\n");
-    let Some(dir) = dir else {
-        let _ = writeln!(
-            out,
-            "  problem: no state directory (set SECONDO_STATE_DIR or HOME)"
-        );
-        return (out, false);
+    let dir = match dir {
+        Ok(dir) => dir,
+        Err(e) => {
+            let _ = writeln!(out, "  problem: {e}");
+            return (out, false);
+        }
     };
     let _ = writeln!(out, "  directory: {}", dir.display());
     if !dir.exists() {
@@ -232,12 +232,12 @@ mod tests {
     #[test]
     fn state_reports_missing_and_writable_dirs() {
         let dir = tempfile::tempdir().unwrap();
-        let (out, ok) = render_state(Some(&dir.path().join("secondo")));
+        let (out, ok) = render_state(Ok(&dir.path().join("secondo")));
         assert!(ok && out.contains("not created yet"), "{out}");
-        let (out, ok) = render_state(Some(dir.path()));
+        let (out, ok) = render_state(Ok(dir.path()));
         assert!(ok && out.contains("(none yet)"), "{out}");
-        let (out, ok) = render_state(None);
-        assert!(!ok && out.contains("problem"), "{out}");
+        let (out, ok) = render_state(Err("no state directory"));
+        assert!(!ok && out.contains("problem: no state directory"), "{out}");
     }
 
     #[test]

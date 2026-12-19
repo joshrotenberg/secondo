@@ -71,7 +71,7 @@ fn handle(host: Host) -> Option<String> {
         return None;
     }
     // The hook never creates the state database: no database, no jobs.
-    let db_path = default_state_dir()?.join("state.db");
+    let db_path = default_state_dir().ok()?.join("state.db");
     if !db_path.is_file() {
         return None;
     }
