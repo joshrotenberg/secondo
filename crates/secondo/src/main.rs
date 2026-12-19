@@ -1,5 +1,6 @@
 //! The `secondo` binary: `serve`, `hook`, `doctor` and the CLI verbs.
 
+mod config;
 mod context;
 mod doctor;
 mod fake;
@@ -51,7 +52,10 @@ async fn real_main() -> ExitCode {
         Some("doctor") => {
             let probes = probe_all(&ProbeConfig::from_env()).await;
             print!("{}", doctor::render(&probes));
-            if probes.iter().any(|p| p.installed) {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let (report, config_ok) = doctor::render_config(config::user_path().as_deref(), &cwd);
+            print!("{report}");
+            if probes.iter().any(|p| p.installed) && config_ok {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE

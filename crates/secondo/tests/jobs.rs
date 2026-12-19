@@ -53,6 +53,7 @@ impl Server {
             .env("SECONDO_CLAUDE_BIN", &claude)
             .env("SECONDO_CODEX_BIN", &codex)
             .env("CODEX_HOME", dir.join("codex-home"))
+            .env("SECONDO_CONFIG", dir.join("config.toml"))
             .env_remove("SECONDO_DEPTH")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -824,6 +825,7 @@ async fn from_job_and_context_paths_reach_the_prompt() {
     let (first, _, _) = server
         .call("secondo_ask", json!({"question": "q1", "backend": "codex"}))
         .await;
+    assert_eq!(first["job"]["state"], "completed", "{first}");
     let id = first["job"]["id"].as_str().unwrap().to_string();
     let (second, is_error, _) = server
         .call(
@@ -861,5 +863,91 @@ async fn from_job_and_context_paths_reach_the_prompt() {
         )
         .await;
     assert_eq!(envelope["error"]["code"], "job_not_found");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn user_config_sets_backend_and_model_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "default_backend = \"claude\"\n[claude]\nmodel = \"opus-x\"\neffort = \"low\"\n[ask.claude]\neffort = \"max\"\n",
+    )
+    .unwrap();
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let (envelope, is_error, _) = server.call("secondo_ask", json!({"question": "q"})).await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["backend"], "claude");
+    let args = server.file("secondo-fake-claude.args").unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    let flag = |name: &str| args[args.iter().position(|a| *a == name).unwrap() + 1];
+    assert_eq!(flag("--model"), "opus-x");
+    assert_eq!(flag("--effort"), "max", "[ask.claude] beats [claude]");
+
+    // A call argument beats the config.
+    let (envelope, _, _) = server
+        .call("secondo_ask", json!({"question": "q", "model": "sonnet-y"}))
+        .await;
+    assert_eq!(envelope["job"]["resolved"]["model"], "sonnet-y");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn repository_config_turns_on_native_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    std::fs::write(work.join(".secondo.toml"), "[review]\nnative = true\n").unwrap();
+    let codex = format!("#version codex-cli 0.177.4\n{CODEX_NATIVE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (envelope, is_error, _) = server.call("secondo_review", json!({})).await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["result"]["reviewer"], "codex exec review");
+    // native from config does not force Codex when the call asks for Claude.
+    let claude = format!("#version 2.1.353 (Claude Code)\n{CLAUDE_REVIEW}");
+    std::fs::write(dir.path().join("secondo-fake-claude.script"), claude).unwrap();
+    let (envelope, is_error, _) = server
+        .call("secondo_review", json!({"backend": "claude"}))
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["backend"], "claude");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn extra_args_need_the_user_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let call = json!({"question": "q", "backend": "codex", "extra_args": ["--oss"]});
+    let (envelope, is_error, _) = server.call("secondo_ask", call.clone()).await;
+    assert!(is_error);
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("allow_extra_args")
+    );
+
+    // A repository file cannot opt in.
+    std::fs::write(
+        dir.path().join("work").join(".secondo.toml"),
+        "allow_extra_args = true\n",
+    )
+    .unwrap();
+    let (envelope, _, _) = server.call("secondo_ask", call.clone()).await;
+    assert_eq!(envelope["error"]["code"], "invalid_argument");
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(".secondo.toml")
+    );
+    std::fs::remove_file(dir.path().join("work").join(".secondo.toml")).unwrap();
+
+    std::fs::write(dir.path().join("config.toml"), "allow_extra_args = true\n").unwrap();
+    let (envelope, is_error, _) = server.call("secondo_ask", call).await;
+    assert!(!is_error, "{envelope}");
+    let args = server.file("secondo-fake-codex.args").unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    assert_eq!(&args[args.len() - 2..], &["--oss", "-"]);
     server.close().await;
 }

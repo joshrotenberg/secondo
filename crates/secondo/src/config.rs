@@ -1,0 +1,433 @@
+//! Config files: the user's `config.toml` and a repository's
+//! `.secondo.toml`.
+//!
+//! Both are read on every call, so edits apply without a restart. A call
+//! argument wins over the repository file, which wins over the user file,
+//! which wins over the built-in default. A repository file cannot set the
+//! keys that raise limits or unlock flags, since a cloned repository is not
+//! trusted to do that.
+
+use std::path::{Path, PathBuf};
+
+use secondo_backends::BackendKind;
+use secondo_core::{ErrorCode, ErrorInfo, home_dir};
+use serde::Deserialize;
+
+/// The repository config file name.
+pub const REPO_FILE: &str = ".secondo.toml";
+
+/// Settings for one backend.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendDefaults {
+    /// Passed to the CLI as given.
+    pub model: Option<String>,
+    /// Passed to the CLI as given.
+    pub effort: Option<String>,
+    /// Passed to the CLI as given (Codex only).
+    pub profile: Option<String>,
+}
+
+impl BackendDefaults {
+    fn over(self, base: BackendDefaults) -> BackendDefaults {
+        BackendDefaults {
+            model: self.model.or(base.model),
+            effort: self.effort.or(base.effort),
+            profile: self.profile.or(base.profile),
+        }
+    }
+}
+
+/// Settings for one verb.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerbDefaults {
+    /// `claude` or `codex`.
+    pub backend: Option<BackendKind>,
+    /// How long a call holds before returning a running job.
+    pub wait_seconds: Option<u64>,
+    /// Hard limit on a job.
+    pub timeout_seconds: Option<u64>,
+    /// Review and challenge: keep at most this many findings.
+    pub max_findings: Option<usize>,
+    /// Review: use Codex's built-in reviewer.
+    pub native: Option<bool>,
+    /// Overrides `[claude]` for this verb.
+    pub claude: Option<BackendDefaults>,
+    /// Overrides `[codex]` for this verb.
+    pub codex: Option<BackendDefaults>,
+}
+
+impl VerbDefaults {
+    fn over(self, base: VerbDefaults) -> VerbDefaults {
+        VerbDefaults {
+            backend: self.backend.or(base.backend),
+            wait_seconds: self.wait_seconds.or(base.wait_seconds),
+            timeout_seconds: self.timeout_seconds.or(base.timeout_seconds),
+            max_findings: self.max_findings.or(base.max_findings),
+            native: self.native.or(base.native),
+            claude: merge_backend(self.claude, base.claude),
+            codex: merge_backend(self.codex, base.codex),
+        }
+    }
+}
+
+fn merge_backend(
+    top: Option<BackendDefaults>,
+    base: Option<BackendDefaults>,
+) -> Option<BackendDefaults> {
+    match (top, base) {
+        (Some(t), Some(b)) => Some(t.over(b)),
+        (t, b) => t.or(b),
+    }
+}
+
+/// One config file as written.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct File {
+    /// Backend when a call names none.
+    pub default_backend: Option<BackendKind>,
+    /// Default `wait_seconds` for every verb.
+    pub wait_seconds: Option<u64>,
+    /// Default `timeout_seconds` for every verb.
+    pub timeout_seconds: Option<u64>,
+    /// User file only: jobs at once, across every server.
+    pub max_jobs: Option<usize>,
+    /// User file only: kill a job after this long with no output.
+    pub idle_timeout_seconds: Option<u64>,
+    /// User file only: accept `extra_args` on calls.
+    pub allow_extra_args: Option<bool>,
+    /// User file only: accept `sandbox = "full"` (delegate).
+    pub allow_full_access: Option<bool>,
+    /// Claude Code defaults.
+    pub claude: Option<BackendDefaults>,
+    /// Codex defaults.
+    pub codex: Option<BackendDefaults>,
+    /// `secondo_ask` defaults.
+    pub ask: Option<VerbDefaults>,
+    /// `secondo_review` defaults.
+    pub review: Option<VerbDefaults>,
+    /// `secondo_challenge` defaults.
+    pub challenge: Option<VerbDefaults>,
+}
+
+const USER_ONLY: [&str; 4] = [
+    "max_jobs",
+    "idle_timeout_seconds",
+    "allow_extra_args",
+    "allow_full_access",
+];
+
+impl File {
+    fn user_only_keys_set(&self) -> Vec<&'static str> {
+        let set = [
+            self.max_jobs.is_some(),
+            self.idle_timeout_seconds.is_some(),
+            self.allow_extra_args.is_some(),
+            self.allow_full_access.is_some(),
+        ];
+        USER_ONLY
+            .iter()
+            .zip(set)
+            .filter_map(|(k, s)| s.then_some(*k))
+            .collect()
+    }
+
+    /// `self` over `base`, key by key.
+    fn over(self, base: File) -> File {
+        File {
+            default_backend: self.default_backend.or(base.default_backend),
+            wait_seconds: self.wait_seconds.or(base.wait_seconds),
+            timeout_seconds: self.timeout_seconds.or(base.timeout_seconds),
+            max_jobs: self.max_jobs.or(base.max_jobs),
+            idle_timeout_seconds: self.idle_timeout_seconds.or(base.idle_timeout_seconds),
+            allow_extra_args: self.allow_extra_args.or(base.allow_extra_args),
+            allow_full_access: self.allow_full_access.or(base.allow_full_access),
+            claude: merge_backend(self.claude, base.claude),
+            codex: merge_backend(self.codex, base.codex),
+            ask: merge_verb(self.ask, base.ask),
+            review: merge_verb(self.review, base.review),
+            challenge: merge_verb(self.challenge, base.challenge),
+        }
+    }
+}
+
+fn merge_verb(top: Option<VerbDefaults>, base: Option<VerbDefaults>) -> Option<VerbDefaults> {
+    match (top, base) {
+        (Some(t), Some(b)) => Some(t.over(b)),
+        (t, b) => t.or(b),
+    }
+}
+
+/// A verb with config defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verb {
+    /// `secondo_ask`.
+    Ask,
+    /// `secondo_review`.
+    Review,
+    /// `secondo_challenge`.
+    Challenge,
+}
+
+/// The merged config for one call.
+#[derive(Debug, Clone, Default)]
+pub struct Config {
+    file: File,
+    /// The files that were read, user file first.
+    pub sources: Vec<PathBuf>,
+}
+
+impl Config {
+    fn verb(&self, verb: Verb) -> VerbDefaults {
+        match verb {
+            Verb::Ask => self.file.ask.clone(),
+            Verb::Review => self.file.review.clone(),
+            Verb::Challenge => self.file.challenge.clone(),
+        }
+        .unwrap_or_default()
+    }
+
+    /// The backend for a call that names none: the verb's, then
+    /// `default_backend`.
+    pub fn backend(&self, verb: Verb) -> Option<BackendKind> {
+        self.verb(verb).backend.or(self.file.default_backend)
+    }
+
+    /// Model, effort and profile for a backend: `[<verb>.<backend>]` over
+    /// `[<backend>]`.
+    pub fn backend_defaults(&self, verb: Verb, backend: BackendKind) -> BackendDefaults {
+        let v = self.verb(verb);
+        let (per_verb, global) = match backend {
+            BackendKind::Claude => (v.claude, self.file.claude.clone()),
+            BackendKind::Codex => (v.codex, self.file.codex.clone()),
+        };
+        per_verb
+            .unwrap_or_default()
+            .over(global.unwrap_or_default())
+    }
+
+    /// Default `wait_seconds`.
+    pub fn wait_seconds(&self, verb: Verb) -> Option<u64> {
+        self.verb(verb).wait_seconds.or(self.file.wait_seconds)
+    }
+
+    /// Default `timeout_seconds`.
+    pub fn timeout_seconds(&self, verb: Verb) -> Option<u64> {
+        self.verb(verb)
+            .timeout_seconds
+            .or(self.file.timeout_seconds)
+    }
+
+    /// Default `max_findings`.
+    pub fn max_findings(&self, verb: Verb) -> Option<usize> {
+        self.verb(verb).max_findings
+    }
+
+    /// Default `native` for review.
+    pub fn native(&self) -> bool {
+        self.verb(Verb::Review).native.unwrap_or(false)
+    }
+
+    /// Whether calls may pass `extra_args`.
+    pub fn allow_extra_args(&self) -> bool {
+        self.file.allow_extra_args.unwrap_or(false)
+    }
+
+    /// Whether `sandbox = "full"` is allowed.
+    pub fn allow_full_access(&self) -> bool {
+        self.file.allow_full_access.unwrap_or(false)
+    }
+
+    /// `max_jobs` from the user file.
+    pub fn max_jobs(&self) -> Option<usize> {
+        self.file.max_jobs
+    }
+
+    /// `idle_timeout_seconds` from the user file.
+    pub fn idle_timeout_seconds(&self) -> Option<u64> {
+        self.file.idle_timeout_seconds
+    }
+}
+
+/// Where the user config file is: `SECONDO_CONFIG`, else
+/// `$XDG_CONFIG_HOME/secondo/config.toml` or `~/.config/secondo/config.toml`
+/// (`%APPDATA%\secondo\config.toml` on Windows).
+pub fn user_path() -> Option<PathBuf> {
+    let env = |name: &str| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(path) = env("SECONDO_CONFIG") {
+        return Some(path);
+    }
+    let base = if cfg!(windows) {
+        env("APPDATA")
+    } else {
+        env("XDG_CONFIG_HOME")
+            .filter(|p| p.is_absolute())
+            .or_else(|| home_dir().map(|h| h.join(".config")))
+    };
+    base.map(|b| b.join("secondo").join("config.toml"))
+}
+
+/// The repository config file for a workspace: `.secondo.toml` at the
+/// repository root, or in the workspace when it is not in a repository.
+pub fn repo_path(workspace: &Path) -> PathBuf {
+    let mut dir = Some(workspace);
+    while let Some(d) = dir {
+        if d.join(".git").exists() {
+            return d.join(REPO_FILE);
+        }
+        dir = d.parent();
+    }
+    workspace.join(REPO_FILE)
+}
+
+fn config_error(message: String) -> ErrorInfo {
+    ErrorInfo::new(ErrorCode::InvalidArgument, message)
+}
+
+fn read(path: &Path) -> Result<Option<File>, ErrorInfo> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(config_error(format!(
+                "config {}: could not read: {e}",
+                path.display()
+            )));
+        }
+    };
+    toml::from_str(&text)
+        .map(Some)
+        .map_err(|e| config_error(format!("config {}: {}", path.display(), e.message())))
+}
+
+/// Read the user file and, given a workspace, the repository file.
+pub fn load(user: Option<&Path>, workspace: Option<&Path>) -> Result<Config, ErrorInfo> {
+    let mut config = Config::default();
+    if let Some(path) = user
+        && let Some(file) = read(path)?
+    {
+        config.file = file;
+        config.sources.push(path.to_path_buf());
+    }
+    if let Some(ws) = workspace {
+        let path = repo_path(ws);
+        if let Some(file) = read(&path)? {
+            let keys = file.user_only_keys_set();
+            if !keys.is_empty() {
+                return Err(config_error(format!(
+                    "config {}: {} can only be set in the user config file",
+                    path.display(),
+                    keys.join(", ")
+                )));
+            }
+            config.file = file.over(std::mem::take(&mut config.file));
+            config.sources.push(path);
+        }
+    }
+    Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn repository_file_overrides_user_file_key_by_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = write(
+            dir.path(),
+            "user.toml",
+            r#"
+default_backend = "codex"
+wait_seconds = 60
+max_jobs = 2
+[codex]
+model = "gpt-a"
+effort = "high"
+[review]
+max_findings = 10
+[review.codex]
+effort = "xhigh"
+"#,
+        );
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        write(
+            &repo,
+            REPO_FILE,
+            r#"
+[codex]
+model = "gpt-b"
+[review]
+native = true
+"#,
+        );
+        let c = load(Some(&user), Some(&repo.join("sub"))).unwrap();
+        assert_eq!(c.sources.len(), 2);
+        assert_eq!(c.backend(Verb::Ask), Some(BackendKind::Codex));
+        assert_eq!(c.wait_seconds(Verb::Review), Some(60));
+        assert_eq!(c.max_jobs(), Some(2));
+        assert!(c.native());
+        assert_eq!(c.max_findings(Verb::Review), Some(10));
+        let review = c.backend_defaults(Verb::Review, BackendKind::Codex);
+        assert_eq!(review.model.as_deref(), Some("gpt-b"));
+        assert_eq!(review.effort.as_deref(), Some("xhigh"));
+        let ask = c.backend_defaults(Verb::Ask, BackendKind::Codex);
+        assert_eq!(ask.effort.as_deref(), Some("high"));
+        assert_eq!(
+            c.backend_defaults(Verb::Ask, BackendKind::Claude),
+            BackendDefaults::default()
+        );
+    }
+
+    #[test]
+    fn repository_file_cannot_unlock_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            REPO_FILE,
+            "allow_extra_args = true\nmax_jobs = 50\n",
+        );
+        let e = load(None, Some(dir.path())).unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidArgument);
+        assert!(
+            e.message.contains("max_jobs, allow_extra_args"),
+            "{}",
+            e.message
+        );
+    }
+
+    #[test]
+    fn typos_and_bad_values_name_the_file_and_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = write(dir.path(), "u.toml", "[codex]\nmodle = \"x\"\n");
+        let e = load(Some(&user), None).unwrap_err();
+        assert!(e.message.contains("u.toml"), "{}", e.message);
+        assert!(e.message.contains("modle"), "{}", e.message);
+        let user = write(dir.path(), "v.toml", "default_backend = \"gemini\"\n");
+        let e = load(Some(&user), None).unwrap_err();
+        assert!(e.message.contains("gemini"), "{}", e.message);
+    }
+
+    #[test]
+    fn missing_files_are_fine() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = load(Some(&dir.path().join("none.toml")), Some(dir.path())).unwrap();
+        assert!(c.sources.is_empty());
+        assert!(!c.allow_extra_args());
+        assert!(!c.native());
+    }
+}

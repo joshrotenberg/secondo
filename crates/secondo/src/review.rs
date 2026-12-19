@@ -16,9 +16,10 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tower_mcp::extract::Context;
 
+use crate::config::{Config, Verb};
 use crate::serve::{
-    App, DEFAULT_TIMEOUT_SECONDS, choose_backend, progress_reporter, refuse_inside_job,
-    resolve_workspace, wait_duration,
+    App, DEFAULT_TIMEOUT_SECONDS, check_extra_args, choose_backend, progress_reporter,
+    refuse_inside_job, resolve_workspace, wait_duration,
 };
 
 /// Arguments of `secondo_review`.
@@ -45,7 +46,7 @@ pub struct ReviewInput {
     /// into the same schema, without confidence or recommendation. `focus`
     /// cannot be passed to it.
     #[serde(default)]
-    pub native: bool,
+    pub native: Option<bool>,
     /// Diff size limit in bytes (default 1 MiB). Past it the diff is cut and
     /// `coverage.truncated` is set.
     #[serde(default)]
@@ -95,6 +96,29 @@ pub struct Common {
     /// kept.
     #[serde(default)]
     pub continue_from: Option<String>,
+    /// Extra CLI arguments, appended as given. Refused unless the user
+    /// config sets `allow_extra_args = true`.
+    #[serde(default)]
+    pub extra_args: Option<Vec<String>>,
+}
+
+impl Common {
+    /// Fill what the call left out from the config, and check `extra_args`.
+    fn apply(
+        &mut self,
+        config: &Config,
+        verb: Verb,
+        backend: BackendKind,
+    ) -> Result<(), ErrorInfo> {
+        let d = config.backend_defaults(verb, backend);
+        self.model = self.model.take().or(d.model);
+        self.effort = self.effort.take().or(d.effort);
+        self.profile = self.profile.take().or(d.profile);
+        self.wait_seconds = self.wait_seconds.or(config.wait_seconds(verb));
+        self.timeout_seconds = self.timeout_seconds.or(config.timeout_seconds(verb));
+        self.extra_args = Some(check_extra_args(config, self.extra_args.take())?);
+        Ok(())
+    }
 }
 
 /// What `secondo_challenge` argues against. Give exactly one of `text`,
@@ -252,6 +276,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
             max_findings,
             extra,
             warnings,
+            extra_args: common.extra_args.clone().unwrap_or_default(),
         })
     } else {
         ask_job(AskRequest {
@@ -274,6 +299,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
             persist_session,
             resume,
             warnings,
+            extra_args: common.extra_args.clone().unwrap_or_default(),
         })
     };
     let timeout = Duration::from_secs(
@@ -324,7 +350,11 @@ pub(crate) async fn review(app: &App, ctx: &Context, input: ReviewInput) -> Enve
     }
 }
 
-async fn start_review(app: &App, ctx: &Context, input: ReviewInput) -> Result<Envelope, ErrorInfo> {
+async fn start_review(
+    app: &App,
+    ctx: &Context,
+    mut input: ReviewInput,
+) -> Result<Envelope, ErrorInfo> {
     refuse_inside_job(app)?;
     if input
         .common
@@ -346,8 +376,17 @@ async fn start_review(app: &App, ctx: &Context, input: ReviewInput) -> Result<En
         input.common.from_job.as_deref(),
     )?;
     let extra_context = packed.with_context(input.common.context.as_deref());
+    let config = app.config(&workspace)?;
+    // `native` from config applies only where Codex would run anyway.
+    let native = input.native.unwrap_or_else(|| {
+        config.native()
+            && matches!(
+                input.common.backend.or(config.backend(Verb::Review)),
+                None | Some(BackendKind::Codex)
+            )
+    });
     let host = ctx.client_info().map(|i| i.name);
-    let requested = if input.native {
+    let requested = if native {
         match input.common.backend {
             None | Some(BackendKind::Codex) => Some(BackendKind::Codex),
             Some(other) => {
@@ -361,9 +400,10 @@ async fn start_review(app: &App, ctx: &Context, input: ReviewInput) -> Result<En
             }
         }
     } else {
-        input.common.backend
+        input.common.backend.or(config.backend(Verb::Review))
     };
     let (backend, program) = choose_backend(requested, host.as_deref(), &app.probe)?;
+    input.common.apply(&config, Verb::Review, backend)?;
     let target = target_from(input.target, input.base, input.commit)?;
     let slot = slot(&sup)?;
     let prepared = prepare(
@@ -393,28 +433,28 @@ async fn start_review(app: &App, ctx: &Context, input: ReviewInput) -> Result<En
         prompt,
         slot,
         with_assumptions: false,
-        max_findings: input.max_findings,
+        max_findings: input.max_findings.or(config.max_findings(Verb::Review)),
         extra: coverage_extra(&target, &prepared),
         cleanup: Some((prepared.repo_root.clone(), prepared.worktree.clone())),
         warnings: packed.warnings.clone(),
         persist_session: false,
         resume: None,
-        native: input.native.then(|| match target {
+        native: native.then(|| match target {
             Target::Branch { .. } => NativeTarget::Base(prepared.base.clone()),
             _ => NativeTarget::Commit(prepared.snapshot.clone()),
         }),
     };
-    if input.native {
+    if native {
         run.extra
             .insert("reviewer".into(), json!("codex exec review"));
     }
-    if input.native && extra_context.is_some() {
+    if native && extra_context.is_some() {
         run.warnings.push(
             "`context`, `context_paths` and `from_job` were not passed: codex exec review takes no instructions together with a commit or base"
                 .to_string(),
         );
     }
-    if input.native && input.focus.as_deref().is_some_and(|f| !f.trim().is_empty()) {
+    if native && input.focus.as_deref().is_some_and(|f| !f.trim().is_empty()) {
         run.warnings.push(
             "`focus` was not passed: codex exec review takes no instructions together with a commit or base"
                 .to_string(),
@@ -437,7 +477,7 @@ pub(crate) async fn challenge(app: &App, ctx: &Context, input: ChallengeInput) -
 async fn start_challenge(
     app: &App,
     ctx: &Context,
-    input: ChallengeInput,
+    mut input: ChallengeInput,
 ) -> Result<Envelope, ErrorInfo> {
     refuse_inside_job(app)?;
     let sup = Arc::clone(app.supervisor()?);
@@ -483,12 +523,18 @@ async fn start_challenge(
             "`subject` needs exactly one of `text`, `paths` or `target`",
         ));
     }
+    let config = app.config(&workspace)?;
     let host = ctx.client_info().map(|i| i.name);
     let (backend, program) = choose_backend(
-        resume.as_ref().map(|r| r.backend).or(input.common.backend),
+        resume
+            .as_ref()
+            .map(|r| r.backend)
+            .or(input.common.backend)
+            .or(config.backend(Verb::Challenge)),
         host.as_deref(),
         &app.probe,
     )?;
+    input.common.apply(&config, Verb::Challenge, backend)?;
     let packed = crate::context::pack(
         &sup,
         &workspace,
@@ -509,7 +555,7 @@ async fn start_challenge(
         prompt: String::new(),
         slot,
         with_assumptions: true,
-        max_findings: input.max_findings,
+        max_findings: input.max_findings.or(config.max_findings(Verb::Challenge)),
         extra: Map::new(),
         cleanup: None,
         native: None,

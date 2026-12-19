@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::config::Verb;
 use crate::review::{ChallengeInput, ReviewInput};
 use schemars::JsonSchema;
 use secondo_backends::ask::{AskRequest, ask_job};
@@ -40,6 +41,8 @@ pub struct App {
     pub depth: u32,
     /// Workspace when a call names none.
     pub default_workspace: PathBuf,
+    /// The user config file, read on every call.
+    pub user_config: Option<PathBuf>,
 }
 
 impl App {
@@ -50,9 +53,19 @@ impl App {
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
         };
+        let user_config = crate::config::user_path();
+        // Limits come from the user file at start; the environment wins. A
+        // broken file is reported by every paid call, not here.
+        let file = crate::config::load(user_config.as_deref(), None).unwrap_or_default();
         let supervisor = match default_state_dir() {
             Some(dir) => {
                 let mut config = SupervisorConfig::new(dir);
+                if let Some(n) = file.max_jobs() {
+                    config.max_jobs = n;
+                }
+                if let Some(s) = file.idle_timeout_seconds() {
+                    config.idle_timeout = Duration::from_secs(s.max(1));
+                }
                 if let Some(n) = env_u64("SECONDO_MAX_JOBS") {
                     config.max_jobs = usize::try_from(n).unwrap_or(usize::MAX);
                 }
@@ -73,7 +86,13 @@ impl App {
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(0),
             default_workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            user_config,
         }
+    }
+
+    /// The merged config for a call in `workspace`.
+    pub(crate) fn config(&self, workspace: &Path) -> Result<crate::config::Config, ErrorInfo> {
+        crate::config::load(self.user_config.as_deref(), Some(workspace))
     }
 
     pub(crate) fn supervisor(&self) -> Result<&Arc<Supervisor>, ErrorInfo> {
@@ -128,6 +147,10 @@ pub struct AskInput {
     /// (j-...) or a backend session ID (which needs `backend`).
     #[serde(default)]
     pub continue_from: Option<String>,
+    /// Extra CLI arguments, appended as given. Refused unless the user
+    /// config sets `allow_extra_args = true`.
+    #[serde(default)]
+    pub extra_args: Option<Vec<String>>,
     /// How long the call holds before returning a running job (0 to 600,
     /// default 120).
     #[serde(default)]
@@ -394,12 +417,19 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
             .map(|w| w.display().to_string())
     });
     let workspace = resolve_workspace(requested_workspace.as_deref(), &app.default_workspace)?;
+    let config = app.config(&workspace)?;
+    let extra_args = check_extra_args(&config, input.extra_args)?;
     let host = ctx.client_info().map(|i| i.name);
     let (backend, program) = choose_backend(
-        resume.as_ref().map(|r| r.backend).or(input.backend),
+        resume
+            .as_ref()
+            .map(|r| r.backend)
+            .or(input.backend)
+            .or(config.backend(Verb::Ask)),
         host.as_deref(),
         &app.probe,
     )?;
+    let defaults = config.backend_defaults(Verb::Ask, backend);
     let packed = crate::context::pack(
         sup,
         &workspace,
@@ -417,17 +447,19 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
         ),
         resume: resume.map(|r| r.session),
         warnings: packed.warnings,
-        model: input.model,
-        effort: input.effort,
-        profile: input.profile,
+        model: input.model.or(defaults.model),
+        effort: input.effort.or(defaults.effort),
+        profile: input.profile.or(defaults.profile),
         codex_home: app.probe.codex_home.clone(),
         cli_version: None,
         structured: None,
         persist_session: true,
+        extra_args,
     });
     let timeout = Duration::from_secs(
         input
             .timeout_seconds
+            .or(config.timeout_seconds(Verb::Ask))
             .unwrap_or(DEFAULT_TIMEOUT_SECONDS)
             .max(1),
     );
@@ -444,10 +476,25 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
     })?;
     sup.wait(
         &info.id,
-        wait_duration(input.wait_seconds),
+        wait_duration(input.wait_seconds.or(config.wait_seconds(Verb::Ask))),
         progress_reporter(ctx),
     )
     .await
+}
+
+/// `extra_args` pass only when the user config allows them.
+pub(crate) fn check_extra_args(
+    config: &crate::config::Config,
+    extra_args: Option<Vec<String>>,
+) -> Result<Vec<String>, ErrorInfo> {
+    let args = extra_args.unwrap_or_default();
+    if !args.is_empty() && !config.allow_extra_args() {
+        return Err(ErrorInfo::new(
+            ErrorCode::InvalidArgument,
+            "`extra_args` is off; set `allow_extra_args = true` in the user config file to allow it",
+        ));
+    }
+    Ok(args)
 }
 
 pub(crate) fn progress_reporter(ctx: &Context) -> impl FnMut(String) + '_ {
@@ -729,6 +776,7 @@ mod tests {
             supervisor: Supervisor::open(SupervisorConfig::new(dir.join("state"))),
             depth: 0,
             default_workspace: dir.to_path_buf(),
+            user_config: None,
         }
     }
 
