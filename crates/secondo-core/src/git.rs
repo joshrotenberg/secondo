@@ -832,11 +832,10 @@ struct UnsafeLink {
 /// delete, or a placeholder file standing in for a link where
 /// `core.symlinks` is off, is judged as git will commit it. A path or
 /// target that is not UTF-8 is an error: it cannot be checked or named.
-fn unsafe_symlinks(
-    run: &dyn Fn(&[&str]) -> Result<Vec<u8>, String>,
-    base: &str,
-    caller: &Path,
-) -> Result<Vec<UnsafeLink>, String> {
+/// Runs a git command in the job worktree and returns its stdout.
+type RunRaw<'a> = &'a dyn Fn(&[&str]) -> Result<Vec<u8>, String>;
+
+fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<Vec<UnsafeLink>, String> {
     let utf8 = |b: &[u8]| {
         std::str::from_utf8(b)
             .map(str::to_string)
