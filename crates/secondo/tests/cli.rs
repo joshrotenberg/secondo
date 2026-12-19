@@ -88,3 +88,13 @@ fn doctor_rejects_a_relative_state_dir() {
     );
     assert!(!dir.path().join("relstate").exists());
 }
+
+#[test]
+fn hook_help_prints_help() {
+    for flag in ["--help", "-h"] {
+        let out = secondo(&["hook", flag]);
+        assert!(out.status.success(), "{flag}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("Usage: secondo hook"), "{flag}: {text}");
+    }
+}
