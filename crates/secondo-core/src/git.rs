@@ -366,7 +366,7 @@ pub fn repo_root(workspace: &Path) -> Result<PathBuf, ErrorInfo> {
         })
 }
 
-fn resolve_commit(root: &Path, rev: &str) -> Option<String> {
+pub fn resolve_commit(root: &Path, rev: &str) -> Option<String> {
     git_line(
         root,
         &[

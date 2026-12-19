@@ -2650,6 +2650,44 @@ async fn a_continuation_that_saved_no_session_leaves_the_chain_open() {
 }
 
 #[tokio::test]
+async fn continuing_a_job_whose_commit_is_gone_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=first pass\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (first, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "first", "workspace": work}),
+        )
+        .await;
+    assert!(!is_error, "{first}");
+    let first_id = first["job"]["id"].as_str().unwrap().to_string();
+    // What branch_ttl_days and a gc lead to.
+    git(&work, &["branch", "-D", &format!("secondo/{first_id}")]);
+    git(&work, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&work, &["gc", "-q", "--prune=now"]);
+
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "again", "continue_from": first_id}),
+        )
+        .await;
+    assert!(is_error, "{envelope}");
+    let message = envelope["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("no longer in the repository") && !message.contains("base"),
+        "{message}"
+    );
+    assert!(
+        envelope["error"]["next_step"]["arguments"]["continue_from"].is_null(),
+        "{envelope}"
+    );
+    server.close().await;
+}
+
+#[tokio::test]
 async fn delegate_continues_an_earlier_delegate_on_its_branch() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
