@@ -316,7 +316,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
         Box::new(move || git::remove_worktree(&root, &wt)) as secondo_core::OnFinish
     });
     let job = if let Some(target) = native {
-        native_review_job(NativeReviewRequest {
+        let req = NativeReviewRequest {
             program,
             worktree: cwd,
             target,
@@ -329,7 +329,20 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
             warnings,
             extra_args: common.extra_args.clone().unwrap_or_default(),
             inherit_sandbox,
-        })
+        };
+        match native_review_job(backend, req) {
+            Some(job) => job,
+            None => {
+                if let Some(f) = on_finish {
+                    f();
+                }
+                let _ = std::fs::remove_dir_all(&slot.dir);
+                return Err(ErrorInfo::new(
+                    ErrorCode::InvalidArgument,
+                    format!("`{}` has no built-in reviewer", backend.program()),
+                ));
+            }
+        }
     } else {
         ask_job(AskRequest {
             backend,
@@ -409,6 +422,9 @@ fn discard(prepared: &Prepared) {
     git::remove_worktree(&prepared.repo_root, &prepared.worktree);
 }
 
+/// The backend for a native review when the call names none.
+const NATIVE_DEFAULT: BackendKind = BackendKind::Codex;
+
 pub(crate) async fn review(app: &App, ctx: &Context, input: ReviewInput) -> Envelope {
     match start_review(app, ctx, input).await {
         Ok(e) => e,
@@ -444,18 +460,21 @@ async fn start_review(
     )?;
     let extra_context = packed.with_context(input.common.context.as_deref());
     let config = app.config(&workspace)?;
-    // `native` from config applies only where Codex would run anyway.
+    // `native` from config applies only where a backend with a built-in
+    // reviewer would run anyway.
     let native = input.native.unwrap_or_else(|| {
         config.native()
-            && matches!(
-                input.common.backend.or(config.backend(Verb::Review)),
-                None | Some(BackendKind::Codex)
-            )
+            && input
+                .common
+                .backend
+                .or(config.backend(Verb::Review))
+                .is_none_or(|b| secondo_backends::backend(b).capabilities().native_review)
     });
     let host = ctx.client_info().map(|i| i.name);
     let requested = if native {
         match input.common.backend {
-            None | Some(BackendKind::Codex) => Some(BackendKind::Codex),
+            None => Some(NATIVE_DEFAULT),
+            Some(b) if secondo_backends::backend(b).capabilities().native_review => Some(b),
             Some(other) => {
                 return Err(ErrorInfo::new(
                     ErrorCode::InvalidArgument,
