@@ -201,7 +201,7 @@ when `SECONDO_DEPTH` is 1 or more or `SECONDO_DISABLE=1`. Turn one off in
 config with `[hooks] session = false` or `inbox = false`.
 
 - **Stop review gate** (Claude Code, off by default). With
-  `[hooks] stop_review = true`, when Claude Code ends a turn that left
+  `[hooks] stop_review = true` in the user config file, when Claude Code ends a turn that left
   uncommitted changes, the Stop hook blocks the stop once and asks the agent
   to call `secondo_review` and deal with the findings. The hook only returns
   that request; the review runs through the MCP server. It never blocks a stop
@@ -242,14 +242,15 @@ idle_timeout_seconds = 300
 allow_extra_args = false    # accept `extra_args` on calls
 allow_full_access = false   # accept full access for delegate
 
-[hooks]                     # either file
+[hooks]                     # session and inbox: either file
 session = true
 inbox = true
-stop_review = false         # the stop review gate (Claude Code)
-stop_review_interval_seconds = 600
+stop_review = false         # user file only: the stop review gate (Claude Code)
+stop_review_interval_seconds = 600  # user file only
 ```
 
-A repository file cannot set the four user-only keys. Unknown keys and bad
+A repository file cannot set the user-only keys. The stop gate is user-only
+because each gate asks for a paid review. Unknown keys and bad
 values are errors that name the file and key, returned by every paid call.
 `secondo doctor` lists the files it found and any problem.
 
