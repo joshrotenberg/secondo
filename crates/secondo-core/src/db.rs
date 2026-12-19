@@ -49,15 +49,17 @@ CREATE TABLE IF NOT EXISTS stop_gates (
     host TEXT NOT NULL,
     session_id TEXT NOT NULL,
     at INTEGER NOT NULL,
+    tree TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (host, session_id)
 );
 ";
 
 /// Columns added after the first release, as (table, column, type).
-const ADDED_COLUMNS: [(&str, &str, &str); 3] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 4] = [
     ("servers", "host_pid", "INTEGER"),
     ("jobs", "announced_at", "INTEGER"),
     ("jobs", "pid_started", "TEXT"),
+    ("stop_gates", "tree", "TEXT NOT NULL DEFAULT ''"),
 ];
 
 /// A job taken from a server that went away: its backend PID and that
@@ -378,8 +380,9 @@ impl Db {
         })
     }
 
-    /// Take the stop gate for a host session: true, and the time recorded,
-    /// when it has not fired within `interval_ms`. One statement, so two
+    /// Take the stop gate for a host session: true, and the time and tree
+    /// recorded, when it has not fired within `interval_ms` and the working
+    /// tree `tree` differs from the last gated one. One statement, so two
     /// hooks cannot both take it.
     pub fn take_stop_gate(
         &self,
@@ -387,14 +390,16 @@ impl Db {
         session_id: &str,
         now: i64,
         interval_ms: i64,
+        tree: &str,
     ) -> DbResult<bool> {
         self.with(|c| {
             let changed = c
                 .execute(
-                    "INSERT INTO stop_gates (host, session_id, at) VALUES (?1, ?2, ?3)
-                     ON CONFLICT (host, session_id) DO UPDATE SET at = excluded.at
-                     WHERE stop_gates.at <= ?3 - ?4",
-                    params![host, session_id, now, interval_ms],
+                    "INSERT INTO stop_gates (host, session_id, at, tree) VALUES (?1, ?2, ?3, ?5)
+                     ON CONFLICT (host, session_id) DO UPDATE
+                     SET at = excluded.at, tree = excluded.tree
+                     WHERE stop_gates.at <= ?3 - ?4 AND stop_gates.tree <> excluded.tree",
+                    params![host, session_id, now, interval_ms, tree],
                 )
                 .map_err(err)?;
             Ok(changed == 1)
