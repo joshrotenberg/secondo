@@ -138,7 +138,9 @@ async fn real_main(command: Cmd) -> ExitCode {
             }
         },
         Cmd::Feedback => {
-            let probes = probe_all(&ProbeConfig::from_env()).await;
+            let Some(probes) = probe_or_interrupt().await else {
+                return ExitCode::from(130);
+            };
             let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let (setup, _) = hosts::render_setup(
                 &hosts::SetupPaths::from_env(),
@@ -160,7 +162,9 @@ async fn real_main(command: Cmd) -> ExitCode {
             ExitCode::SUCCESS
         }
         Cmd::Doctor => {
-            let probes = probe_all(&ProbeConfig::from_env()).await;
+            let Some(probes) = probe_or_interrupt().await else {
+                return ExitCode::from(130);
+            };
             print!("{}", doctor::render(&probes));
             let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let (report, setup_ok) = hosts::render_setup(
@@ -177,5 +181,16 @@ async fn real_main(command: Cmd) -> ExitCode {
             }
         }
         Cmd::Hook { .. } | Cmd::Plugin { .. } | Cmd::Version => ExitCode::SUCCESS,
+    }
+}
+
+/// Probe the backends, or stop on Ctrl-C. Probes run in their own process
+/// groups, which a terminal interrupt does not reach, so the probes are
+/// dropped here, which kills them.
+async fn probe_or_interrupt() -> Option<Vec<secondo_backends::Probe>> {
+    let config = ProbeConfig::from_env();
+    tokio::select! {
+        probes = probe_all(&config) => Some(probes),
+        _ = tokio::signal::ctrl_c() => None,
     }
 }

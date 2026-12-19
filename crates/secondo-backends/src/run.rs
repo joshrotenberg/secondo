@@ -58,7 +58,8 @@ pub(crate) async fn run(
     let child = command
         .spawn()
         .map_err(|e| format!("could not start `{}`: {e}", display(program, args)))?;
-    let pid = child.id();
+    // Kills the group on every way out: timeout, a dropped call, shutdown.
+    let _group = GroupGuard(child.id());
     match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(output)) => Ok(Output {
             success: output.status.success(),
@@ -66,23 +67,27 @@ pub(crate) async fn run(
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         }),
         Ok(Err(e)) => Err(format!("`{}` failed: {e}", display(program, args))),
-        Err(_) => {
-            // The child itself is killed when its future is dropped; this
-            // stops what it started.
-            #[cfg(unix)]
-            if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()) {
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(pid),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
-            }
-            #[cfg(not(unix))]
-            let _ = pid;
-            Err(format!(
-                "`{}` did not finish within {} seconds",
-                display(program, args),
-                timeout.as_secs()
-            ))
+        Err(_) => Err(format!(
+            "`{}` did not finish within {} seconds",
+            display(program, args),
+            timeout.as_secs()
+        )),
+    }
+}
+
+/// Kills a probe's process group when dropped, so whatever the probe
+/// started does not outlive it (as `Tree::reap` does for jobs). On Windows
+/// only the direct child is killed, by `kill_on_drop`.
+struct GroupGuard(Option<u32>);
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0.and_then(|p| i32::try_from(p).ok()) {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
         }
     }
 }
@@ -144,6 +149,34 @@ pub(crate) fn parse_version(stdout: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_probe_leaves_nothing_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("child.pid");
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pidfile.display());
+        // The caller gives up first, as a cancelled call or Ctrl-C does.
+        let gave_up = tokio::time::timeout(
+            Duration::from_millis(500),
+            run(
+                Path::new("/bin/sh"),
+                &["-c", &script],
+                &[],
+                Duration::from_secs(30),
+            ),
+        )
+        .await;
+        assert!(gave_up.is_err());
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+        assert!(!alive, "the probe's child is still running");
+    }
 
     #[cfg(unix)]
     #[tokio::test]
