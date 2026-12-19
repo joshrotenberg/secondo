@@ -197,7 +197,7 @@ the repository, the agent runs in the worktree's copy of it and may still
 write anywhere in the worktree. Codex runs with `workspace-write`.
 Claude Code runs with `acceptEdits` and file edits allowed only under the
 worktree (`Edit(./**)`), and Bash runs inside Claude Code's
-sandbox (with `failIfUnavailable`, so on Linux without bubblewrap and
+sandbox (with `failIfUnavailable`, so on Linux without bubblewrap or
 socat the job fails and names them) with unsandboxed commands off and no
 write access to your repository's `.git` at all. So the agent cannot stage
 or commit in the worktree; secondo commits its changes to the job branch;
