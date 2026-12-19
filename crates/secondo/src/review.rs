@@ -443,12 +443,7 @@ async fn start_review(
 ) -> Result<Envelope, ErrorInfo> {
     refuse_unknown(&input.common.unknown, "", "")?;
     refuse_inside_job(app)?;
-    if input
-        .common
-        .continue_from
-        .as_deref()
-        .is_some_and(|c| !c.trim().is_empty())
-    {
+    if input.common.continue_from.is_some() {
         return Err(ErrorInfo::new(
             ErrorCode::InvalidArgument,
             "reviews keep no backend session, so `continue_from` does not apply; to discuss a review, call secondo_ask with `from_job`",
@@ -587,12 +582,7 @@ async fn start_challenge(
     };
     refuse_inside_job(app)?;
     let sup = Arc::clone(app.supervisor()?);
-    let resume = match input
-        .common
-        .continue_from
-        .as_deref()
-        .filter(|c| !c.trim().is_empty())
-    {
+    let resume = match input.common.continue_from.as_deref() {
         Some(_) if subject.target.is_some() => {
             return Err(ErrorInfo::new(
                 ErrorCode::InvalidArgument,

@@ -1942,3 +1942,35 @@ async fn delegate_holds_for_the_configured_wait() {
         .await;
     server.close().await;
 }
+
+#[tokio::test]
+async fn an_empty_continue_from_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    for (tool, args) in [
+        (
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "continue_from": ""}),
+        ),
+        (
+            "secondo_challenge",
+            json!({"subject": {"text": "a plan"}, "backend": "claude", "continue_from": " "}),
+        ),
+        ("secondo_review", json!({"continue_from": ""})),
+    ] {
+        let (envelope, is_error, _) = server.call(tool, args).await;
+        assert!(is_error, "{tool}: {envelope}");
+        assert_eq!(
+            envelope["error"]["code"], "invalid_argument",
+            "{tool}: {envelope}"
+        );
+        assert!(
+            envelope["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("continue_from"),
+            "{tool}: {envelope}"
+        );
+    }
+    server.close().await;
+}
