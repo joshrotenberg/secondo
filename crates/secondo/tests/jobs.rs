@@ -1154,3 +1154,99 @@ async fn hooks_are_fast() {
     assert!(p95 < Duration::from_millis(500), "hook p95 {p95:?}");
     server.close().await;
 }
+
+#[cfg(unix)]
+fn signal(pid: u32, sig: &str) {
+    let ok = std::process::Command::new("kill")
+        .args([sig, &pid.to_string()])
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "kill {sig} {pid}");
+}
+
+/// Start a Codex ask that sleeps, and return its job ID and backend PID.
+#[cfg(unix)]
+async fn slow_job(server: &mut Server, dir: &Path) -> (String, u32) {
+    let (envelope, _, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "codex", "wait_seconds": 0}),
+        )
+        .await;
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    let db = secondo_core::db::Db::open(&dir.join("state").join("state.db")).unwrap();
+    for _ in 0..100 {
+        if let Some(pid) = db.get(&id).unwrap().and_then(|r| r.pid) {
+            return (id, pid);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no backend pid for {id}");
+}
+
+#[cfg(unix)]
+async fn gone(pid: u32) -> bool {
+    for _ in 0..100 {
+        if !secondo_core::alive(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_stops_the_server_and_its_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let slow = format!("#sleep 60000\n{}", codex_script());
+    let mut server = Server::start(dir.path(), &claude_script(), &slow, &[]).await;
+    let (id, pid) = slow_job(&mut server, dir.path()).await;
+    signal(server.child.id().unwrap(), "-TERM");
+    let status = tokio::time::timeout(Duration::from_secs(20), server.child.wait())
+        .await
+        .expect("server did not exit on SIGTERM")
+        .unwrap();
+    assert!(status.success(), "{status}");
+    assert!(gone(pid).await, "backend {pid} outlived the server");
+    let db = secondo_core::db::Db::open(&dir.path().join("state").join("state.db")).unwrap();
+    assert_eq!(
+        db.get(&id).unwrap().unwrap().info.state.as_str(),
+        "cancelled"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_killed_servers_jobs_are_stopped_by_the_next_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let slow = format!("#sleep 60000\n{}", codex_script());
+    let mut first = Server::start(dir.path(), &claude_script(), &slow, &[]).await;
+    let (id, pid) = slow_job(&mut first, dir.path()).await;
+    signal(first.child.id().unwrap(), "-KILL");
+    first.child.wait().await.unwrap();
+    // SIGKILL gives the server no chance to clean up: the backend survives.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(secondo_core::alive(pid), "backend died with the server");
+
+    // Its own fakes: on Linux the running fake binary cannot be overwritten.
+    let other = dir.path().join("second");
+    std::fs::create_dir_all(&other).unwrap();
+    let state = dir.path().join("state");
+    let second = Server::start(
+        &other,
+        &claude_script(),
+        &codex_script(),
+        &[("SECONDO_STATE_DIR", state.to_str().unwrap())],
+    )
+    .await;
+    assert!(
+        gone(pid).await,
+        "the next server left backend {pid} running"
+    );
+    let db = secondo_core::db::Db::open(&dir.path().join("state").join("state.db")).unwrap();
+    let record = db.get(&id).unwrap().unwrap();
+    assert_eq!(record.info.state.as_str(), "failed");
+    second.close().await;
+}

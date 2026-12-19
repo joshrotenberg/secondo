@@ -48,10 +48,23 @@ CREATE TABLE IF NOT EXISTS sessions (
 ";
 
 /// Columns added after the first release, as (table, column, type).
-const ADDED_COLUMNS: [(&str, &str, &str); 2] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 3] = [
     ("servers", "host_pid", "INTEGER"),
     ("jobs", "announced_at", "INTEGER"),
+    ("jobs", "pid_started", "TEXT"),
 ];
+
+/// A job taken from a server that went away: its backend PID and that
+/// process's start time, to kill what it left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Orphan {
+    /// The job.
+    pub id: String,
+    /// The backend process, if it was spawned.
+    pub pid: Option<u32>,
+    /// Its start time, as `host::start_time` reported it.
+    pub pid_started: Option<String>,
+}
 
 /// A host session as the Session hook records it.
 #[derive(Debug, Clone, Default)]
@@ -169,13 +182,14 @@ impl Db {
         })
     }
 
-    /// Mark running jobs whose server stopped sending heartbeats as failed.
-    /// Returns the IDs marked.
+    /// Mark running jobs whose server went away as failed: its heartbeat is
+    /// stale, or `alive` says its PID is gone. Returns the jobs marked.
     pub fn fail_orphans(
         &self,
         now: i64,
         envelope_for: impl Fn(&JobRecord) -> Envelope,
-    ) -> DbResult<Vec<String>> {
+        alive: impl Fn(u32) -> bool,
+    ) -> DbResult<Vec<Orphan>> {
         self.with(|c| {
             let tx = c
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -183,26 +197,36 @@ impl Db {
             let orphans = {
                 let mut stmt = tx
                     .prepare(
-                        "SELECT j.id, j.server_id, j.pid, j.info FROM jobs j
-                         LEFT JOIN servers s ON s.id = j.server_id
-                         WHERE j.state = 'running'
-                           AND (s.id IS NULL OR s.heartbeat_at < ?1)",
+                        "SELECT j.id, j.server_id, j.pid, j.info, j.pid_started, s.pid, s.heartbeat_at
+                         FROM jobs j LEFT JOIN servers s ON s.id = j.server_id
+                         WHERE j.state = 'running'",
                     )
                     .map_err(err)?;
                 let rows = stmt
-                    .query_map(params![now - SERVER_STALE_MS], |row| {
+                    .query_map([], |row| {
                         Ok((
                             row.get::<_, String>(0)?,
                             row.get::<_, String>(1)?,
                             row.get::<_, Option<u32>>(2)?,
                             row.get::<_, String>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, Option<i64>>(5)?,
+                            row.get::<_, Option<i64>>(6)?,
                         ))
                     })
                     .map_err(err)?;
                 rows.collect::<Result<Vec<_>, _>>().map_err(err)?
             };
-            let mut ids = Vec::new();
-            for (id, server_id, pid, info) in orphans {
+            let mut out = Vec::new();
+            for (id, server_id, pid, info, pid_started, server_pid, heartbeat) in orphans {
+                let gone = match (server_pid, heartbeat) {
+                    (None, _) => true,
+                    (Some(_), Some(h)) if h < now - SERVER_STALE_MS => true,
+                    (Some(p), _) => !u32::try_from(p).is_ok_and(&alive),
+                };
+                if !gone {
+                    continue;
+                }
                 let Ok(info) = serde_json::from_str::<JobInfo>(&info) else {
                     continue;
                 };
@@ -229,10 +253,14 @@ impl Db {
                     params![id, state.as_str(), now, info_json, env_json],
                 )
                 .map_err(err)?;
-                ids.push(id);
+                out.push(Orphan {
+                    id,
+                    pid,
+                    pid_started,
+                });
             }
             tx.commit().map_err(err)?;
-            Ok(ids)
+            Ok(out)
         })
     }
 
@@ -272,10 +300,13 @@ impl Db {
     }
 
     /// Record the backend process ID.
-    pub fn set_pid(&self, id: &str, pid: u32) -> DbResult<()> {
+    pub fn set_pid(&self, id: &str, pid: u32, started: Option<&str>) -> DbResult<()> {
         self.with(|c| {
-            c.execute("UPDATE jobs SET pid = ?2 WHERE id = ?1", params![id, pid])
-                .map_err(err)?;
+            c.execute(
+                "UPDATE jobs SET pid = ?2, pid_started = ?3 WHERE id = ?1",
+                params![id, pid, started],
+            )
+            .map_err(err)?;
             Ok(())
         })
     }
@@ -561,24 +592,36 @@ mod tests {
         db.register_server("live", 1, None, now).unwrap();
         db.register_server("gone", 2, None, now - SERVER_STALE_MS - 1)
             .unwrap();
+        // Fresh heartbeat, but its process is dead.
+        db.register_server("killed", 3, None, now).unwrap();
         db.insert_job_within_limit(&job("j-live"), "live", 9, now)
             .unwrap();
         db.insert_job_within_limit(&job("j-gone"), "gone", 9, now)
             .unwrap();
-        let marked = db
-            .fail_orphans(now, |r| {
-                let mut info = r.info.clone();
-                info.state = JobState::Failed;
-                Envelope {
-                    job: Some(info),
-                    ..Envelope::error(crate::envelope::ErrorInfo::new(
-                        crate::envelope::ErrorCode::BackendFailed,
-                        "server exited",
-                    ))
-                }
-            })
+        db.insert_job_within_limit(&job("j-killed"), "killed", 9, now)
             .unwrap();
-        assert_eq!(marked, vec!["j-gone".to_string()]);
+        db.set_pid("j-killed", 4242, Some("t0")).unwrap();
+        let marked = db
+            .fail_orphans(
+                now,
+                |r| {
+                    let mut info = r.info.clone();
+                    info.state = JobState::Failed;
+                    Envelope {
+                        job: Some(info),
+                        ..Envelope::error(crate::envelope::ErrorInfo::new(
+                            crate::envelope::ErrorCode::BackendFailed,
+                            "server exited",
+                        ))
+                    }
+                },
+                |pid| pid != 3,
+            )
+            .unwrap();
+        let ids: Vec<&str> = marked.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, ["j-gone", "j-killed"]);
+        assert_eq!(marked[1].pid, Some(4242));
+        assert_eq!(marked[1].pid_started.as_deref(), Some("t0"));
         assert_eq!(
             db.get("j-gone").unwrap().unwrap().info.state,
             JobState::Failed
