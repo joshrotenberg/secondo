@@ -824,6 +824,33 @@ fn link_path(link: &str, target: &str) -> Option<Vec<String>> {
     Some(visited)
 }
 
+/// The paths, lowercased, whose replacement by a link would change where the
+/// link at `link` with `target` resolves: every named component that a
+/// later `..` climbs back out of. A link `d -> a/b/../..` resolves to the
+/// root only while `a/b` is a directory; turned into `a/b -> .`, it points
+/// above the root.
+fn redirectable(link: &str, target: &str) -> Vec<String> {
+    let mut parts: Vec<&str> = link.split('/').collect();
+    parts.pop();
+    let (mut out, mut pending) = (Vec::new(), Vec::new());
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                out.append(&mut pending);
+                if parts.pop().is_none() {
+                    break;
+                }
+            }
+            name => {
+                parts.push(name);
+                pending.push(parts.join("/").to_lowercase());
+            }
+        }
+    }
+    out
+}
+
 /// A staged symlink [`collect_delegate`] leaves out of the result.
 struct UnsafeLink {
     path: String,
@@ -838,6 +865,10 @@ type RunRaw<'a> = &'a dyn Fn(&[&str]) -> Result<Vec<u8>, String>;
 /// [`link_path`] or pass through another link: one in the index (compared
 /// without case, as macOS and Windows resolve paths), or one in the
 /// caller's tree at `caller`, which holds ignored links the run never saw.
+/// A new link is also refused where it would redirect another link: at a
+/// path that another index link's target climbs out of with `..`, or where
+/// the base or the caller's tree has a directory, which the caller's own
+/// ignored links may pass through.
 /// Read from the index, not the filesystem, so a link the run made hard to
 /// delete, or a placeholder file standing in for a link where
 /// `core.symlinks` is off, is judged as git will commit it. A path or
@@ -863,13 +894,39 @@ fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<Vec<Uns
         return Ok(Vec::new());
     }
     let mut index_links = std::collections::HashSet::new();
+    let mut others = Vec::new();
     for entry in run(&["ls-files", "-s", "-z"])?.split(|b| *b == 0) {
         if entry.starts_with(b"120000 ")
             && let Some(tab) = entry.iter().position(|b| *b == b'\t')
         {
-            index_links.insert(String::from_utf8_lossy(&entry[tab + 1..]).to_lowercase());
+            let path = utf8(&entry[tab + 1..])?;
+            let oid = String::from_utf8_lossy(&entry[7..tab])
+                .split(' ')
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            index_links.insert(path.to_lowercase());
+            if !candidates.iter().any(|(c, _, _)| *c == path) {
+                others.push((path, oid));
+            }
         }
     }
+    let mut sensitive = std::collections::HashSet::new();
+    for (path, oid) in &others {
+        let target = utf8(&run(&["cat-file", "blob", oid])?)?;
+        sensitive.extend(redirectable(path, &target));
+    }
+    let base_dirs: std::collections::HashSet<String> =
+        utf8(&run(&["ls-tree", "-r", "-d", "-z", "--name-only", base])?)?
+            .split('\0')
+            .map(str::to_lowercase)
+            .collect();
+    let redirects = |p: &str| {
+        let lower = p.to_lowercase();
+        sensitive.contains(&lower)
+            || base_dirs.contains(&lower)
+            || std::fs::symlink_metadata(caller.join(p)).is_ok_and(|m| m.is_dir())
+    };
     let through_link = |p: &str| {
         index_links.contains(&p.to_lowercase())
             || std::fs::symlink_metadata(caller.join(p)).is_ok_and(|m| m.file_type().is_symlink())
@@ -877,8 +934,9 @@ fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<Vec<Uns
     let mut flagged = Vec::new();
     for (path, blob, in_base) in candidates {
         let target = utf8(&run(&["cat-file", "blob", &blob])?)?;
-        let safe = link_path(&path, &target)
-            .is_some_and(|visited| visited.iter().all(|p| !through_link(p)));
+        let safe = !redirects(&path)
+            && link_path(&path, &target)
+                .is_some_and(|visited| visited.iter().all(|p| !through_link(p)));
         if !safe {
             flagged.push(UnsafeLink { path, in_base });
         }
@@ -1788,6 +1846,43 @@ mod tests {
             changes.changed_files,
             vec![".gitignore", "foo", "inside", "p", "sub/parent"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_removes_new_links_that_redirect_existing_ones() {
+        use std::os::unix::fs::symlink;
+        let repo = repo();
+        // The base tracks a/b/f and d -> a/b/../.., which resolves to the root.
+        std::fs::create_dir_all(repo.path().join("a/b")).unwrap();
+        std::fs::write(repo.path().join("a/b/f"), "f\n").unwrap();
+        symlink("a/b/../..", repo.path().join("d")).unwrap();
+        run(repo.path(), &["add", "a", "d"]);
+        run(repo.path(), &["commit", "-q", "-m", "base"]);
+        // Only the caller's tree has x/y and an ignored link through it.
+        std::fs::write(repo.path().join(".git/info/exclude"), "cache\nx/y/\n").unwrap();
+        std::fs::create_dir_all(repo.path().join("x/y")).unwrap();
+        symlink("x/y/../..", repo.path().join("cache")).unwrap();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        std::fs::remove_dir_all(wt.join("a/b")).unwrap();
+        symlink(".", wt.join("a/b")).unwrap();
+        std::fs::create_dir_all(wt.join("x")).unwrap();
+        symlink("..", wt.join("x/y")).unwrap();
+        symlink("a", wt.join("ok")).unwrap();
+
+        let changes =
+            collect_delegate(&start, "secondo/j-redir", "m", &job.join("diff.patch")).unwrap();
+        assert_eq!(changes.removed_symlinks, vec!["a/b", "x/y"]);
+        assert_eq!(changes.changed_files, vec!["a/b/f", "ok"]);
+    }
+
+    #[test]
+    fn redirectable_paths_are_the_ones_a_later_dot_dot_climbs_out_of() {
+        assert_eq!(super::redirectable("d", "a/b/../.."), vec!["a", "a/b"]);
+        assert_eq!(super::redirectable("s/d", "A/../c"), vec!["s/a"]);
+        assert!(super::redirectable("d", "a/b").is_empty());
+        assert!(super::redirectable("d", "../a").is_empty());
     }
 
     #[test]
