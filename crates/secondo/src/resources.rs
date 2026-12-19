@@ -163,10 +163,17 @@ fn review_text(args: &HashMap<String, String>) -> Result<String, String> {
     if target == Some("branch") && base.is_none() {
         return Err("target `branch` needs `base`".to_string());
     }
+    if base.is_some() && target != Some("branch") {
+        return Err("`base` is used only with target `branch`".to_string());
+    }
+    let commit = arg(args, "commit");
+    if commit.is_some() && target != Some("commit") {
+        return Err("`commit` is used only with target `commit`".to_string());
+    }
     if let Some(b) = base {
         parts.push(format!("base: {b}"));
     }
-    if let Some(c) = arg(args, "commit") {
+    if let Some(c) = commit {
         parts.push(format!("commit: {c}"));
     }
     if let Some(f) = arg(args, "focus") {
@@ -268,6 +275,13 @@ mod tests {
         assert!(text.contains("target: branch, base: main"), "{text}");
         let text = review_text(&args(&[("target", "commit"), ("commit", "abc123")])).unwrap();
         assert!(text.contains("target: commit, commit: abc123"), "{text}");
+        for bad in [
+            &[("base", "main")][..],
+            &[("target", "working_tree"), ("base", "main")][..],
+            &[("target", "staged"), ("commit", "abc")][..],
+        ] {
+            assert!(review_text(&args(bad)).is_err(), "{bad:?}");
+        }
         let text = review_text(&args(&[])).unwrap();
         assert!(
             text.starts_with("Call the secondo_review tool.\n"),
