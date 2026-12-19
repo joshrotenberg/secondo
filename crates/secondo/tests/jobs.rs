@@ -1170,6 +1170,38 @@ async fn session_hook_records_the_session() {
     server.close().await;
 }
 
+#[tokio::test]
+async fn codex_hooks_record_the_session_from_recorded_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let event = |text: &str| -> Value { serde_json::from_str(text).unwrap() };
+    let start = event(include_str!(
+        "../../secondo-hooks/fixtures/codex-0.179.0-session-start.json"
+    ));
+    let (out, ok) = hook(dir.path(), "codex", &start, &[]);
+    assert!(ok && out.is_empty(), "{out}");
+    let db = secondo_core::db::Db::open(&dir.path().join("state").join("state.db")).unwrap();
+    let sid = "01a29095-0000-7000-8000-000000000000";
+    let (session, ended) = db.session("codex", sid).unwrap().unwrap();
+    assert_eq!(session.host_pid, Some(std::process::id()));
+    assert_eq!(session.cwd.as_deref(), Some("/home/user/project"));
+    assert!(ended.is_none());
+    // With no finished jobs, the inbox events print nothing.
+    for text in [
+        include_str!("../../secondo-hooks/fixtures/codex-0.179.0-user-prompt-submit.json"),
+        include_str!("../../secondo-hooks/fixtures/codex-0.179.0-post-tool-use.json"),
+    ] {
+        let (out, ok) = hook(dir.path(), "codex", &event(text), &[]);
+        assert!(ok && out.is_empty(), "{out}");
+    }
+    let end = event(include_str!(
+        "../../secondo-hooks/fixtures/codex-0.179.0-session-end.json"
+    ));
+    hook(dir.path(), "codex", &end, &[]);
+    assert!(db.session("codex", sid).unwrap().unwrap().1.is_some());
+    server.close().await;
+}
+
 #[test]
 fn hooks_exit_zero_and_never_create_state() {
     let dir = tempfile::tempdir().unwrap();
