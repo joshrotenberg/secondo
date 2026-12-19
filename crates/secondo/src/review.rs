@@ -167,7 +167,23 @@ fn target_from(
     base: Option<String>,
     commit: Option<String>,
 ) -> Result<Target, ErrorInfo> {
-    Ok(match kind.unwrap_or(TargetKind::WorkingTree) {
+    let kind = kind.unwrap_or(TargetKind::WorkingTree);
+    // An argument the target ignores would review something the caller did
+    // not ask for.
+    let present = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if present(&base) && kind != TargetKind::Branch {
+        return Err(ErrorInfo::new(
+            ErrorCode::InvalidArgument,
+            "`base` is used only with `target: branch`; add `target: branch` or drop `base`",
+        ));
+    }
+    if present(&commit) && kind != TargetKind::Commit {
+        return Err(ErrorInfo::new(
+            ErrorCode::InvalidArgument,
+            "`commit` is used only with `target: commit`; add `target: commit` or drop `commit`",
+        ));
+    }
+    Ok(match kind {
         TargetKind::WorkingTree => Target::WorkingTree,
         TargetKind::Staged => Target::Staged,
         TargetKind::Branch => Target::Branch {
@@ -677,5 +693,34 @@ fn check_paths(workspace: &Path, paths: &[String]) -> Result<Vec<String>, ErrorI
                 missing.join(", ")
             ),
         ))
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    #[test]
+    fn base_and_commit_need_their_target() {
+        let s = |v: &str| Some(v.to_string());
+        let err = target_from(None, s("main"), None).unwrap_err();
+        assert!(err.message.contains("`target: branch`"), "{}", err.message);
+        let err = target_from(Some(TargetKind::Staged), None, s("abc")).unwrap_err();
+        assert!(err.message.contains("`target: commit`"), "{}", err.message);
+        let err = target_from(Some(TargetKind::Commit), s("main"), None).unwrap_err();
+        assert!(err.message.contains("`base`"), "{}", err.message);
+        assert!(matches!(
+            target_from(Some(TargetKind::Branch), s("main"), None),
+            Ok(Target::Branch { .. })
+        ));
+        assert!(matches!(
+            target_from(Some(TargetKind::Commit), None, s("abc")),
+            Ok(Target::Commit { .. })
+        ));
+        // Blank values are ignored, as before.
+        assert!(matches!(
+            target_from(None, s(" "), s("")),
+            Ok(Target::WorkingTree)
+        ));
     }
 }
