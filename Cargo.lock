@@ -702,6 +702,7 @@ name = "secondo-backends"
 version = "0.1.0"
 dependencies = [
  "codex-wrapper",
+ "nix",
  "schemars",
  "secondo-core",
  "serde",

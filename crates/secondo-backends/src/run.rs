@@ -2,8 +2,9 @@
 //!
 //! No shell is involved: the program is resolved to a path first and the
 //! arguments are passed as a vector. Stdin is closed so a CLI that waits for
-//! input fails instead of hanging, and the child is killed if the timeout
-//! passes.
+//! input fails instead of hanging. The child runs in its own process group
+//! on Unix, and the whole group is killed if the timeout passes, so a CLI
+//! wrapper script cannot leave its children running.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -52,9 +53,12 @@ pub(crate) async fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
     let child = command
         .spawn()
         .map_err(|e| format!("could not start `{}`: {e}", display(program, args)))?;
+    let pid = child.id();
     match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(output)) => Ok(Output {
             success: output.status.success(),
@@ -62,11 +66,24 @@ pub(crate) async fn run(
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         }),
         Ok(Err(e)) => Err(format!("`{}` failed: {e}", display(program, args))),
-        Err(_) => Err(format!(
-            "`{}` did not finish within {} seconds",
-            display(program, args),
-            timeout.as_secs()
-        )),
+        Err(_) => {
+            // The child itself is killed when its future is dropped; this
+            // stops what it started.
+            #[cfg(unix)]
+            if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()) {
+                let _ = nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+            #[cfg(not(unix))]
+            let _ = pid;
+            Err(format!(
+                "`{}` did not finish within {} seconds",
+                display(program, args),
+                timeout.as_secs()
+            ))
+        }
     }
 }
 
@@ -127,6 +144,31 @@ pub(crate) fn parse_version(stdout: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_probe_leaves_nothing_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("child.pid");
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pidfile.display());
+        let err = run(
+            Path::new("/bin/sh"),
+            &["-c", &script],
+            &[],
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("did not finish"), "{err}");
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+        assert!(!alive, "the probe's child is still running");
+    }
 
     #[test]
     fn parses_claude_version() {
