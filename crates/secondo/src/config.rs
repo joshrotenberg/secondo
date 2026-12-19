@@ -133,20 +133,28 @@ pub struct File {
     pub hooks: Option<HooksConfig>,
 }
 
-const USER_ONLY: [&str; 4] = [
+/// Keys a repository file may not set, as `table.key` for a table's keys.
+/// The stop gate is here because each gate asks for a paid review: a cloned
+/// repository must not turn it on.
+const USER_ONLY: [&str; 6] = [
     "max_jobs",
     "idle_timeout_seconds",
     "allow_extra_args",
     "allow_full_access",
+    "hooks.stop_review",
+    "hooks.stop_review_interval_seconds",
 ];
 
 impl File {
     fn user_only_keys_set(&self) -> Vec<&'static str> {
+        let hooks = self.hooks.unwrap_or_default();
         let set = [
             self.max_jobs.is_some(),
             self.idle_timeout_seconds.is_some(),
             self.allow_extra_args.is_some(),
             self.allow_full_access.is_some(),
+            hooks.stop_review.is_some(),
+            hooks.stop_review_interval_seconds.is_some(),
         ];
         USER_ONLY
             .iter()
@@ -396,6 +404,11 @@ pub fn problems(path: &Path, repository: bool) -> Vec<String> {
         match value {
             toml::Value::Table(inner) if !inner.is_empty() => {
                 for (sub, v) in inner {
+                    let dotted = format!("{key}.{sub}");
+                    if repository && USER_ONLY.contains(&dotted.as_str()) {
+                        out.push(format!("{dotted} can only be set in the user config file"));
+                        continue;
+                    }
                     let mut one = toml::Table::new();
                     one.insert(sub.clone(), v.clone());
                     let mut outer = toml::Table::new();
@@ -520,6 +533,33 @@ native = true
         let user = write(dir.path(), "user.toml", "wait_seconds = -5\n");
         let e = load(Some(&user), None).unwrap_err();
         assert!(e.message.contains("wait_seconds: "), "{}", e.message);
+    }
+
+    #[test]
+    fn repository_file_cannot_turn_on_the_stop_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = write(
+            dir.path(),
+            REPO_FILE,
+            "[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\ninbox = false\n",
+        );
+        let e = load(None, Some(dir.path())).unwrap_err();
+        assert!(
+            e.message
+                .contains("hooks.stop_review, hooks.stop_review_interval_seconds"),
+            "{}",
+            e.message
+        );
+        let found = problems(&repo, true);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found.iter().all(|p| p.contains("user config file")),
+            "{found:?}"
+        );
+
+        // Other hook keys stay allowed in a repository file.
+        write(dir.path(), REPO_FILE, "[hooks]\ninbox = false\n");
+        assert!(load(None, Some(dir.path())).is_ok());
     }
 
     #[test]
