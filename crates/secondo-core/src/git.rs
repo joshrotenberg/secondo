@@ -253,6 +253,21 @@ fn stop(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// [`git`] with stdout as bytes, for paths that need not be UTF-8.
+fn git_raw(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+    let mut cmd = git_command(dir);
+    cmd.args(args)
+        .envs(envs.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = run_git(cmd, GIT_TIMEOUT)?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
 fn git(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String, String> {
     let mut cmd = git_command(dir);
     cmd.args(args)
@@ -718,6 +733,12 @@ pub struct DelegateChanges {
     /// `.git` entries the run left below the worktree root, removed before
     /// collecting, relative to the worktree.
     pub removed_git_entries: Vec<String>,
+    /// Symlinks the run made or changed that point outside the worktree,
+    /// removed before collecting, relative to the worktree.
+    pub removed_symlinks: Vec<String>,
+    /// The run's own commits touched symlinks, so the result was made one
+    /// commit on the base.
+    pub squashed: bool,
 }
 
 /// Remove every `.git` file or directory below `wt` except its own. A run
@@ -756,6 +777,112 @@ fn remove_nested_git(wt: &Path) -> Vec<String> {
     out
 }
 
+/// The repository paths a symlink at `link` with text `target` passes
+/// through, its destination last, or `None` when the link is refused. The
+/// rule is strict rather than clever, so no spelling of a path can slip by:
+/// refused are absolute targets, anything but printable ASCII (a NUL cuts
+/// the target short at checkout), backslashes, `:` (drive letters and NTFS
+/// streams such as `.git::$INDEX_ALLOCATION`), any
+/// `.git` component (also `.GIT`, `.git.` and `git~1`), `..` after a named
+/// component (the OS resolves a link before the `..` that follows it), and
+/// `..` above the repository root.
+fn link_path(link: &str, target: &str) -> Option<Vec<String>> {
+    if !target.bytes().all(|b| (b' '..=b'~').contains(&b))
+        || target.starts_with('/')
+        || target.contains(['\\', ':'])
+    {
+        return None;
+    }
+    let mut parts: Vec<String> = link.split('/').map(str::to_string).collect();
+    parts.pop();
+    let mut visited = Vec::new();
+    let mut named = false;
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if named {
+                    return None;
+                }
+                parts.pop()?;
+            }
+            name => {
+                let trimmed = name.trim_end_matches(['.', ' ']);
+                if trimmed.eq_ignore_ascii_case(".git") || trimmed.eq_ignore_ascii_case("git~1") {
+                    return None;
+                }
+                named = true;
+                parts.push(name.to_string());
+                visited.push(parts.join("/"));
+            }
+        }
+    }
+    Some(visited)
+}
+
+/// A staged symlink [`collect_delegate`] leaves out of the result.
+struct UnsafeLink {
+    path: String,
+    /// The base commit has an entry at `path`, restored instead of removed.
+    in_base: bool,
+}
+
+/// Runs a git command in the job worktree and returns its stdout.
+type RunRaw<'a> = &'a dyn Fn(&[&str]) -> Result<Vec<u8>, String>;
+
+/// Staged symlinks that are new or changed since `base` and are refused by
+/// [`link_path`] or pass through another link: one in the index (compared
+/// without case, as macOS and Windows resolve paths), or one in the
+/// caller's tree at `caller`, which holds ignored links the run never saw.
+/// Read from the index, not the filesystem, so a link the run made hard to
+/// delete, or a placeholder file standing in for a link where
+/// `core.symlinks` is off, is judged as git will commit it. A path or
+/// target that is not UTF-8 is an error: it cannot be checked or named.
+fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<Vec<UnsafeLink>, String> {
+    let utf8 = |b: &[u8]| {
+        std::str::from_utf8(b)
+            .map(str::to_string)
+            .map_err(|_| "a staged symlink has a name or target that is not UTF-8".to_string())
+    };
+    let raw = run(&["diff", "--cached", "--raw", "-z", "--no-renames", base])?;
+    let mut fields = raw.split(|b| *b == 0);
+    let mut candidates = Vec::new();
+    while let Some(meta) = fields.next() {
+        let Some(path) = fields.next() else { break };
+        let meta = String::from_utf8_lossy(meta);
+        let cols: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+        if cols.len() >= 5 && cols[1] == "120000" && !cols[4].starts_with('D') {
+            candidates.push((utf8(path)?, cols[3].to_string(), cols[0] != "000000"));
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut index_links = std::collections::HashSet::new();
+    for entry in run(&["ls-files", "-s", "-z"])?.split(|b| *b == 0) {
+        if entry.starts_with(b"120000 ")
+            && let Some(tab) = entry.iter().position(|b| *b == b'\t')
+        {
+            index_links.insert(String::from_utf8_lossy(&entry[tab + 1..]).to_lowercase());
+        }
+    }
+    let through_link = |p: &str| {
+        index_links.contains(&p.to_lowercase())
+            || std::fs::symlink_metadata(caller.join(p)).is_ok_and(|m| m.file_type().is_symlink())
+    };
+    let mut flagged = Vec::new();
+    for (path, blob, in_base) in candidates {
+        let target = utf8(&run(&["cat-file", "blob", &blob])?)?;
+        let safe = link_path(&path, &target)
+            .is_some_and(|visited| visited.iter().all(|p| !through_link(p)));
+        if !safe {
+            flagged.push(UnsafeLink { path, in_base });
+        }
+    }
+    flagged.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(flagged)
+}
+
 /// After a delegate run: commit everything left in the worktree, point
 /// `branch` at the result, and write the diff from `start.base` to
 /// `diff_path`. Commits the backend made itself are kept.
@@ -790,7 +917,66 @@ pub fn collect_delegate(
     let root = &start.repo_root;
     let fail = |what: &str, e: String| internal(format!("{what}: {e}"));
     let removed_git_entries = remove_nested_git(wt);
+    // Commits the backend made itself are kept, unless one of them touches
+    // a symlink: only the final tree is checked, so such a result becomes
+    // one commit on the base and no unchecked link is left in its history.
+    let own_commits_touch_links = run_wt(
+        &[
+            "log",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--format=",
+            &format!("{}..HEAD", start.base),
+        ],
+        &[],
+    )
+    .map_err(|e| fail("git log failed", e))?
+    .contains("120000");
     run_wt(&["add", "-A"], &[]).map_err(|e| fail("git add failed", e))?;
+    // Leave out links into the caller's .git, home directory and so on, so
+    // taking the result cannot create them: a new one is unstaged, a
+    // changed tracked entry goes back to its base version. Fails closed: an
+    // error, or a link still staged afterwards, stops the collection.
+    let run_raw = |args: &[&str]| -> Result<Vec<u8>, String> {
+        let envs = in_wt(&[]);
+        let envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        git_raw(wt, args, &envs)
+    };
+    let check = || {
+        unsafe_symlinks(&run_raw, &start.base, root)
+            .map_err(|e| fail("could not check the symlinks", e))
+    };
+    let unsafe_links = check()?;
+    for link in &unsafe_links {
+        let args: Vec<&str> = if link.in_base {
+            vec![
+                "--literal-pathspecs",
+                "reset",
+                "-q",
+                &start.base,
+                "--",
+                &link.path,
+            ]
+        } else {
+            vec![
+                "--literal-pathspecs",
+                "rm",
+                "--cached",
+                "-q",
+                "--",
+                &link.path,
+            ]
+        };
+        run_wt(&args, &[]).map_err(|e| fail("could not leave out a symlink", e))?;
+    }
+    if !unsafe_links.is_empty() && !check()?.is_empty() {
+        return Err(fail(
+            "could not leave out a symlink",
+            "it was still staged".to_string(),
+        ));
+    }
+    let removed_symlinks: Vec<String> = unsafe_links.into_iter().map(|l| l.path).collect();
     let staged = run_wt(&["diff", "--cached", "--name-only"], &[])
         .map_err(|e| fail("git diff --cached failed", e))?;
     if !staged.trim().is_empty() {
@@ -809,7 +995,18 @@ pub fn collect_delegate(
         .map_err(|e| fail("git commit failed", e))?;
     }
     let head = run_wt(&["rev-parse", "HEAD"], &[]).map_err(|e| fail("git rev-parse", e))?;
-    let head = head.trim().to_string();
+    let mut head = head.trim().to_string();
+    if own_commits_touch_links {
+        let tree = format!("{head}^{{tree}}");
+        head = git(
+            root,
+            &["commit-tree", &tree, "-p", &start.base, "-m", message],
+            &SNAPSHOT_IDENTITY,
+        )
+        .map_err(|e| fail("git commit-tree failed", e))?
+        .trim()
+        .to_string();
+    }
     let names = git(
         root,
         &[
@@ -832,6 +1029,7 @@ pub fn collect_delegate(
         let _ = std::fs::write(diff_path, "");
         return Ok(DelegateChanges {
             removed_git_entries,
+            removed_symlinks,
             ..DelegateChanges::default()
         });
     }
@@ -847,6 +1045,8 @@ pub fn collect_delegate(
         stat,
         diff_bytes,
         removed_git_entries,
+        removed_symlinks,
+        squashed: own_commits_touch_links,
     })
 }
 
@@ -1077,6 +1277,154 @@ mod tests {
             !removed.iter().any(|r| r == "GIT_CONFIG_GLOBAL"),
             "{removed:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_removes_new_symlinks_that_point_outside() {
+        use std::os::unix::fs::symlink;
+        let repo = repo();
+        // The base tracks an outside link and an inside one.
+        symlink("/usr", repo.path().join("kept")).unwrap();
+        symlink("a.txt", repo.path().join("tracked")).unwrap();
+        run(repo.path(), &["add", "kept", "tracked"]);
+        run(repo.path(), &["commit", "-q", "-m", "links"]);
+        // An ignored link in the caller's tree that the run never sees.
+        std::fs::write(repo.path().join(".git/info/exclude"), ".venv\n").unwrap();
+        symlink("/usr", repo.path().join(".venv")).unwrap();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        std::fs::create_dir_all(wt.join("sub")).unwrap();
+        std::fs::create_dir_all(wt.join("venv")).unwrap();
+        std::fs::write(wt.join(".gitignore"), "venv/\n").unwrap();
+        std::fs::write(wt.join("foo"), "decoy\n").unwrap();
+        std::fs::remove_file(wt.join("tracked")).unwrap();
+        for (target, link) in [
+            ("/etc", "abs"),
+            ("../../outside", "rel"),
+            ("../../x", "sub/up"),
+            (".git/config", "gitlink"),
+            ("../.GIT", "sub/gitcase"),
+            (".", "p"),
+            ("p/p/p/../../..", "chain"),
+            ("P/..", "case_chain"),
+            ("d\\e/..", "backslash"),
+            ("kept/bin", "through_kept"),
+            ("KEPT/bin", "through_kept_case"),
+            ("kept", "to_kept"),
+            (".venv/bin", "through_caller"),
+            ("/etc", ":(icase)FOO"),
+            ("/etc", "tracked"),
+            ("a.txt", "inside"),
+            ("../a.txt", "sub/parent"),
+            ("/usr", "venv/python"),
+        ] {
+            symlink(target, wt.join(link)).unwrap();
+        }
+        // A link the run made hard to delete is still left out.
+        std::fs::create_dir_all(wt.join("locked")).unwrap();
+        symlink("/etc", wt.join("locked").join("evil")).unwrap();
+        let perms = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(wt.join("locked"), perms(0o555)).unwrap();
+
+        let changes =
+            collect_delegate(&start, "secondo/j-links", "m", &job.join("diff.patch")).unwrap();
+        std::fs::set_permissions(wt.join("locked"), perms(0o755)).unwrap();
+        assert_eq!(
+            changes.removed_symlinks,
+            vec![
+                ":(icase)FOO",
+                "abs",
+                "backslash",
+                "case_chain",
+                "chain",
+                "gitlink",
+                "locked/evil",
+                "rel",
+                "sub/gitcase",
+                "sub/up",
+                "through_caller",
+                "through_kept",
+                "through_kept_case",
+                "to_kept",
+                "tracked",
+            ]
+        );
+        // The decoy and the tracked link's base version are kept.
+        assert_eq!(
+            changes.changed_files,
+            vec![".gitignore", "foo", "inside", "p", "sub/parent"]
+        );
+    }
+
+    #[test]
+    fn link_targets_are_refused_by_a_strict_rule() {
+        for target in [
+            "..\0",
+            ".git\0/hooks",
+            ".git::$INDEX_ALLOCATION/config",
+            "C:/x",
+            "a\tb",
+            "caf\u{e9}",
+            "a\\b",
+            "a/../b",
+            "/etc",
+            "../x",
+        ] {
+            assert!(link_path("l", target).is_none(), "{target:?}");
+        }
+        assert_eq!(
+            link_path("sub/l", "../a/b"),
+            Some(vec!["a".into(), "a/b".into()])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_runs_own_commits_is_not_kept_in_history() {
+        use std::os::unix::fs::symlink;
+        let repo = repo();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        // The backend commits an outside link, then commits its removal.
+        symlink("/etc", wt.join("evil")).unwrap();
+        let commit = |msg: &str| {
+            run(&wt, &["add", "-A"]);
+            run(
+                &wt,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-q",
+                    "-m",
+                    msg,
+                ],
+            );
+        };
+        commit("add link");
+        std::fs::remove_file(wt.join("evil")).unwrap();
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+        commit("remove link");
+
+        let changes =
+            collect_delegate(&start, "secondo/j-hist", "m", &job.join("diff.patch")).unwrap();
+        assert!(changes.squashed);
+        let log = git(
+            repo.path(),
+            &[
+                "log",
+                "--raw",
+                "--format=%s",
+                &format!("{}..secondo/j-hist", start.base),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert!(!log.contains("evil"), "{log}");
+        assert_eq!(changes.changed_files, vec!["b.txt"]);
     }
 
     #[test]
