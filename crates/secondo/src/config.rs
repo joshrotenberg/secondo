@@ -356,9 +356,16 @@ fn read(path: &Path) -> Result<Option<File>, ErrorInfo> {
             )));
         }
     };
-    toml::from_str(&text)
-        .map(Some)
-        .map_err(|e| config_error(format!("config {}: {}", path.display(), e.message())))
+    toml::from_str(&text).map(Some).map_err(|e| {
+        // Name every bad key, as doctor does, instead of serde's first error.
+        let found = problems(path, false);
+        let detail = if found.is_empty() {
+            e.message().to_string()
+        } else {
+            found.join("; ")
+        };
+        config_error(format!("config {}: {detail}", path.display()))
+    })
 }
 
 /// Every problem in one config file, for `secondo doctor`. Each top-level
@@ -495,6 +502,24 @@ native = true
             c.backend_defaults(Verb::Ask, BackendKind::Claude),
             BackendDefaults::default()
         );
+    }
+
+    #[test]
+    fn load_errors_name_every_bad_key() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            REPO_FILE,
+            "wait_seconds = -5\n[review]\nmax_findings = 'x'\n",
+        );
+        let e = load(None, Some(dir.path())).unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidArgument);
+        assert!(e.message.contains("review.max_findings: "), "{}", e.message);
+        assert!(e.message.contains("wait_seconds: "), "{}", e.message);
+
+        let user = write(dir.path(), "user.toml", "wait_seconds = -5\n");
+        let e = load(Some(&user), None).unwrap_err();
+        assert!(e.message.contains("wait_seconds: "), "{}", e.message);
     }
 
     #[test]
