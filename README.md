@@ -96,9 +96,6 @@ on Windows.
 
 ## Quick start
 
-`secondo_backends`, `secondo_ask` and the job tools work today; review and
-challenge come next.
-
 Claude Code:
 
 ```bash
@@ -153,12 +150,33 @@ secondo never silently starts over.
 
 | Tool | Does |
 |---|---|
-| `secondo_backends` | Lists installed backends, versions and sign-in state. Free. Works today |
+| `secondo_backends` | Lists installed backends, versions and sign-in state, and the `secondo doctor` setup report (state directory, host plugins). Free. Works today |
 | `secondo_ask` | Read-only question or second opinion. Works today |
 | `secondo_review` | Reviews the working tree, staged changes, a branch or a commit. Returns findings and coverage. Works today |
 | `secondo_challenge` | Argues against a plan, a decision, files or a diff. Returns a verdict, findings and the assumptions tested. Works today |
 | `secondo_delegate` | Does a task in a temporary worktree and returns a diff. Comes in v0.1.x |
 | `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free. Work today |
+
+### Resources and prompts
+
+For clients that read MCP resources, each job's files are available by URI:
+
+| Resource | Contents |
+|---|---|
+| `secondo://jobs/{id}/result` | The result envelope as JSON: final once the job has finished, its current state while it runs |
+| `secondo://jobs/{id}/log` | The backend's raw output, one JSON event per line; the last 1 MiB |
+| `secondo://jobs/{id}/diff` | The diff a review (or a challenge of git changes) read |
+
+Resources are read on demand; secondo does not offer resource subscriptions.
+
+For hosts without the plugin's slash commands, the server also offers one MCP
+prompt per verb. Each returns an instruction to call the matching tool:
+
+| Prompt | Arguments |
+|---|---|
+| `secondo_ask` | `question` (required) |
+| `secondo_review` | `target` (`working_tree`, `staged`, `branch` or `commit`), `base` (needed for `branch`), `commit`, `focus` |
+| `secondo_challenge` | `subject` (required, text), `focus` |
 
 ## Hooks
 
