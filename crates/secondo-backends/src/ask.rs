@@ -58,6 +58,12 @@ fn set_pair(args: &mut Vec<String>, flag: &str, value: &str) {
     }
 }
 
+/// The file-edit allow rule for a workspace-write Claude Code job: edits
+/// under the working directory only. A bare `Edit` or `Write` rule matches
+/// every path, so the file tools could write outside the worktree, into
+/// the caller's tree. `Edit(...)` rules cover every file-editing tool.
+const CLAUDE_EDIT_WORKSPACE: &str = "Edit(./**)";
+
 /// Give a Claude Code job write access.
 fn claude_write(args: &mut Vec<String>, write: Write, warnings: &mut Vec<String>) {
     match write {
@@ -68,14 +74,14 @@ fn claude_write(args: &mut Vec<String>, write: Write, warnings: &mut Vec<String>
                 set_pair(
                     args,
                     "--allowedTools",
-                    "Read,Grep,Glob,Edit,MultiEdit,Write,Bash",
+                    &format!("Read,Grep,Glob,{CLAUDE_EDIT_WORKSPACE},Bash"),
                 );
                 args.extend(["--settings".to_string(), CLAUDE_WRITE_SETTINGS.to_string()]);
             } else {
                 set_pair(
                     args,
                     "--allowedTools",
-                    "Read,Grep,Glob,Edit,MultiEdit,Write",
+                    &format!("Read,Grep,Glob,{CLAUDE_EDIT_WORKSPACE}"),
                 );
                 warnings.push(
                     "Claude Code has no Bash sandbox on this platform, so Bash was not allowed: \
@@ -1468,9 +1474,23 @@ fn write_modes_open_exactly_the_sandbox_asked_for() {
     let args = claude.spec.args.join(" ");
     assert!(args.contains("--permission-mode acceptEdits"), "{args}");
     assert!(!args.contains("dontAsk"), "{args}");
+    // File edits are scoped to the working directory: no bare Edit, Write
+    // or MultiEdit rule, which would match every path.
+    let allowed = &claude.spec.args[claude
+        .spec
+        .args
+        .iter()
+        .position(|a| a == "--allowedTools")
+        .unwrap()
+        + 1];
+    let rules: Vec<&str> = allowed.split(',').collect();
+    assert!(rules.contains(&"Edit(./**)"), "{allowed}");
+    for bare in ["Edit", "Write", "MultiEdit"] {
+        assert!(!rules.contains(&bare), "{allowed}");
+    }
     if CLAUDE_SANDBOX_AVAILABLE {
         assert!(
-            args.contains("Write,Bash") && args.contains(r#""sandbox":{"enabled":true"#),
+            rules.contains(&"Bash") && args.contains(r#""sandbox":{"enabled":true"#),
             "{args}"
         );
     } else {
