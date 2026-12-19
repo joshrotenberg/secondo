@@ -1473,6 +1473,43 @@ async fn job_files_are_resources_and_verbs_are_prompts() {
 }
 
 #[tokio::test]
+async fn stop_gate_sees_edits_in_new_directories_and_from_subdirectories() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\n",
+    )
+    .unwrap();
+    let stop = |cwd: &Path| {
+        json!({"session_id": "s-1", "cwd": cwd, "hook_event_name": "Stop",
+            "stop_hook_active": false})
+    };
+    let gates = |cwd: &Path| {
+        hook(dir.path(), "claude", &stop(cwd), &[])
+            .0
+            .contains("block")
+    };
+
+    assert!(gates(&work), "first stop with changes");
+    assert!(!gates(&work), "same changes again");
+    std::fs::create_dir_all(work.join("ud")).unwrap();
+    std::fs::write(work.join("ud/f.txt"), "one\n").unwrap();
+    assert!(gates(&work), "new untracked directory");
+    std::fs::write(work.join("ud/f.txt"), "two\n").unwrap();
+    assert!(gates(&work), "edit inside the untracked directory");
+    std::fs::write(work.join("notes.txt"), "edited once more\n").unwrap();
+    assert!(gates(&work), "edit to a tracked file next to it");
+
+    let sub = work.join("ud");
+    assert!(!gates(&sub), "same changes, seen from a subdirectory");
+    std::fs::write(work.join("notes.txt"), "and again\n").unwrap();
+    assert!(gates(&sub), "edit at the root, seen from a subdirectory");
+    server.close().await;
+}
+
+#[tokio::test]
 async fn stop_gate_asks_for_a_review_once_and_only_when_on() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
