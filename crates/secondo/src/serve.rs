@@ -28,7 +28,7 @@ secondo_delegate has the other agent make a change in a temporary git \
 worktree and returns it as a branch and a diff, never applied to your tree. \
 Each runs as a job; if it is still running when the call returns, collect it with \
 secondo_job_result. A job's result, raw log and reviewed diff are also \
-resources at secondo://jobs/{id}/result, /log and /diff, and each verb has \
+resources at secondo://jobs/{id}/result, /log, /diff and /commands, and each verb has \
 a prompt of the same name. Findings are claims to check, not facts.";
 
 pub(crate) const DEFAULT_WAIT_SECONDS: u64 = 120;

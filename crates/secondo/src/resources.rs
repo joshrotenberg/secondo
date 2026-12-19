@@ -81,11 +81,14 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
                 }
             })
     };
+    // `whole`: serve the whole file (it is bounded when written and must
+    // stay valid JSON); otherwise its last 1 MiB.
     let file = |name: &'static str,
                 title: &'static str,
                 file: &'static str,
                 mime: &'static str,
-                description: &'static str| {
+                description: &'static str,
+                whole: bool| {
         let app = Arc::clone(app);
         ResourceTemplateBuilder::new(format!("secondo://jobs/{{id}}/{name}"))
             .name(format!("job-{name}"))
@@ -102,8 +105,12 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
                             "job {id} has no {name}"
                         )));
                     };
-                    let (text, _) = tail(&path, MAX_LOG_BYTES)
-                        .map_err(|e| tower_mcp::Error::internal(e.to_string()))?;
+                    let text = if whole {
+                        std::fs::read_to_string(&path)
+                    } else {
+                        tail(&path, MAX_LOG_BYTES).map(|(text, _)| text)
+                    }
+                    .map_err(|e| tower_mcp::Error::internal(e.to_string()))?;
                     Ok(ReadResourceResult::text_with_mime(uri, text, mime))
                 }
             })
@@ -116,6 +123,7 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
             "log.jsonl",
             "application/x-ndjson",
             "The backend's raw output for a job, one JSON event per line; the last 1 MiB.",
+            false,
         ),
         file(
             "diff",
@@ -123,6 +131,15 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
             "diff.patch",
             "text/x-diff",
             "The diff a review job (or a challenge of git changes) read.",
+            false,
+        ),
+        file(
+            "commands",
+            "Job commands",
+            "commands.json",
+            "application/json",
+            "The shell commands a delegate job's backend ran, with exit codes where the CLI reports them.",
+            true,
         ),
     ]
 }
