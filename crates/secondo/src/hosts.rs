@@ -475,6 +475,29 @@ trusted_hash = "sha256:z"
     }
 
     #[test]
+    fn setup_counts_the_delegate_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("codex");
+        write(
+            &home.join("config.toml"),
+            "[plugins.\"secondo@secondo\"]\nenabled = true\n",
+        );
+        write(
+            &home.join("plugins/cache/secondo/secondo/local/.mcp.json"),
+            r#"{"mcpServers":{"secondo":{"tool_timeout_sec":300}}}"#,
+        );
+        let user = dir.path().join("config.toml");
+        std::fs::write(&user, "[delegate]\nwait_seconds = 600\n").unwrap();
+        let paths = SetupPaths {
+            state_dir: Ok(dir.path().join("state")),
+            claude_dir: None,
+            codex_home: Some(home),
+        };
+        let (out, _) = render_setup(&paths, dir.path(), Some(&user));
+        assert!(out.contains("calls may wait 600 s"), "{out}");
+    }
+
+    #[test]
     fn setup_clamps_wait_seconds_like_the_server() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("codex");
