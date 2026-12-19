@@ -65,6 +65,7 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
                 let app = Arc::clone(&app);
                 async move {
                     let id = job_id(&vars)?;
+                    secondo_core::check_job_id(&id).map_err(mcp_error)?;
                     let sup = app.supervisor().map_err(mcp_error)?;
                     let record = sup.record(&id).map_err(mcp_error)?;
                     let envelope = record
