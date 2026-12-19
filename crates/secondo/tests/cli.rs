@@ -95,6 +95,9 @@ fn hook_help_prints_help() {
         let out = secondo(&["hook", flag]);
         assert!(out.status.success(), "{flag}");
         let text = String::from_utf8(out.stdout).unwrap();
-        assert!(text.contains("Usage: secondo hook"), "{flag}: {text}");
+        assert!(
+            text.contains("Usage: secondo") && text.contains(" hook [OPTIONS]"),
+            "{flag}: {text}"
+        );
     }
 }
