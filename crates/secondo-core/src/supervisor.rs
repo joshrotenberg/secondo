@@ -351,7 +351,11 @@ impl Supervisor {
                 }
                 crate::git::BranchPrune::Missing => {}
             }
-            let _ = self.db.mark_branch_pruned(&record.info.id);
+            // The branch is gone: the stored result stops offering it.
+            let updated = branch.and_then(|_| pruned_envelope(&record));
+            let _ = self
+                .db
+                .mark_branch_pruned(&record.info.id, updated.as_ref());
         }
         report
     }
@@ -1043,6 +1047,24 @@ fn repository(record: &JobRecord) -> PathBuf {
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| PathBuf::from(&record.info.workspace))
+}
+
+/// A delegate result whose branch cleanup deleted, or that was gone
+/// already: `branch` is null and `take` applies the diff resource, which
+/// stays served.
+fn pruned_envelope(record: &JobRecord) -> Option<Envelope> {
+    let mut envelope = record.envelope.clone()?;
+    let result = envelope.result.as_mut()?;
+    let branch = result["branch"].as_str()?.to_string();
+    let diff = format!("secondo://jobs/{}/diff", record.info.id);
+    result["branch"] = serde_json::Value::Null;
+    result["take"] = serde_json::json!([format!(
+        "Read {diff} and apply it with `git apply`; the branch is no longer there."
+    )]);
+    envelope.warnings.push(format!(
+        "branch {branch} was deleted by cleanup after branch_ttl_days; the diff is still at {diff}"
+    ));
+    Some(envelope)
 }
 
 #[cfg(test)]

@@ -2368,6 +2368,30 @@ async fn cleanup_removes_leftover_worktrees_and_expired_branches() {
     // Without a TTL, branches stay.
     let again = sup.cleanup(None);
     assert_eq!(again.branches_deleted + again.branches_kept, 0, "{again:?}");
+    drop(sup);
+
+    // The pruned job's result no longer offers its branch; the kept one does.
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (pruned, _, _) = server
+        .call("secondo_job_result", json!({"job_id": ids[0]}))
+        .await;
+    assert!(pruned["result"]["branch"].is_null(), "{pruned}");
+    let take = pruned["result"]["take"].to_string();
+    assert!(
+        take.contains("/diff") && !take.contains("cherry-pick"),
+        "{take}"
+    );
+    assert!(
+        pruned["warnings"]
+            .to_string()
+            .contains("deleted by cleanup"),
+        "{pruned}"
+    );
+    let (kept, _, _) = server
+        .call("secondo_job_result", json!({"job_id": ids[1]}))
+        .await;
+    assert_eq!(kept["result"]["branch"], second.as_str(), "{kept}");
+    server.close().await;
 }
 
 #[tokio::test]

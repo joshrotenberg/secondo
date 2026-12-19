@@ -700,12 +700,17 @@ impl Db {
         })
     }
 
-    /// Record that a job's branch was pruned, or did not need to be.
-    pub fn mark_branch_pruned(&self, id: &str) -> DbResult<()> {
+    /// Record that a job's branch was pruned, or did not need to be, and
+    /// store `envelope` in place of its result when given.
+    pub fn mark_branch_pruned(&self, id: &str, envelope: Option<&Envelope>) -> DbResult<()> {
+        let envelope = envelope
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| err(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))?;
         self.with(|c| {
             c.execute(
-                "UPDATE jobs SET branch_pruned = 1 WHERE id = ?1",
-                params![id],
+                "UPDATE jobs SET branch_pruned = 1, envelope = COALESCE(?2, envelope) WHERE id = ?1",
+                params![id, envelope],
             )
             .map(|_| ())
             .map_err(err)
