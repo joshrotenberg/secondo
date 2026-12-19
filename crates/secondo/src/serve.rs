@@ -276,9 +276,23 @@ pub fn router(app: Arc<App>) -> McpRouter {
             )
             .read_only_safe()
             .output_schema_for::<BackendsOutput>()
-            .no_params_handler(move || {
+            // Takes no arguments. Read raw so a call that sends none (null)
+            // works and one that sends any is refused.
+            .input_schema(serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }))
+            .handler(move |args: serde_json::Value| {
                 let app = Arc::clone(&app);
                 async move {
+                    let unknown: Unknown = match args {
+                        serde_json::Value::Object(map) => map.into_iter().collect(),
+                        _ => Unknown::new(),
+                    };
+                    if let Err(e) = refuse_unknown(&unknown, "", "") {
+                        return envelope_result(&Envelope::error(e));
+                    }
                     let (report, _) = crate::hosts::render_setup(
                         &app.setup_paths,
                         &app.default_workspace,
@@ -1076,15 +1090,22 @@ mod tests {
         client.initialize().await;
         for tool in client.list_tools().await {
             let name = tool["name"].as_str().unwrap().to_string();
-            if name == "secondo_backends" {
-                continue;
-            }
             assert_eq!(
                 tool["inputSchema"]["additionalProperties"], false,
                 "{name}: {}",
                 tool["inputSchema"]
             );
         }
+        // A call with no arguments at all (JSON null) still works.
+        let response = client
+            .send_request("tools/call", Some(json!({"name": "secondo_backends"})))
+            .await;
+        assert_eq!(response["isError"], serde_json::Value::Null, "{response}");
+        assert!(
+            response["structuredContent"]["backends"].is_array(),
+            "{response}"
+        );
+
         let review = client.list_tools().await;
         let review = review
             .iter()
@@ -1151,6 +1172,7 @@ mod tests {
                 "secondo_job_cancel",
                 json!({"job_id": "j-nope", "bogus_arg": 1}),
             ),
+            ("secondo_backends", json!({"bogus": 1})),
         ] {
             let result = client.call_tool(tool, args).await;
             assert!(result.is_error, "{tool}");
