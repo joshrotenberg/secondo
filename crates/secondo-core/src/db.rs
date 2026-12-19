@@ -686,6 +686,20 @@ impl Db {
         })
     }
 
+    /// When a job finished, in milliseconds since the epoch.
+    pub fn finished_at(&self, id: &str) -> DbResult<Option<i64>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT finished_at FROM jobs WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(err)
+        })
+    }
+
     /// Record that a job's branch was pruned, or did not need to be.
     pub fn mark_branch_pruned(&self, id: &str) -> DbResult<()> {
         self.with(|c| {

@@ -146,6 +146,10 @@ struct Handle {
 /// removes it.
 const UNRECORDED_WORKTREE_GRACE: Duration = Duration::from_secs(600);
 
+/// How long after a job finished cleanup waits before removing a worktree
+/// it left.
+const FINISHED_WORKTREE_GRACE: Duration = Duration::from_secs(60 * 60);
+
 /// What [`Supervisor::cleanup`] did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Cleanup {
@@ -264,14 +268,33 @@ impl Supervisor {
     /// finished longer ago than that and still point at the commit secondo
     /// made. Blocking; run it off the request path.
     pub fn cleanup(&self, branch_ttl: Option<Duration>) -> Cleanup {
+        self.cleanup_with(branch_ttl, FINISHED_WORKTREE_GRACE)
+    }
+
+    /// [`Supervisor::cleanup`], removing the worktree of a job only once it
+    /// finished `grace` ago.
+    pub fn cleanup_with(&self, branch_ttl: Option<Duration>, grace: Duration) -> Cleanup {
+        let grace_ms = i64::try_from(duration_ms(grace)).unwrap_or(i64::MAX);
         let mut report = Cleanup::default();
         let now = now_ms();
         if let Ok(entries) = std::fs::read_dir(self.state_dir.join("worktrees")) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let id = entry.file_name().to_string_lossy().into_owned();
-                let stale = match self.db.get(&id) {
-                    Ok(Some(record)) => record.info.state.is_terminal(),
+                let record = self.db.get(&id);
+                let stale = match &record {
+                    // Finished a while ago: a job the orphan sweep failed
+                    // may still be collected by its own server for a moment
+                    // (a heartbeat that looks stale after system sleep).
+                    Ok(Some(record)) => {
+                        record.info.state.is_terminal()
+                            && self
+                                .db
+                                .finished_at(&id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|t| now.saturating_sub(t) >= grace_ms)
+                    }
                     // A job being started has its worktree before its
                     // record: leave young directories alone.
                     Ok(None) => entry
@@ -285,9 +308,13 @@ impl Supervisor {
                 if !stale {
                     continue;
                 }
-                match crate::git::worktree_repository(&path) {
-                    Some(repo) => crate::git::remove_worktree(&repo, &path),
-                    None => {
+                // Never trust the worktree's own `.git` file to say where its
+                // repository is: the backend could write it.
+                match record {
+                    Ok(Some(record)) => {
+                        crate::git::remove_worktree(Path::new(&record.info.workspace), &path)
+                    }
+                    _ => {
                         let _ = std::fs::remove_dir_all(&path);
                     }
                 }
@@ -297,7 +324,7 @@ impl Supervisor {
         let Some(ttl) = branch_ttl else {
             return report;
         };
-        let before = now - duration_ms(ttl) as i64;
+        let before = now.saturating_sub(i64::try_from(duration_ms(ttl)).unwrap_or(i64::MAX));
         for record in self.db.delegates_to_prune(before).unwrap_or_default() {
             let result = record.envelope.as_ref().and_then(|e| e.result.as_ref());
             let branch = result.and_then(|r| r["branch"].as_str());
@@ -311,7 +338,7 @@ impl Supervisor {
             };
             match outcome {
                 crate::git::BranchPrune::Deleted => report.branches_deleted += 1,
-                crate::git::BranchPrune::Kept => {
+                crate::git::BranchPrune::Kept | crate::git::BranchPrune::Unavailable => {
                     report.branches_kept += 1;
                     continue;
                 }

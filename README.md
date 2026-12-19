@@ -240,10 +240,10 @@ When the job ends, secondo commits what is left in the worktree to the branch
 from a job that failed or timed out is collected the same way.
 
 When a server starts, it removes worktree directories that jobs left behind
-(a killed server, say) and deletes the `secondo/<job-id>` branches of
+(a killed server, say) an hour after the job ended, and deletes the `secondo/<job-id>` branches of
 delegate jobs that finished more than `[delegate] branch_ttl_days` ago
 (default 7, user config only, 0 keeps them). A branch that moved past the
-commit secondo made, or that a worktree has checked out, is kept.
+commit secondo made, or that is checked out, rebased or bisected, is kept. A user config that fails to load deletes no branches.
 
 Resources are read on demand; secondo does not offer resource subscriptions.
 

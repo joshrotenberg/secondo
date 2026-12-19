@@ -1055,19 +1055,22 @@ pub fn collect_delegate(
 pub enum BranchPrune {
     /// Deleted.
     Deleted,
-    /// Gone already, or the repository is gone.
+    /// Gone already.
     Missing,
-    /// Kept: it moved past the commit secondo made, or a worktree has it
-    /// checked out.
+    /// Kept: it moved past the commit secondo made, or it is checked out,
+    /// rebased or bisected somewhere.
     Kept,
+    /// The repository could not be read now (an unmounted volume, say);
+    /// try again later.
+    Unavailable,
 }
 
 /// Delete `branch` in the repository at `workspace` if it still points at
-/// `commit` and no worktree has it checked out. `git update-ref -d` with the
-/// expected value refuses a branch that moved since.
+/// `commit`. `git branch -D` refuses a branch that a worktree has checked
+/// out or is rebasing or bisecting.
 pub fn prune_branch(workspace: &Path, branch: &str, commit: &str) -> BranchPrune {
-    if !workspace.is_dir() {
-        return BranchPrune::Missing;
+    if !workspace.is_dir() || git(workspace, &["rev-parse", "--git-dir"], &[]).is_err() {
+        return BranchPrune::Unavailable;
     }
     let reference = format!("refs/heads/{branch}");
     let Ok(tip) = git(
@@ -1080,29 +1083,10 @@ pub fn prune_branch(workspace: &Path, branch: &str, commit: &str) -> BranchPrune
     if tip.trim() != commit {
         return BranchPrune::Kept;
     }
-    let checked_out = git(workspace, &["worktree", "list", "--porcelain"], &[])
-        .map(|list| {
-            list.lines()
-                .any(|l| l.strip_prefix("branch ") == Some(reference.as_str()))
-        })
-        .unwrap_or(true);
-    if checked_out {
-        return BranchPrune::Kept;
-    }
-    match git(workspace, &["update-ref", "-d", &reference, commit], &[]) {
+    match git(workspace, &["branch", "-D", "--", branch], &[]) {
         Ok(_) => BranchPrune::Deleted,
         Err(_) => BranchPrune::Kept,
     }
-}
-
-/// The repository a linked worktree belongs to, from its `.git` file
-/// (`gitdir: <repo>/.git/worktrees/<name>`).
-pub fn worktree_repository(worktree: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(worktree.join(".git")).ok()?;
-    let gitdir = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
-    // <common>/worktrees/<name> -> <common>
-    let common = gitdir.parent()?.parent()?;
-    Some(common.to_path_buf())
 }
 
 /// Remove a worktree made by [`prepare`]. Errors are ignored: a leftover
@@ -1181,16 +1165,26 @@ mod tests {
             prune_branch(repo.path(), "secondo/j-3", head),
             BranchPrune::Kept
         );
-        // The worktree's .git file names the repository.
-        let common = worktree_repository(&wt_path).unwrap();
+
+        // Being rebased, so HEAD is detached: kept.
+        run(repo.path(), &["branch", "secondo/j-4"]);
+        run(repo.path(), &["checkout", "-q", "--detach"]);
+        let rebase = repo.path().join(".git").join("rebase-merge");
+        std::fs::create_dir_all(&rebase).unwrap();
+        std::fs::write(rebase.join("head-name"), "refs/heads/secondo/j-4\n").unwrap();
         assert_eq!(
-            common.canonicalize().unwrap(),
-            repo.path().join(".git").canonicalize().unwrap()
+            prune_branch(repo.path(), "secondo/j-4", head),
+            BranchPrune::Kept
+        );
+        std::fs::remove_dir_all(&rebase).unwrap();
+        assert_eq!(
+            prune_branch(repo.path(), "secondo/j-4", head),
+            BranchPrune::Deleted
         );
 
         assert_eq!(
             prune_branch(&repo.path().join("gone"), "secondo/j-1", head),
-            BranchPrune::Missing
+            BranchPrune::Unavailable
         );
     }
 

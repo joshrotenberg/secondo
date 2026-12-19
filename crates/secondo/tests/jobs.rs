@@ -2312,7 +2312,11 @@ async fn cleanup_removes_leftover_worktrees_and_expired_branches() {
     std::fs::create_dir_all(&starting).unwrap();
 
     let sup = secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state)).unwrap();
-    let report = sup.cleanup(Some(Duration::ZERO));
+    // Just finished: within the grace period, nothing is removed.
+    let early = sup.cleanup(None);
+    assert_eq!(early.worktrees_removed, 0, "{early:?}");
+    assert!(leftover.exists());
+    let report = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
     assert_eq!(report.worktrees_removed, 1, "{report:?}");
     assert!(!leftover.exists());
     assert!(starting.exists());
