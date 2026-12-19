@@ -179,9 +179,26 @@ pub fn git_command(dir: &Path) -> Command {
 /// process group, so git can remove its lock files, then SIGKILL after a
 /// grace period. Stdout and stderr are captured unless the command
 /// already redirects them.
-pub fn run_git(mut cmd: Command, timeout: Duration) -> Result<std::process::Output, String> {
-    use std::io::Read;
+pub fn run_git(cmd: Command, timeout: Duration) -> Result<std::process::Output, String> {
+    run_git_input(cmd, timeout, None)
+}
+
+/// [`run_git`], writing `input` to the command's stdin when given.
+fn run_git_input(
+    mut cmd: Command,
+    timeout: Duration,
+    input: Option<Vec<u8>>,
+) -> Result<std::process::Output, String> {
+    use std::io::{Read, Write};
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
     let mut child = cmd.spawn().map_err(|e| format!("could not run git: {e}"))?;
+    if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&input);
+        });
+    }
     let reader = |pipe: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -254,13 +271,18 @@ fn stop(child: &mut std::process::Child) {
 }
 
 /// [`git`] with stdout as bytes, for paths that need not be UTF-8.
-fn git_raw(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+fn git_raw(
+    dir: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
     let mut cmd = git_command(dir);
     cmd.args(args)
         .envs(envs.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = run_git(cmd, GIT_TIMEOUT)?;
+    let output = run_git_input(cmd, GIT_TIMEOUT, input.map(<[u8]>::to_vec))?;
     if output.status.success() {
         Ok(output.stdout)
     } else {
@@ -826,15 +848,23 @@ fn link_path(link: &str, target: &str) -> Option<Vec<String>> {
 
 /// The paths, lowercased, whose replacement by a link would change where the
 /// link at `link` with `target` resolves: every named component that a
-/// later `..` climbs back out of. A link `d -> a/b/../..` resolves to the
-/// root only while `a/b` is a directory; turned into `a/b -> .`, it points
-/// above the root.
-fn redirectable(link: &str, target: &str) -> Vec<String> {
-    let mut parts: Vec<&str> = link.split('/').collect();
+/// later `..` climbs back out of, following `links` (lowercased path to
+/// target) through chains. A link `d -> a/b/../..` resolves to the root only
+/// while `a/b` is a directory; turned into `a/b -> .`, it points above the
+/// root.
+fn redirectable(
+    link: &str,
+    target: &str,
+    links: &std::collections::HashMap<String, String>,
+) -> Vec<String> {
+    let mut parts: Vec<String> = link.split('/').map(str::to_string).collect();
     parts.pop();
+    let mut queue: std::collections::VecDeque<String> =
+        target.split('/').map(str::to_string).collect();
     let (mut out, mut pending) = (Vec::new(), Vec::new());
-    for part in target.split('/') {
-        match part {
+    let mut hops = 0;
+    while let Some(part) = queue.pop_front() {
+        match part.as_str() {
             "" | "." => {}
             ".." => {
                 out.append(&mut pending);
@@ -842,9 +872,20 @@ fn redirectable(link: &str, target: &str) -> Vec<String> {
                     break;
                 }
             }
-            name => {
-                parts.push(name);
-                pending.push(parts.join("/").to_lowercase());
+            _ => {
+                parts.push(part);
+                let path = parts.join("/").to_lowercase();
+                pending.push(path.clone());
+                if let Some(next) = links.get(&path) {
+                    hops += 1;
+                    if hops > 64 || next.starts_with('/') {
+                        break;
+                    }
+                    parts.pop();
+                    for comp in next.split('/').rev() {
+                        queue.push_front(comp.to_string());
+                    }
+                }
             }
         }
     }
@@ -859,16 +900,17 @@ struct UnsafeLink {
 }
 
 /// Runs a git command in the job worktree and returns its stdout.
-type RunRaw<'a> = &'a dyn Fn(&[&str]) -> Result<Vec<u8>, String>;
+type RunRaw<'a> = &'a dyn Fn(&[&str], Option<&[u8]>) -> Result<Vec<u8>, String>;
 
 /// Staged symlinks that are new or changed since `base` and are refused by
 /// [`link_path`] or pass through another link: one in the index (compared
 /// without case, as macOS and Windows resolve paths), or one in the
 /// caller's tree at `caller`, which holds ignored links the run never saw.
-/// A new link is also refused where it would redirect another link: at a
-/// path that another index link's target climbs out of with `..`, or where
-/// the base or the caller's tree has a directory, which the caller's own
-/// ignored links may pass through.
+/// A new link is also refused where it could redirect another link: where
+/// the base has a directory or a link, where the caller's tree has a
+/// directory or a link (the caller's ignored links may pass through it), or
+/// at a path that a base link's target climbs out of with `..`, following
+/// chains of base links.
 /// Read from the index, not the filesystem, so a link the run made hard to
 /// delete, or a placeholder file standing in for a link where
 /// `core.symlinks` is off, is judged as git will commit it. A path or
@@ -879,7 +921,10 @@ fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<Vec<Uns
             .map(str::to_string)
             .map_err(|_| "a staged symlink has a name or target that is not UTF-8".to_string())
     };
-    let raw = run(&["diff", "--cached", "--raw", "-z", "--no-renames", base])?;
+    let raw = run(
+        &["diff", "--cached", "--raw", "-z", "--no-renames", base],
+        None,
+    )?;
     let mut fields = raw.split(|b| *b == 0);
     let mut candidates = Vec::new();
     while let Some(meta) = fields.next() {
@@ -894,38 +939,71 @@ fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<Vec<Uns
         return Ok(Vec::new());
     }
     let mut index_links = std::collections::HashSet::new();
-    let mut others = Vec::new();
-    for entry in run(&["ls-files", "-s", "-z"])?.split(|b| *b == 0) {
+    for entry in run(&["ls-files", "-s", "-z"], None)?.split(|b| *b == 0) {
         if entry.starts_with(b"120000 ")
             && let Some(tab) = entry.iter().position(|b| *b == b'\t')
         {
-            let path = utf8(&entry[tab + 1..])?;
-            let oid = String::from_utf8_lossy(&entry[7..tab])
-                .split(' ')
+            index_links.insert(String::from_utf8_lossy(&entry[tab + 1..]).to_lowercase());
+        }
+    }
+    // The base tree's directories and links, with every link's target read
+    // in one process. Names that are not UTF-8 are compared lossily.
+    let mut occupied = std::collections::HashSet::new();
+    let mut base_links = Vec::new();
+    for entry in run(&["ls-tree", "-r", "-t", "-z", base], None)?.split(|b| *b == 0) {
+        let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let meta = String::from_utf8_lossy(&entry[..tab]);
+        let path = String::from_utf8_lossy(&entry[tab + 1..]).into_owned();
+        let mut cols = meta.split(' ');
+        let (mode, oid) = (cols.next().unwrap_or(""), cols.nth(1).unwrap_or(""));
+        if mode == "040000" || mode == "120000" {
+            occupied.insert(path.to_lowercase());
+        }
+        if mode == "120000" {
+            base_links.push((path, oid.to_string()));
+        }
+    }
+    let mut links = std::collections::HashMap::new();
+    if !base_links.is_empty() {
+        let input: String = base_links
+            .iter()
+            .map(|(_, oid)| format!("{oid}\n"))
+            .collect();
+        let out = run(&["cat-file", "--batch"], Some(input.as_bytes()))?;
+        let mut rest = &out[..];
+        for (path, _) in &base_links {
+            let nl = rest
+                .iter()
+                .position(|b| *b == b'\n')
+                .ok_or("short cat-file output")?;
+            let header = String::from_utf8_lossy(&rest[..nl]);
+            let size: usize = header
+                .rsplit(' ')
                 .next()
-                .unwrap_or_default()
-                .to_string();
-            index_links.insert(path.to_lowercase());
-            if !candidates.iter().any(|(c, _, _)| *c == path) {
-                others.push((path, oid));
-            }
+                .and_then(|n| n.parse().ok())
+                .ok_or("bad cat-file output")?;
+            let body = rest
+                .get(nl + 1..nl + 1 + size)
+                .ok_or("short cat-file output")?;
+            links.insert(
+                path.to_lowercase(),
+                String::from_utf8_lossy(body).into_owned(),
+            );
+            rest = rest.get(nl + 2 + size..).unwrap_or_default();
         }
     }
     let mut sensitive = std::collections::HashSet::new();
-    for (path, oid) in &others {
-        let target = utf8(&run(&["cat-file", "blob", oid])?)?;
-        sensitive.extend(redirectable(path, &target));
+    for (path, _) in &base_links {
+        sensitive.extend(redirectable(path, &links[&path.to_lowercase()], &links));
     }
-    let base_dirs: std::collections::HashSet<String> =
-        utf8(&run(&["ls-tree", "-r", "-d", "-z", "--name-only", base])?)?
-            .split('\0')
-            .map(str::to_lowercase)
-            .collect();
     let redirects = |p: &str| {
         let lower = p.to_lowercase();
-        sensitive.contains(&lower)
-            || base_dirs.contains(&lower)
-            || std::fs::symlink_metadata(caller.join(p)).is_ok_and(|m| m.is_dir())
+        occupied.contains(&lower)
+            || sensitive.contains(&lower)
+            || std::fs::symlink_metadata(caller.join(p))
+                .is_ok_and(|m| m.is_dir() || m.file_type().is_symlink())
     };
     let through_link = |p: &str| {
         index_links.contains(&p.to_lowercase())
@@ -933,7 +1011,7 @@ fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<Vec<Uns
     };
     let mut flagged = Vec::new();
     for (path, blob, in_base) in candidates {
-        let target = utf8(&run(&["cat-file", "blob", &blob])?)?;
+        let target = utf8(&run(&["cat-file", "blob", &blob], None)?)?;
         let safe = !redirects(&path)
             && link_path(&path, &target)
                 .is_some_and(|visited| visited.iter().all(|p| !through_link(p)));
@@ -1012,10 +1090,10 @@ pub fn collect_delegate(
     // taking the result cannot create them: a new one is unstaged, a
     // changed tracked entry goes back to its base version. Fails closed: an
     // error, or a link still staged afterwards, stops the collection.
-    let run_raw = |args: &[&str]| -> Result<Vec<u8>, String> {
+    let run_raw = |args: &[&str], input: Option<&[u8]>| -> Result<Vec<u8>, String> {
         let envs = in_wt(&[]);
         let envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        git_raw(wt, args, &envs)
+        git_raw(wt, args, &envs, input)
     };
     let check = || {
         unsafe_symlinks(&run_raw, &start.base, root)
@@ -1877,12 +1955,62 @@ mod tests {
         assert_eq!(changes.changed_files, vec!["a/b/f", "ok"]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn collect_removes_new_links_that_redirect_through_a_chain() {
+        use std::os::unix::fs::symlink;
+        let repo = repo();
+        // f -> x, e -> f, d -> e/..: d is the root. g2 dangles; h -> g2, k -> h/..
+        std::fs::create_dir_all(repo.path().join("x")).unwrap();
+        std::fs::write(repo.path().join("x/1"), "1\n").unwrap();
+        for (target, link) in [
+            ("x", "f"),
+            ("f", "e"),
+            ("e/..", "d"),
+            ("g2", "h"),
+            ("h/..", "k"),
+        ] {
+            symlink(target, repo.path().join(link)).unwrap();
+        }
+        run(repo.path(), &["add", "-A"]);
+        run(repo.path(), &["commit", "-q", "-m", "chains"]);
+        // The caller's ignored link climbs through the tracked e.
+        std::fs::write(repo.path().join(".git/info/exclude"), "cache\n").unwrap();
+        symlink("e/..", repo.path().join("cache")).unwrap();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        // Retarget the tracked f, and make the dangling g2 a link.
+        std::fs::remove_file(wt.join("f")).unwrap();
+        symlink(".", wt.join("f")).unwrap();
+        symlink(".", wt.join("g2")).unwrap();
+
+        let changes =
+            collect_delegate(&start, "secondo/j-chain", "m", &job.join("diff.patch")).unwrap();
+        assert_eq!(changes.removed_symlinks, vec!["f", "g2"]);
+        assert!(
+            changes.changed_files.is_empty(),
+            "{:?}",
+            changes.changed_files
+        );
+    }
+
     #[test]
     fn redirectable_paths_are_the_ones_a_later_dot_dot_climbs_out_of() {
-        assert_eq!(super::redirectable("d", "a/b/../.."), vec!["a", "a/b"]);
-        assert_eq!(super::redirectable("s/d", "A/../c"), vec!["s/a"]);
-        assert!(super::redirectable("d", "a/b").is_empty());
-        assert!(super::redirectable("d", "../a").is_empty());
+        let none = std::collections::HashMap::new();
+        assert_eq!(
+            super::redirectable("d", "a/b/../..", &none),
+            vec!["a", "a/b"]
+        );
+        assert_eq!(super::redirectable("s/d", "A/../c", &none), vec!["s/a"]);
+        assert!(super::redirectable("d", "a/b", &none).is_empty());
+        assert!(super::redirectable("d", "../a", &none).is_empty());
+        // Through a chain e -> g, d -> e/..: both e and g matter.
+        let links = std::collections::HashMap::from([
+            ("e".to_string(), "g".to_string()),
+            ("loop".to_string(), "loop".to_string()),
+        ]);
+        assert_eq!(super::redirectable("d", "e/..", &links), vec!["e", "g"]);
+        assert!(super::redirectable("d", "loop/..", &links).len() <= 66);
     }
 
     #[test]
