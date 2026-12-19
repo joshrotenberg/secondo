@@ -87,8 +87,12 @@ impl BackendKind {
     pub fn below_minimum(self, version: &str) -> Option<bool> {
         let (min, _) = self.minimum_version()?;
         let (have, want) = (parse_triple(version)?, parse_triple(min)?);
+        // Build metadata (`+...`) does not order versions; drop it first.
         let prerelease = version
             .trim()
+            .split('+')
+            .next()
+            .unwrap_or_default()
             .split_once('-')
             .is_some_and(|(core, _)| parse_triple(core) == Some(have));
         Some(have < want || (have == want && prerelease))
@@ -420,6 +424,7 @@ mod tests {
         assert_eq!(claude.below_minimum("2.0.999"), Some(true));
         assert_eq!(claude.below_minimum("2.1.83"), Some(false));
         assert_eq!(claude.below_minimum("2.1.83-rc.1"), Some(true));
+        assert_eq!(claude.below_minimum("2.1.83+build-5"), Some(false));
         assert_eq!(claude.below_minimum("2.1.84-rc.1"), Some(false));
         assert_eq!(claude.below_minimum("2.1.353"), Some(false));
         assert_eq!(claude.below_minimum("3.0"), Some(false));
