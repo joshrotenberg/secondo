@@ -5,6 +5,13 @@ use std::path::{Path, PathBuf};
 
 use secondo_backends::{AuthState, BackendKind, ProbeConfig, VersionStatus, probe};
 
+/// Held by each test from writing its fake until the probe is done. On
+/// Linux, another test thread that forks while a fake's write descriptor is
+/// open keeps a copy until its child execs, and exec of the fake then fails
+/// with ETXTBSY ("text file busy"). Tests in other binaries are other
+/// processes and cannot hold this binary's descriptors.
+static FAKES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(unix)]
 fn write_fake(
     dir: &Path,
@@ -58,6 +65,7 @@ fn write_fake(
 
 #[tokio::test]
 async fn claude_fake_signed_in() {
+    let _fakes = FAKES.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let bin = write_fake(
         dir.path(),
@@ -85,6 +93,7 @@ async fn claude_fake_signed_in() {
 
 #[tokio::test]
 async fn codex_fake_stored_login_rejected() {
+    let _fakes = FAKES.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("codex-home");
     std::fs::create_dir(&home).unwrap();
@@ -126,6 +135,7 @@ async fn codex_fake_stored_login_rejected() {
 
 #[tokio::test]
 async fn unreadable_version_is_a_problem_not_a_failure() {
+    let _fakes = FAKES.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let bin = write_fake(
         dir.path(),
