@@ -82,6 +82,8 @@ Never break these:
 - Commits, PRs, issues and docs: plain factual sentences, no em dashes, no marketing tone.
 <!-- workflow:end -->
 
+Issue titles and labels: see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Releasing
 
 `.github/workflows/release-plz.yml` keeps a release PR open on `main`: it
