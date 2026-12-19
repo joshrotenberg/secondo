@@ -124,6 +124,33 @@ pub struct Setup {
     pub actions: Vec<String>,
 }
 
+/// Typed tool arguments, like `Json<T>`, but a call that sends no
+/// `arguments` (JSON null) is read as an empty object, so the tool's own
+/// checks name what is missing instead of a serde type error.
+pub struct Args<T>(pub T);
+
+impl<S, T: serde::de::DeserializeOwned> tower_mcp::extract::FromToolRequest<S> for Args<T> {
+    type Rejection = tower_mcp::extract::JsonRejection;
+
+    fn from_tool_request(
+        _ctx: &tower_mcp::RequestContext,
+        _state: &S,
+        args: &serde_json::Value,
+    ) -> Result<Self, Self::Rejection> {
+        let args = match args {
+            serde_json::Value::Null => serde_json::Value::Object(Default::default()),
+            other => other.clone(),
+        };
+        serde_json::from_value(args).map(Args).map_err(Into::into)
+    }
+}
+
+impl<T: JsonSchema> tower_mcp::extract::HasSchema for Args<T> {
+    fn schema() -> Option<serde_json::Value> {
+        <Json<T> as tower_mcp::extract::HasSchema>::schema()
+    }
+}
+
 /// Arguments a call sent that its tool does not have.
 pub type Unknown = std::collections::BTreeMap<String, serde_json::Value>;
 
@@ -332,7 +359,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .output_schema_for::<Envelope>()
         .extractor_handler(
             Arc::clone(&app),
-            |State(app): State<Arc<App>>, ctx: Context, Json(input): Json<AskInput>| async move {
+            |State(app): State<Arc<App>>, ctx: Context, Args(input): Args<AskInput>| async move {
                 let envelope = ask(&app, &ctx, input).await;
                 envelope_result(&envelope)
             },
@@ -353,7 +380,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .output_schema_for::<Envelope>()
         .extractor_handler(
             Arc::clone(&app),
-            |State(app): State<Arc<App>>, ctx: Context, Json(input): Json<ReviewInput>| async move {
+            |State(app): State<Arc<App>>, ctx: Context, Args(input): Args<ReviewInput>| async move {
                 let envelope = crate::review::review(&app, &ctx, input).await;
                 envelope_result(&envelope)
             },
@@ -372,7 +399,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .output_schema_for::<Envelope>()
         .extractor_handler(
             Arc::clone(&app),
-            |State(app): State<Arc<App>>, ctx: Context, Json(input): Json<ChallengeInput>| async move {
+            |State(app): State<Arc<App>>, ctx: Context, Args(input): Args<ChallengeInput>| async move {
                 let envelope = crate::review::challenge(&app, &ctx, input).await;
                 envelope_result(&envelope)
             },
@@ -386,7 +413,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .output_schema_for::<JobStatusOutput>()
         .extractor_handler(
             Arc::clone(&app),
-            |State(app): State<Arc<App>>, Json(input): Json<JobStatusInput>| async move {
+            |State(app): State<Arc<App>>, Args(input): Args<JobStatusInput>| async move {
                 match job_status(&app, input) {
                     Ok(output) => CallToolResult::from_serialize(&output),
                     Err(e) => envelope_result(&Envelope::error(e)),
@@ -404,7 +431,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .output_schema_for::<Envelope>()
         .extractor_handler(
             Arc::clone(&app),
-            |State(app): State<Arc<App>>, ctx: Context, Json(input): Json<JobResultInput>| async move {
+            |State(app): State<Arc<App>>, ctx: Context, Args(input): Args<JobResultInput>| async move {
                 if let Err(e) = refuse_unknown(&input.unknown, "", "") {
                     return envelope_result(&Envelope::error(e));
                 }
@@ -431,7 +458,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .output_schema_for::<Envelope>()
         .extractor_handler(
             Arc::clone(&app),
-            |State(app): State<Arc<App>>, Json(input): Json<JobCancelInput>| async move {
+            |State(app): State<Arc<App>>, Args(input): Args<JobCancelInput>| async move {
                 if let Err(e) = refuse_unknown(&input.unknown, "", "") {
                     return envelope_result(&Envelope::error(e));
                 }
@@ -1102,6 +1129,37 @@ mod tests {
         assert_eq!(v["error"]["code"], "setup_error", "{v}");
         assert_eq!(v["error"]["retryable"], false, "{v}");
         assert_eq!(v["error"]["next_step"]["tool"], "secondo_backends", "{v}");
+    }
+
+    #[tokio::test]
+    async fn a_call_with_no_arguments_is_an_empty_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = TestClient::from_router(router(Arc::new(test_app(dir.path()))));
+        client.initialize().await;
+        let call = |name: &str| json!({"name": name});
+
+        // Every argument is optional: lists recent jobs.
+        let response = client
+            .send_request("tools/call", Some(call("secondo_job_status")))
+            .await;
+        assert_eq!(response["isError"], serde_json::Value::Null, "{response}");
+        assert!(
+            response["structuredContent"]["jobs"].is_array(),
+            "{response}"
+        );
+
+        // Required arguments are named, not reported as a null type error.
+        for (tool, field) in [
+            ("secondo_ask", "question"),
+            ("secondo_challenge", "subject"),
+            ("secondo_job_result", "job_id"),
+            ("secondo_job_cancel", "job_id"),
+        ] {
+            let response = client.send_request("tools/call", Some(call(tool))).await;
+            let text = response.to_string();
+            assert!(!text.contains("invalid type: null"), "{tool}: {text}");
+            assert!(text.contains(field), "{tool}: {text}");
+        }
     }
 
     #[tokio::test]
