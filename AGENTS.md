@@ -87,8 +87,10 @@ Never break these:
 bumps the shared version of all four crates from the Conventional Commits and
 updates `CHANGELOG.md` (from `cliff.toml`). Only Josh merges it. Merging it
 publishes the crates to crates.io in dependency order and pushes the
-`v<version>` tag; cargo-dist builds the binaries and the GitHub release from
-that tag. Publishing needs the `CARGO_REGISTRY_TOKEN` repository secret.
+`v<version>` tag. cargo-dist builds the binaries and the GitHub release for
+that tag (#139). Publishing needs the `CARGO_REGISTRY_TOKEN` repository
+secret. Trusted publishing cannot create a crate, so after 0.1.0 is on
+crates.io, move to trusted publishing and delete the token.
 
 The release PR is opened with `GITHUB_TOKEN`, so CI does not run on it by
 itself; push an empty commit to it, or close and reopen it, to get CI.

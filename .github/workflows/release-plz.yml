@@ -2,8 +2,9 @@
 #
 # release-pr opens or updates the release PR from the Conventional Commits.
 # release publishes to crates.io and pushes the v<version> tag when a release
-# PR is merged (release_always = false in release-plz.toml); cargo-dist builds
-# the binaries and the GitHub release from that tag.
+# PR is merged (release_always = false in release-plz.toml). A tag pushed
+# with GITHUB_TOKEN starts no workflow, so the binaries and the GitHub release
+# (cargo-dist, #139) will be started from this job with workflow_dispatch.
 name: Release-plz
 
 on:
