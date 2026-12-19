@@ -1311,6 +1311,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn config_set_null_removes_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.toml");
+        std::fs::write(&user, "wait_seconds = 60\n\n[claude]\nmodel = \"opus\"\n").unwrap();
+        let mut app = test_app(dir.path());
+        app.user_config = Some(user.clone());
+        let mut client = TestClient::from_router(router(Arc::new(app)));
+        client.initialize().await;
+        for set in [
+            json!({"key": "claude.model", "value": null}),
+            json!({"key": "wait_seconds"}),
+        ] {
+            let result = client
+                .call_tool("secondo_config", json!({ "set": set }))
+                .await;
+            let content = result.structured_content.unwrap();
+            assert!(!result.is_error, "{set}: {content}");
+            assert_eq!(
+                content["changed"]["after"],
+                serde_json::Value::Null,
+                "{content}"
+            );
+        }
+        let text = std::fs::read_to_string(&user).unwrap();
+        assert!(
+            !text.contains("model") && !text.contains("wait_seconds"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_call_with_no_arguments_is_an_empty_object() {
         let dir = tempfile::tempdir().unwrap();
         let mut client = TestClient::from_router(router(Arc::new(test_app(dir.path()))));

@@ -30,7 +30,9 @@ pub struct SetRequest {
     /// The setting, dotted for a table key: `wait_seconds`,
     /// `hooks.stop_review`, `review.codex.effort`.
     pub key: String,
-    /// The new value: a string, number or boolean. `null` removes the key.
+    /// The new value: a string, number or boolean. `null`, or leaving it
+    /// out, removes the key.
+    #[serde(default)]
     pub value: Value,
     /// The file to change. Default `user`. `max_jobs`, `idle_timeout_seconds`,
     /// `allow_extra_args`, `allow_full_access` and `hooks.stop_review*` can
@@ -200,7 +202,7 @@ fn flatten(prefix: &str, table: &toml::Table, out: &mut Vec<(String, toml::Value
     }
 }
 
-fn to_item(value: &Value) -> Result<Option<toml_edit::Item>, ErrorInfo> {
+fn to_value(value: &Value) -> Result<Option<toml_edit::Value>, ErrorInfo> {
     let v: toml_edit::Value = match value {
         Value::Null => return Ok(None),
         Value::Bool(b) => (*b).into(),
@@ -214,7 +216,7 @@ fn to_item(value: &Value) -> Result<Option<toml_edit::Item>, ErrorInfo> {
             return Err(invalid("value must be a string, number, boolean or null"));
         }
     };
-    Ok(Some(toml_edit::Item::Value(v)))
+    Ok(Some(v))
 }
 
 fn apply(path: &Path, req: &SetRequest) -> Result<Change, ErrorInfo> {
@@ -245,20 +247,36 @@ fn apply(path: &Path, req: &SetRequest) -> Result<Change, ErrorInfo> {
     let mut doc: toml_edit::DocumentMut = old_text
         .parse()
         .map_err(|e| invalid(format!("{} is not valid TOML: {e}", path.display())))?;
-    let item = to_item(&req.value)?;
+    let value = to_value(&req.value)?;
 
-    // Walk to the table that holds the key, creating tables when setting.
+    // Walk to the table that holds the key: standard, dotted or inline.
+    // Setting creates missing tables (inline inside an inline table);
+    // removing under a missing table changes nothing.
     let (last, tables) = parts.split_last().expect("at least one part");
-    let mut table = doc.as_table_mut();
+    let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
+    let mut inline = false;
     for name in tables {
-        if item.is_none() && !table.contains_key(name) {
-            break;
+        if !table.contains_key(name) {
+            if value.is_none() {
+                return Ok(Change {
+                    key: req.key.clone(),
+                    path: path.display().to_string(),
+                    before: Value::Null,
+                    after: Value::Null,
+                });
+            }
+            let child = if inline {
+                toml_edit::Item::Value(toml_edit::Value::InlineTable(toml_edit::InlineTable::new()))
+            } else {
+                toml_edit::Item::Table(toml_edit::Table::new())
+            };
+            table.insert(name, child);
         }
-        let entry = table
-            .entry(name)
-            .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
-        table = entry
-            .as_table_mut()
+        let current = table;
+        let item = current.get_mut(name).expect("present or just inserted");
+        inline = inline || item.is_inline_table();
+        table = item
+            .as_table_like_mut()
             .ok_or_else(|| invalid(format!("`{name}` in {} is not a table", path.display())))?;
     }
     let before = table
@@ -266,11 +284,24 @@ fn apply(path: &Path, req: &SetRequest) -> Result<Change, ErrorInfo> {
         .and_then(|i| i.as_value())
         .map(|v| toml_value_json(&v.to_string()))
         .unwrap_or(Value::Null);
-    match item {
-        Some(item) => {
-            table.insert(last, item);
+    match (value, table.get_mut(last)) {
+        // Replace the value in place, so the key's comments stay.
+        (Some(new), Some(toml_edit::Item::Value(old))) if !old.is_inline_table() => {
+            let decor = old.decor().clone();
+            *old = new;
+            *old.decor_mut() = decor;
         }
-        None => {
+        (Some(_), Some(item)) if !item.is_none() => {
+            return Err(invalid(format!(
+                "`{}` in {} is a table, not a setting",
+                req.key,
+                path.display()
+            )));
+        }
+        (Some(new), _) => {
+            table.insert(last, toml_edit::Item::Value(new));
+        }
+        (None, _) => {
             table.remove(last);
         }
     }
@@ -380,6 +411,89 @@ mod tests {
                 .unwrap()
                 .contains("wait_seconds")
         );
+    }
+
+    #[test]
+    fn set_keeps_the_changed_keys_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        std::fs::write(
+            &user,
+            "# header comment\n\n# how long to wait\nwait_seconds = 60  # short\n\n[hooks]\n# gate on?\nstop_review = false # off for now\n",
+        )
+        .unwrap();
+        for (key, value) in [
+            ("wait_seconds", Value::from(90)),
+            ("hooks.stop_review", Value::Bool(true)),
+        ] {
+            let out = run(Some(&user), dir.path(), Some(&set(key, value, Scope::User)));
+            assert!(out.ok, "{:?}", out.error);
+        }
+        assert_eq!(
+            std::fs::read_to_string(&user).unwrap(),
+            "# header comment\n\n# how long to wait\nwait_seconds = 90  # short\n\n[hooks]\n# gate on?\nstop_review = true # off for now\n"
+        );
+    }
+
+    #[test]
+    fn removing_under_a_missing_table_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        std::fs::write(&user, "wait_seconds = 60\n").unwrap();
+        let out = run(
+            Some(&user),
+            dir.path(),
+            Some(&set("review.wait_seconds", Value::Null, Scope::User)),
+        );
+        assert!(out.ok, "{:?}", out.error);
+        let change = out.changed.unwrap();
+        assert_eq!((change.before, change.after), (Value::Null, Value::Null));
+        assert_eq!(
+            std::fs::read_to_string(&user).unwrap(),
+            "wait_seconds = 60\n"
+        );
+    }
+
+    #[test]
+    fn set_edits_inline_and_dotted_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        std::fs::write(
+            &user,
+            "hooks = { session = true }\nclaude.model = \"opus\"\n",
+        )
+        .unwrap();
+        for (key, value) in [
+            ("hooks.inbox", Value::Bool(false)),
+            ("hooks.session", Value::Bool(false)),
+            ("claude.effort", Value::from("high")),
+        ] {
+            let out = run(Some(&user), dir.path(), Some(&set(key, value, Scope::User)));
+            assert!(out.ok, "{key}: {:?}", out.error);
+        }
+        let text = std::fs::read_to_string(&user).unwrap();
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(
+            table["hooks"]["inbox"],
+            toml::Value::Boolean(false),
+            "{text}"
+        );
+        assert_eq!(
+            table["hooks"]["session"],
+            toml::Value::Boolean(false),
+            "{text}"
+        );
+        assert_eq!(table["claude"]["effort"].as_str(), Some("high"), "{text}");
+        assert!(text.starts_with("hooks = {"), "inline form kept: {text}");
+
+        // A table is not a setting.
+        let out = run(
+            Some(&user),
+            dir.path(),
+            Some(&set("hooks", Value::Bool(true), Scope::User)),
+        );
+        assert!(!out.ok);
+        assert!(out.error.unwrap().message.contains("is a table"));
     }
 
     #[test]
