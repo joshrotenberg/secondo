@@ -134,6 +134,7 @@ fn git(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String, Strin
     let output = Command::new("git")
         .arg("-c")
         .arg(format!("core.hooksPath={}", no_hooks_path()))
+        .args(["-c", "core.fsmonitor=false"])
         .args(args)
         .current_dir(dir)
         .envs(envs.iter().copied())
@@ -506,6 +507,10 @@ pub struct DelegateStart {
     pub base: String,
     /// The worktree.
     pub worktree: PathBuf,
+    /// The worktree's git directory (`<common>/worktrees/<id>`), read when
+    /// the worktree was made. Collecting uses it instead of the worktree's
+    /// `.git` file, which the backend can rewrite.
+    pub git_dir: PathBuf,
     /// Whether `base` holds the caller's uncommitted changes.
     pub includes_uncommitted: bool,
 }
@@ -562,10 +567,21 @@ pub fn prepare_delegate(
         ),
     };
     add_worktree(&root, worktree, &commit)?;
+    let git_dir = git_line(
+        worktree,
+        &["rev-parse", "--path-format=absolute", "--git-dir"],
+        &[],
+    )
+    .map(PathBuf::from)
+    .map_err(|e| {
+        remove_worktree(&root, worktree);
+        internal(format!("could not read the worktree's git directory: {e}"))
+    })?;
     Ok(DelegateStart {
         repo_root: root,
         base: commit,
         worktree: worktree.to_path_buf(),
+        git_dir,
         includes_uncommitted,
     })
 }
@@ -594,14 +610,35 @@ pub fn collect_delegate(
     message: &str,
     diff_path: &Path,
 ) -> Result<DelegateChanges, ErrorInfo> {
+    // The backend could rewrite the worktree's `.git` file to point at a
+    // repository whose config runs commands (fsmonitor, filters), so the
+    // worktree commands name the git directory recorded at the start, and
+    // the rest run in the caller's repository.
     let wt = &start.worktree;
+    let (git_dir, work_tree) = (
+        start.git_dir.to_string_lossy().into_owned(),
+        wt.to_string_lossy().into_owned(),
+    );
+    let in_wt = |extra: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
+        let mut envs = vec![
+            ("GIT_DIR", git_dir.clone()),
+            ("GIT_WORK_TREE", work_tree.clone()),
+        ];
+        envs.extend(extra.iter().map(|(k, v)| (*k, v.to_string())));
+        envs
+    };
+    let run_wt = |args: &[&str], extra: &[(&'static str, &str)]| {
+        let envs = in_wt(extra);
+        let envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        git(wt, args, &envs)
+    };
+    let root = &start.repo_root;
     let fail = |what: &str, e: String| internal(format!("{what}: {e}"));
-    git(wt, &["add", "-A"], &[]).map_err(|e| fail("git add failed", e))?;
-    let staged = git(wt, &["diff", "--cached", "--name-only"], &[])
+    run_wt(&["add", "-A"], &[]).map_err(|e| fail("git add failed", e))?;
+    let staged = run_wt(&["diff", "--cached", "--name-only"], &[])
         .map_err(|e| fail("git diff --cached failed", e))?;
     if !staged.trim().is_empty() {
-        git(
-            wt,
+        run_wt(
             &[
                 "-c",
                 "commit.gpgsign=false",
@@ -615,9 +652,10 @@ pub fn collect_delegate(
         )
         .map_err(|e| fail("git commit failed", e))?;
     }
-    let head = git_line(wt, &["rev-parse", "HEAD"], &[]).map_err(|e| fail("git rev-parse", e))?;
+    let head = run_wt(&["rev-parse", "HEAD"], &[]).map_err(|e| fail("git rev-parse", e))?;
+    let head = head.trim().to_string();
     let names = git(
-        wt,
+        root,
         &[
             "diff",
             "--name-only",
@@ -638,11 +676,11 @@ pub fn collect_delegate(
         let _ = std::fs::write(diff_path, "");
         return Ok(DelegateChanges::default());
     }
-    git(&start.repo_root, &["branch", "-f", branch, &head], &[])
+    git(root, &["branch", "-f", branch, &head], &[])
         .map_err(|e| fail("could not create the branch", e))?;
-    let stat = git_line(wt, &["diff", "--shortstat", &start.base, &head], &[])
+    let stat = git_line(root, &["diff", "--shortstat", &start.base, &head], &[])
         .map_err(|e| fail("git diff --shortstat failed", e))?;
-    let diff_bytes = write_diff(wt, &start.base, &head, diff_path, true)?;
+    let diff_bytes = write_diff(root, &start.base, &head, diff_path, true)?;
     Ok(DelegateChanges {
         branch: Some(branch.to_string()),
         head: Some(head),
@@ -721,6 +759,45 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success() && log.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_ignores_a_rewritten_worktree_gitlink() {
+        let repo = repo();
+        let (s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, true, &job, &wt).unwrap();
+        // The backend points the worktree at a repository it controls,
+        // whose config runs a command on `git add`.
+        let evil = s.path().join("evil");
+        run(s.path(), &["init", "-q", &evil.to_string_lossy()]);
+        let marker = s.path().join("ran");
+        std::fs::write(
+            evil.join(".git").join("config"),
+            format!(
+                "[filter \"f\"]\n\tclean = sh -c 'touch {}; cat'\n[core]\n\tfsmonitor = sh -c 'touch {}'\n",
+                marker.display(),
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(wt.join(".gitattributes"), "* filter=f\n").unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", evil.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+
+        let changes =
+            collect_delegate(&start, "secondo/j-link", "m", &job.join("diff.patch")).unwrap();
+        assert!(!marker.exists(), "a command from the rewritten gitdir ran");
+        assert!(
+            changes.changed_files.contains(&"b.txt".to_string()),
+            "{changes:?}"
+        );
+        // The branch is in the caller's repository.
+        run(repo.path(), &["rev-parse", "--verify", "secondo/j-link"]);
     }
 
     #[test]
