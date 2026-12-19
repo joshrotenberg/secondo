@@ -686,11 +686,16 @@ impl Db {
         })
     }
 
-    /// A finished delegate job that continued job `id`, if any.
+    /// A finished delegate job that continued job `id` and holds a backend
+    /// session, if any. A continuation that ended before its backend saved
+    /// a session (cancelled at once, or the backend never started) did not
+    /// take the work over, so `id` can still be continued.
     pub fn continued_by(&self, id: &str) -> DbResult<Option<String>> {
         self.with(|c| {
             c.query_row(
                 "SELECT id FROM jobs WHERE json_extract(envelope, '$.result.continued_from') = ?1
+                 AND (json_extract(envelope, '$.job.session') IS NOT NULL
+                      OR json_extract(info, '$.session') IS NOT NULL)
                  ORDER BY created_at DESC LIMIT 1",
                 params![id],
                 |r| r.get::<_, String>(0),
@@ -886,6 +891,30 @@ mod tests {
             error: None,
             next_step: None,
         }
+    }
+
+    #[test]
+    fn a_continuation_without_a_session_does_not_take_the_job_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        let continuation = |id: &str, session: bool, state: JobState| {
+            let mut env = finished(id);
+            let info = env.job.as_mut().unwrap();
+            info.state = state;
+            info.session = session.then(|| crate::envelope::SessionInfo {
+                provider_id: format!("s-{id}"),
+                resume: String::new(),
+            });
+            env.result = Some(serde_json::json!({"continued_from": "j-a"}));
+            db.insert_job_within_limit(env.job.as_ref().unwrap(), "s", 99, 1)
+                .unwrap();
+            db.finish(&env, 2).unwrap();
+        };
+        // Cancelled before the backend saved a session.
+        continuation("j-b", false, JobState::Cancelled);
+        assert_eq!(db.continued_by("j-a").unwrap(), None);
+        continuation("j-c", true, JobState::Completed);
+        assert_eq!(db.continued_by("j-a").unwrap().as_deref(), Some("j-c"));
     }
 
     #[test]
