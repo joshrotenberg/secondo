@@ -347,6 +347,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
         ask_job(AskRequest {
             protect: Vec::new(),
             write_root: None,
+            tmp_dir: None,
             backend,
             program,
             workspace: cwd.clone(),
