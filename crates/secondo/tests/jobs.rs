@@ -1855,3 +1855,64 @@ async fn delegate_from_a_subdirectory_runs_there() {
     );
     server.close().await;
 }
+
+#[tokio::test]
+async fn stop_review_note_is_dropped_when_the_changes_are_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let config = |mode: &str| {
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!(
+                "[hooks]\nstop_review = {mode}\nstop_review_interval_seconds = 0\ninbox = false\n"
+            ),
+        )
+        .unwrap();
+    };
+    let stop = json!({"session_id": "s-1", "cwd": work, "hook_event_name": "Stop",
+        "stop_hook_active": false});
+    let prompt = json!({"session_id": "s-1", "cwd": work, "hook_event_name": "UserPromptSubmit",
+        "prompt": "next"});
+
+    // Committed before the next prompt: nothing is left to review.
+    config("\"note\"");
+    hook(dir.path(), "claude", &stop, &[]);
+    git(&work, &["commit", "-qam", "done"]);
+    let (out, _) = hook(dir.path(), "claude", &prompt, &[]);
+    assert!(out.is_empty(), "committed: {out}");
+
+    // Noted, mode switched off and back on after a commit.
+    std::fs::write(work.join("notes.txt"), "The answer is 44.\n").unwrap();
+    hook(dir.path(), "claude", &stop, &[]);
+    config("false");
+    let (out, _) = hook(dir.path(), "claude", &prompt, &[]);
+    assert!(out.is_empty(), "mode off: {out}");
+    git(&work, &["commit", "-qam", "again"]);
+    config("\"note\"");
+    let (out, _) = hook(dir.path(), "claude", &prompt, &[]);
+    assert!(out.is_empty(), "stale note after the mode came back: {out}");
+
+    // Changes still there, even staged: the note is delivered.
+    std::fs::write(work.join("notes.txt"), "The answer is 45.\n").unwrap();
+    hook(dir.path(), "claude", &stop, &[]);
+    git(&work, &["add", "notes.txt"]);
+    let (out, _) = hook(dir.path(), "claude", &prompt, &[]);
+    assert!(out.contains("secondo_review"), "staged: {out}");
+
+    // A note left in note mode, then block mode gates new changes: the
+    // note is not replayed when note mode comes back.
+    std::fs::write(work.join("notes.txt"), "The answer is 46.\n").unwrap();
+    hook(dir.path(), "claude", &stop, &[]);
+    config("true");
+    std::fs::write(work.join("notes.txt"), "The answer is 47.\n").unwrap();
+    let (out, _) = hook(dir.path(), "claude", &stop, &[]);
+    assert!(out.contains("block"), "block mode gates: {out}");
+    config("\"note\"");
+    let (out, _) = hook(dir.path(), "claude", &prompt, &[]);
+    assert!(
+        out.is_empty(),
+        "already sent for review in block mode: {out}"
+    );
+    server.close().await;
+}
