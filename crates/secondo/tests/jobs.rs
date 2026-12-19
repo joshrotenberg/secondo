@@ -1471,3 +1471,52 @@ async fn job_files_are_resources_and_verbs_are_prompts() {
     );
     server.close().await;
 }
+
+#[tokio::test]
+async fn stop_gate_asks_for_a_review_once_and_only_when_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    // The server creates the state database; the hook never does.
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let stop = |session: &str, active: bool| {
+        json!({"session_id": session, "cwd": work, "hook_event_name": "Stop",
+            "stop_hook_active": active})
+    };
+
+    let (out, ok) = hook(dir.path(), "claude", &stop("s-1", false), &[]);
+    assert!(ok && out.is_empty(), "off by default: {out}");
+
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[hooks]\nstop_review = true\n",
+    )
+    .unwrap();
+    let (out, ok) = hook(dir.path(), "claude", &stop("s-1", false), &[]);
+    assert!(ok);
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["decision"], "block");
+    assert!(
+        v["reason"].as_str().unwrap().contains("secondo_review"),
+        "{v}"
+    );
+
+    let (out, _) = hook(dir.path(), "claude", &stop("s-1", false), &[]);
+    assert!(out.is_empty(), "once per interval: {out}");
+    let (out, _) = hook(dir.path(), "claude", &stop("s-2", true), &[]);
+    assert!(out.is_empty(), "never while stop_hook_active: {out}");
+    let (out, _) = hook(dir.path(), "codex", &stop("s-3", false), &[]);
+    assert!(out.is_empty(), "Claude Code only: {out}");
+
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\n",
+    )
+    .unwrap();
+    let (out, _) = hook(dir.path(), "claude", &stop("s-1", false), &[]);
+    assert!(out.contains("block"), "the interval is configurable: {out}");
+
+    git(&work, &["commit", "-q", "-am", "second"]);
+    let (out, _) = hook(dir.path(), "claude", &stop("s-4", false), &[]);
+    assert!(out.is_empty(), "nothing to review: {out}");
+    server.close().await;
+}

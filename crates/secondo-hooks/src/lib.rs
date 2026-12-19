@@ -60,6 +60,10 @@ pub struct Event {
     /// `SessionStart`: `startup`, `resume`, `clear` or `compact`.
     #[serde(default)]
     pub source: Option<String>,
+    /// `Stop`: set when the agent is already continuing because a Stop hook
+    /// blocked the last stop.
+    #[serde(default)]
+    pub stop_hook_active: Option<bool>,
 }
 
 /// What a hook event is for.
@@ -71,6 +75,8 @@ pub enum Kind {
     SessionEnd,
     /// Inbox hook.
     Inbox,
+    /// The stop review gate.
+    Stop,
     /// Not an event secondo handles.
     Other,
 }
@@ -87,6 +93,7 @@ impl Event {
             "SessionStart" => Kind::SessionStart,
             "SessionEnd" => Kind::SessionEnd,
             "UserPromptSubmit" | "PostToolUse" => Kind::Inbox,
+            "Stop" => Kind::Stop,
             _ => Kind::Other,
         }
     }
@@ -160,6 +167,17 @@ pub fn more_line(n: usize) -> String {
 /// The JSON a hook prints to add `lines` to the agent's context, or `None`
 /// when there is nothing to say. The text is cut to fit
 /// [`MAX_OUTPUT_BYTES`].
+/// What the stop gate asks the agent to do.
+pub const STOP_REVIEW_REASON: &str = "secondo stop review is on and this turn left uncommitted \
+changes. Before ending the turn, call the secondo_review tool (target working_tree) and wait for \
+its result. Fix each finding that holds up, and say briefly why you leave any you do not fix. \
+This happens at most once per stop.";
+
+/// Claude Code's block-stop response.
+pub fn stop_block(reason: &str) -> String {
+    json!({"decision": "block", "reason": reason}).to_string()
+}
+
 pub fn output(event_name: &str, lines: &[String]) -> Option<String> {
     if lines.is_empty() {
         return None;

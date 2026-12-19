@@ -61,6 +61,14 @@ pub fn render_setup(
 ) -> (String, bool) {
     let (mut out, state_ok) = render_state(paths.state_dir.as_deref().map_err(String::as_str));
     let mut plugins = render_claude(paths.claude_dir.as_deref(), workspace);
+    if let Ok(c) = crate::config::load(user_config, Some(workspace)) {
+        let gate = if c.stop_review() {
+            format!("on, at most every {} s", c.stop_review_interval_seconds())
+        } else {
+            "off (`[hooks] stop_review = true` turns it on)".to_string()
+        };
+        plugins.push_str(&format!("  stop review gate: {gate}\n"));
+    }
     let default = crate::serve::DEFAULT_WAIT_SECONDS;
     let longest_wait = crate::config::load(user_config, Some(workspace))
         .map(|c| {

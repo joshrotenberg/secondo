@@ -91,16 +91,21 @@ fn mcp_entries_run_secondo_serve() {
 
 #[test]
 fn hooks_name_their_host_and_handled_events() {
-    let handled = [
+    let common = [
         "SessionStart",
         "SessionEnd",
         "UserPromptSubmit",
         "PostToolUse",
     ];
     for host in ["claude", "codex"] {
+        // The stop gate is Claude only: Codex's block-stop output is unverified.
+        let mut handled = common.to_vec();
+        if host == "claude" {
+            handled.push("Stop");
+        }
         let h = json(&format!("plugins/{host}/hooks/hooks.json"));
         let events = h["hooks"].as_object().unwrap();
-        assert_eq!(events.len(), handled.len());
+        assert_eq!(events.len(), handled.len(), "{host}");
         for (event, groups) in events {
             assert!(handled.contains(&event.as_str()), "{event}");
             for group in groups.as_array().unwrap() {

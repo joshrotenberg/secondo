@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use secondo_core::db::{Db, SessionRecord};
 use secondo_core::{default_state_dir, parent_pid};
-use secondo_hooks::{Event, Host, Kind, MAX_LINES, finished_line, more_line, output, running_line};
+use secondo_hooks::{
+    Event, Host, Kind, MAX_LINES, STOP_REVIEW_REASON, finished_line, more_line, output,
+    running_line, stop_block,
+};
 
 /// The most event JSON read from stdin.
 const MAX_EVENT_BYTES: u64 = 1024 * 1024;
@@ -65,6 +68,13 @@ fn handle(host: Host) -> Option<String> {
         Kind::SessionStart => session_on || inbox_on,
         Kind::SessionEnd => session_on,
         Kind::Inbox => inbox_on,
+        // Codex's block-stop output is unverified, so the gate is Claude only.
+        Kind::Stop => {
+            config.stop_review()
+                && host == Host::Claude
+                && event.stop_hook_active != Some(true)
+                && event.session_id.is_some()
+        }
         Kind::Other => false,
     };
     if !wanted {
@@ -114,9 +124,44 @@ fn handle(host: Host) -> Option<String> {
                 announce(&db, pid, now, &mut lines);
             }
         }
+        Kind::Stop => {
+            let session_id = event.session_id.as_deref()?;
+            // A review this host already started will report on its own.
+            let reviewing = host_pid.is_some_and(|pid| {
+                db.running_for_host(pid, now)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|r| r.info.kind == "review")
+            });
+            if reviewing || !has_changes(&cwd) {
+                return None;
+            }
+            let interval_ms =
+                i64::try_from(config.stop_review_interval_seconds().saturating_mul(1000))
+                    .unwrap_or(i64::MAX);
+            if db
+                .take_stop_gate(host.as_str(), session_id, now, interval_ms)
+                .ok()?
+            {
+                return Some(stop_block(STOP_REVIEW_REASON));
+            }
+            return None;
+        }
         Kind::Other => {}
     }
     output(&event.hook_event_name, &lines)
+}
+
+/// Whether `cwd` is in a git repository with uncommitted changes,
+/// untracked files included. Any failure counts as no changes.
+fn has_changes(cwd: &std::path::Path) -> bool {
+    std::process::Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=normal"])
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
 }
 
 fn announce(db: &Db, host_pid: u32, now: i64, lines: &mut Vec<String>) {

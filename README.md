@@ -197,6 +197,16 @@ on any error and print nothing when there is nothing to say. They do nothing
 when `SECONDO_DEPTH` is 1 or more or `SECONDO_DISABLE=1`. Turn one off in
 config with `[hooks] session = false` or `inbox = false`.
 
+- **Stop review gate** (Claude Code, off by default). With
+  `[hooks] stop_review = true`, when Claude Code ends a turn that left
+  uncommitted changes, the Stop hook blocks the stop once and asks the agent
+  to call `secondo_review` and deal with the findings. The hook only returns
+  that request; the review runs through the MCP server. It never blocks a stop
+  that is already the result of a block (`stop_hook_active`), skips the stop
+  while a secondo review for that host is running, and fires at most once per
+  `stop_review_interval_seconds` (default 600) per session. The Codex plugin
+  does not register it until Codex's block-stop output is verified.
+
 ## Configuration
 
 Two optional TOML files hold defaults. The user file is `$SECONDO_CONFIG`, else
@@ -231,6 +241,8 @@ allow_full_access = false   # accept full access for delegate
 [hooks]                     # either file
 session = true
 inbox = true
+stop_review = false         # the stop review gate (Claude Code)
+stop_review_interval_seconds = 600
 ```
 
 A repository file cannot set the four user-only keys. Unknown keys and bad

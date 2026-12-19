@@ -1,5 +1,5 @@
 {
-  "description": "secondo: record the session and announce finished background jobs. Never starts a model.",
+  "description": "secondo: record the session, announce finished background jobs, and (when turned on) ask for a review before stopping. Never starts a model.",
   "hooks": {
     "SessionStart": [
       {
@@ -35,6 +35,17 @@
       }
     ],
     "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec secondo hook --host claude",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
       {
         "hooks": [
           {
