@@ -825,6 +825,7 @@ async fn from_job_and_context_paths_reach_the_prompt() {
     let (first, _, _) = server
         .call("secondo_ask", json!({"question": "q1", "backend": "codex"}))
         .await;
+    assert_eq!(first["job"]["state"], "completed", "{first}");
     let id = first["job"]["id"].as_str().unwrap().to_string();
     let (second, is_error, _) = server
         .call(
