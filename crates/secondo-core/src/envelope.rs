@@ -84,6 +84,10 @@ pub struct JobInfo {
     /// The backend session, when known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionInfo>,
+    /// The host session that started the job, when the host reports one on
+    /// the tool call (Codex sends `_meta.sessionId`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_session: Option<String>,
     /// When the job was created, RFC 3339.
     pub created_at: String,
     /// How long it ran, once finished.

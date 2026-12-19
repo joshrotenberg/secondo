@@ -102,6 +102,8 @@ pub struct JobRequest {
     pub parser: Box<dyn OutputParser>,
     /// Cleanup after the job, such as removing its worktree.
     pub on_finish: Option<OnFinish>,
+    /// The host session that asked for the job, when the host says.
+    pub host_session: Option<String>,
 }
 
 /// Supervisor settings.
@@ -154,7 +156,15 @@ impl Supervisor {
         let db = Arc::new(Db::open(&config.state_dir.join("state.db"))?);
         let server_id = format!("s-{}", short_id());
         let now = now_ms();
-        db.register_server(&server_id, std::process::id(), crate::parent_pid(), now)?;
+        let host_pid = crate::parent_pid();
+        let host_started = host_pid.and_then(crate::start_time);
+        db.register_server(
+            &server_id,
+            std::process::id(),
+            host_pid,
+            host_started.as_deref(),
+            now,
+        )?;
         sweep_orphans(&db, now);
         Ok(Arc::new(Supervisor {
             state_dir: config.state_dir.clone(),
@@ -242,6 +252,7 @@ impl Supervisor {
             workspace: req.workspace.display().to_string(),
             resolved: req.resolved.clone(),
             session: None,
+            host_session: req.host_session.clone(),
             created_at: rfc3339_now(),
             duration_ms: None,
         };

@@ -608,6 +608,7 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
     let info = sup.start(JobRequest {
         id: None,
         on_finish: None,
+        host_session: host_session(ctx),
         kind: "ask".to_string(),
         backend: backend.program().to_string(),
         workspace,
@@ -683,6 +684,17 @@ pub(crate) fn check_extra_args(
         ));
     }
     Ok(args)
+}
+
+/// The host session ID the client sent with the tool call, if any. Codex
+/// sends `sessionId` in `_meta`; Claude Code sends none.
+pub(crate) fn host_session(ctx: &Context) -> Option<String> {
+    let meta = ctx.request_meta()?;
+    let id = meta
+        .get("sessionId")
+        .or_else(|| meta.get("x-codex-turn-metadata")?.get("session_id"))?
+        .as_str()?;
+    (!id.is_empty() && id.len() <= 200).then(|| id.to_string())
 }
 
 pub(crate) fn progress_reporter(ctx: &Context) -> impl FnMut(String) + '_ {

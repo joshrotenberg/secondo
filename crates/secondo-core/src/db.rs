@@ -55,12 +55,24 @@ CREATE TABLE IF NOT EXISTS stop_gates (
 ";
 
 /// Columns added after the first release, as (table, column, type).
-const ADDED_COLUMNS: [(&str, &str, &str); 4] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 5] = [
     ("servers", "host_pid", "INTEGER"),
     ("jobs", "announced_at", "INTEGER"),
     ("jobs", "pid_started", "TEXT"),
     ("stop_gates", "tree", "TEXT NOT NULL DEFAULT ''"),
+    ("servers", "host_started", "TEXT"),
 ];
+
+/// The host process a hook belongs to: its PID and, where the OS reports
+/// it cheaply, its start time, so a later process that reused the PID does
+/// not match a server of the earlier one.
+#[derive(Debug, Clone, Copy)]
+pub struct HostProcess<'a> {
+    /// The host's PID.
+    pub pid: u32,
+    /// The host's start time, when known.
+    pub started: Option<&'a str>,
+}
 
 /// A job taken from a server that went away: its backend PID and that
 /// process's start time, to kill what it left.
@@ -157,12 +169,14 @@ impl Db {
         id: &str,
         pid: u32,
         host_pid: Option<u32>,
+        host_started: Option<&str>,
         now: i64,
     ) -> DbResult<()> {
         self.with(|c| {
             c.execute(
-                "INSERT OR REPLACE INTO servers (id, pid, host_pid, started_at, heartbeat_at) VALUES (?1, ?2, ?3, ?4, ?4)",
-                params![id, pid, host_pid, now],
+                "INSERT OR REPLACE INTO servers (id, pid, host_pid, host_started, started_at, heartbeat_at)
+                 VALUES (?1, ?2, ?3, ?5, ?4, ?4)",
+                params![id, pid, host_pid, now, host_started],
             )
             .map_err(err)?;
             Ok(())
@@ -440,7 +454,7 @@ impl Db {
     /// too.
     pub fn take_announcements(
         &self,
-        host_pid: u32,
+        host: HostProcess<'_>,
         limit: usize,
         now: i64,
     ) -> DbResult<(Vec<JobRecord>, usize)> {
@@ -457,12 +471,13 @@ impl Db {
                         "SELECT j.info, j.server_id, j.pid, j.envelope, j.id FROM jobs j
                          JOIN servers s ON s.id = j.server_id
                          WHERE s.host_pid = ?1 AND s.heartbeat_at >= ?2
+                           AND (?3 IS NULL OR s.host_started IS NULL OR s.host_started = ?3)
                            AND j.state != 'running' AND j.announced_at IS NULL
                          ORDER BY j.finished_at, j.created_at",
                     )
                     .map_err(err)?;
                 let mut rows = stmt
-                    .query(params![host_pid, now - SERVER_STALE_MS])
+                    .query(params![host.pid, now - SERVER_STALE_MS, host.started])
                     .map_err(err)?;
                 while let Some(row) = rows.next().map_err(err)? {
                     let id: String = row.get(4).map_err(err)?;
@@ -489,18 +504,22 @@ impl Db {
     }
 
     /// Running jobs of live servers started by `host_pid`, oldest first.
-    pub fn running_for_host(&self, host_pid: u32, now: i64) -> DbResult<Vec<JobRecord>> {
+    pub fn running_for_host(&self, host: HostProcess<'_>, now: i64) -> DbResult<Vec<JobRecord>> {
         self.with(|c| {
             let mut stmt = c
                 .prepare(
                     "SELECT j.info, j.server_id, j.pid, j.envelope FROM jobs j
                      JOIN servers s ON s.id = j.server_id
                      WHERE s.host_pid = ?1 AND s.heartbeat_at >= ?2 AND j.state = 'running'
+                       AND (?3 IS NULL OR s.host_started IS NULL OR s.host_started = ?3)
                      ORDER BY j.created_at",
                 )
                 .map_err(err)?;
             let rows = stmt
-                .query_map(params![host_pid, now - SERVER_STALE_MS], row_to_record)
+                .query_map(
+                    params![host.pid, now - SERVER_STALE_MS, host.started],
+                    row_to_record,
+                )
                 .map_err(err)?;
             let mut out = Vec::new();
             for row in rows {
@@ -585,6 +604,7 @@ mod tests {
                 ..Resolved::default()
             },
             session: None,
+            host_session: None,
             created_at: "2026-12-18T00:00:00Z".into(),
             duration_ms: None,
         }
@@ -595,8 +615,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("state.db")).unwrap();
         let now = 1_000_000;
-        db.register_server("a", 1, None, now).unwrap();
-        db.register_server("dead", 2, None, now - SERVER_STALE_MS - 1)
+        db.register_server("a", 1, None, None, now).unwrap();
+        db.register_server("dead", 2, None, None, now - SERVER_STALE_MS - 1)
             .unwrap();
         assert!(
             db.insert_job_within_limit(&job("j-1"), "a", 2, now)
@@ -623,11 +643,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("state.db")).unwrap();
         let now = 5_000_000;
-        db.register_server("live", 1, None, now).unwrap();
-        db.register_server("gone", 2, None, now - SERVER_STALE_MS - 1)
+        db.register_server("live", 1, None, None, now).unwrap();
+        db.register_server("gone", 2, None, None, now - SERVER_STALE_MS - 1)
             .unwrap();
         // Fresh heartbeat, but its process is dead.
-        db.register_server("killed", 3, None, now).unwrap();
+        db.register_server("killed", 3, None, None, now).unwrap();
         db.insert_job_within_limit(&job("j-live"), "live", 9, now)
             .unwrap();
         db.insert_job_within_limit(&job("j-gone"), "gone", 9, now)
@@ -687,9 +707,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("s.db")).unwrap();
         let now = 1_000_000;
-        db.register_server("mine", 1, Some(77), now).unwrap();
-        db.register_server("other", 2, Some(88), now).unwrap();
-        db.register_server("old", 3, Some(77), now - SERVER_STALE_MS - 1)
+        db.register_server("mine", 1, Some(77), None, now).unwrap();
+        db.register_server("other", 2, Some(88), None, now).unwrap();
+        db.register_server("old", 3, Some(77), None, now - SERVER_STALE_MS - 1)
             .unwrap();
         for (id, server) in [
             ("j-1", "mine"),
@@ -705,13 +725,42 @@ mod tests {
             db.finish(&finished(id), now).unwrap();
         }
         db.mark_announced("j-3", now).unwrap();
-        let (jobs, rest) = db.take_announcements(77, 1, now).unwrap();
+        let host = |pid| HostProcess { pid, started: None };
+        let (jobs, rest) = db.take_announcements(host(77), 1, now).unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(rest, 1, "j-2 waits; j-3 was seen; j-x's server is gone");
-        let (jobs, rest) = db.take_announcements(77, 5, now).unwrap();
+        let (jobs, rest) = db.take_announcements(host(77), 5, now).unwrap();
         assert_eq!((jobs.len(), rest), (1, 0));
-        assert_eq!(db.take_announcements(77, 5, now).unwrap().0.len(), 0);
-        assert_eq!(db.take_announcements(88, 5, now).unwrap().0.len(), 1);
+        assert_eq!(db.take_announcements(host(77), 5, now).unwrap().0.len(), 0);
+        assert_eq!(db.take_announcements(host(88), 5, now).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn a_reused_host_pid_does_not_match_the_earlier_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        let now = 1_000_000;
+        db.register_server("s", 1, Some(77), Some("t-early"), now)
+            .unwrap();
+        assert!(
+            db.insert_job_within_limit(&job("j-1"), "s", 99, now)
+                .unwrap()
+        );
+        db.finish(&finished("j-1"), now).unwrap();
+        let later = HostProcess {
+            pid: 77,
+            started: Some("t-later"),
+        };
+        assert_eq!(db.take_announcements(later, 5, now).unwrap().0.len(), 0);
+        let unknown = HostProcess {
+            pid: 77,
+            started: None,
+        };
+        assert_eq!(
+            db.take_announcements(unknown, 5, now).unwrap().0.len(),
+            1,
+            "without a start time the PID alone decides"
+        );
     }
 
     #[test]
@@ -727,7 +776,7 @@ mod tests {
             .unwrap();
         }
         let db = Db::open(&path).unwrap();
-        db.register_server("s", 1, Some(5), 10).unwrap();
+        db.register_server("s", 1, Some(5), None, 10).unwrap();
         db.insert_job_within_limit(&job("j-1"), "s", 9, 10).unwrap();
         db.mark_announced("j-1", 10).unwrap();
         // Opening again leaves the columns alone.

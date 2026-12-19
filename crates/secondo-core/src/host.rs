@@ -84,10 +84,53 @@ pub fn start_time(pid: u32) -> Option<String> {
     (out.status.success() && !text.is_empty()).then(|| text.to_string())
 }
 
-/// No start times elsewhere; Windows trees die with their Job Object.
-#[cfg(not(unix))]
+/// A process's start time as the OS reports it, from `GetProcessTimes`.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn start_time(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE: u32 = 259;
+    // SAFETY: the handle is checked and closed; the FILETIMEs are plain
+    // out parameters.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        let mut code = 0u32;
+        let ok = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) != 0
+            && GetExitCodeProcess(handle, &mut code) != 0;
+        CloseHandle(handle);
+        // A process that exited but still has open handles is not alive.
+        (ok && code == STILL_ACTIVE).then(|| {
+            ((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+                .to_string()
+        })
+    }
+}
+
+/// No start times elsewhere.
+#[cfg(not(any(unix, windows)))]
 pub fn start_time(_pid: u32) -> Option<String> {
     None
+}
+
+/// A host's start time where reading it costs no extra process: Linux and
+/// Windows. On macOS it would mean running `ps`, too slow for a hook.
+pub fn quick_start_time(pid: u32) -> Option<String> {
+    if cfg!(any(target_os = "linux", windows)) {
+        start_time(pid)
+    } else {
+        None
+    }
 }
 
 /// Kill the process group led by `pid`.
@@ -129,6 +172,23 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(!super::alive(pid));
+        assert_eq!(super::start_time(pid), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn start_time_is_stable_on_windows() {
+        let me = std::process::id();
+        let a = super::start_time(me).expect("start time");
+        assert_eq!(super::start_time(me), Some(a));
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 6 127.0.0.1 >NUL"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert!(super::start_time(pid).is_some());
+        child.kill().unwrap();
+        child.wait().unwrap();
         assert_eq!(super::start_time(pid), None);
     }
 

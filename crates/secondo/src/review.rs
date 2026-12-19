@@ -368,6 +368,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
         timeout,
         parser: job.parser,
         on_finish,
+        host_session: crate::serve::host_session(ctx),
     });
     let info = match info {
         Ok(info) => info,
