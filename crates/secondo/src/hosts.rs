@@ -37,7 +37,12 @@ impl SetupPaths {
         let home = secondo_core::home_dir();
         SetupPaths {
             state_dir: secondo_core::default_state_dir(),
-            claude_dir: home.as_ref().map(|h| h.join(".claude")),
+            // Claude Code keeps settings and plugins under CLAUDE_CONFIG_DIR.
+            claude_dir: std::env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .or_else(|| home.as_ref().map(|h| h.join(".claude"))),
             codex_home: std::env::var_os("CODEX_HOME")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
@@ -54,7 +59,7 @@ pub fn render_setup(
     user_config: Option<&Path>,
 ) -> (String, bool) {
     let (mut out, state_ok) = render_state(paths.state_dir.as_deref().map_err(String::as_str));
-    out.push_str(&render_claude(paths.claude_dir.as_deref()));
+    out.push_str(&render_claude(paths.claude_dir.as_deref(), workspace));
     let default = crate::serve::DEFAULT_WAIT_SECONDS;
     let longest_wait = crate::config::load(user_config, Some(workspace))
         .map(|c| {
@@ -128,25 +133,50 @@ fn writable(dir: &Path) -> bool {
     ok
 }
 
-/// Claude Code: is the plugin installed and not turned off.
-pub fn render_claude(claude_dir: Option<&Path>) -> String {
+/// Claude Code: is the plugin installed for `workspace` and not turned off.
+///
+/// An install applies when its scope is `user`, or when it is `project` or
+/// `local` and its `projectPath` contains `workspace`. `enabledPlugins` is
+/// read from the files Claude Code merges, highest precedence first:
+/// `<workspace>/.claude/settings.local.json`, `<workspace>/.claude/settings.json`,
+/// then `<claude_dir>/settings.json`.
+pub fn render_claude(claude_dir: Option<&Path>, workspace: &Path) -> String {
     let mut out = String::from("claude plugin:\n");
     let Some(dir) = claude_dir else {
         let _ = writeln!(out, "  unknown (no home directory)");
         return out;
     };
     let installed = read_json(&dir.join("plugins").join("installed_plugins.json"));
-    let entry = installed.as_ref().and_then(|v| {
-        v.pointer("/plugins")?
-            .get(PLUGIN)?
-            .as_array()?
-            .first()
-            .cloned()
-    });
-    let Some(entry) = entry else {
+    let entries: Vec<Value> = installed
+        .as_ref()
+        .and_then(|v| v.pointer("/plugins")?.get(PLUGIN)?.as_array().cloned())
+        .unwrap_or_default();
+    if entries.is_empty() {
         let _ = writeln!(
             out,
             "  not installed (optional): `secondo plugin install --host claude`"
+        );
+        return out;
+    }
+    let project_of = |e: &Value| {
+        e.get("projectPath")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+    };
+    let applies = |e: &Value| match e.get("scope").and_then(Value::as_str) {
+        None | Some("user") => true,
+        Some(_) => project_of(e).is_some_and(|p| workspace.starts_with(p)),
+    };
+    let Some(entry) = entries.iter().find(|e| applies(e)) else {
+        let paths: Vec<String> = entries
+            .iter()
+            .filter_map(|e| project_of(e).map(|p| p.display().to_string()))
+            .collect();
+        let _ = writeln!(
+            out,
+            "  installed only for {} (not {}); `secondo plugin install --host claude` installs it for every project",
+            paths.join(", "),
+            workspace.display()
         );
         return out;
     };
@@ -154,16 +184,27 @@ pub fn render_claude(claude_dir: Option<&Path>) -> String {
         .get("version")
         .and_then(Value::as_str)
         .unwrap_or("unknown version");
-    let disabled = read_json(&dir.join("settings.json"))
-        .and_then(|s| s.pointer("/enabledPlugins")?.get(PLUGIN)?.as_bool())
-        == Some(false);
-    if disabled {
-        let _ = writeln!(
-            out,
-            "  installed ({version}) but turned off in settings.json enabledPlugins"
-        );
-    } else {
-        let _ = writeln!(out, "  installed ({version})");
+    let settings = [
+        workspace.join(".claude").join("settings.local.json"),
+        workspace.join(".claude").join("settings.json"),
+        dir.join("settings.json"),
+    ];
+    let decided = settings.iter().find_map(|path| {
+        read_json(path)
+            .and_then(|s| s.pointer("/enabledPlugins")?.get(PLUGIN)?.as_bool())
+            .map(|on| (path, on))
+    });
+    match decided {
+        Some((path, false)) => {
+            let _ = writeln!(
+                out,
+                "  installed ({version}) but turned off in {} enabledPlugins",
+                path.display()
+            );
+        }
+        _ => {
+            let _ = writeln!(out, "  installed ({version})");
+        }
     }
     out
 }
@@ -335,12 +376,12 @@ mod tests {
     #[test]
     fn claude_plugin_installed_disabled_or_missing() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(render_claude(Some(dir.path())).contains("not installed"));
+        assert!(render_claude(Some(dir.path()), dir.path()).contains("not installed"));
         write(
             &dir.path().join("plugins/installed_plugins.json"),
             r#"{"version":2,"plugins":{"secondo@secondo":[{"version":"abc123"}]}}"#,
         );
-        let out = render_claude(Some(dir.path()));
+        let out = render_claude(Some(dir.path()), dir.path());
         assert!(
             out.contains("installed (abc123)") && !out.contains("off"),
             "{out}"
@@ -349,7 +390,7 @@ mod tests {
             &dir.path().join("settings.json"),
             r#"{"enabledPlugins":{"secondo@secondo":false}}"#,
         );
-        assert!(render_claude(Some(dir.path())).contains("turned off"));
+        assert!(render_claude(Some(dir.path()), dir.path()).contains("turned off"));
     }
 
     #[test]
@@ -444,5 +485,56 @@ trusted_hash = "sha256:z"
         assert_eq!(out.lines().count(), 2, "{out}");
         assert!(out.contains("enabled = true"), "{out}");
         assert!(action_lines(&out).is_empty(), "{out}");
+    }
+
+    #[test]
+    fn claude_plugin_scope_and_settings_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("config");
+        let project = dir.path().join("proj");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&project).unwrap();
+        let installed = claude.join("plugins/installed_plugins.json");
+        write(
+            &installed,
+            &format!(
+                r#"{{"version":2,"plugins":{{"secondo@secondo":[{{"scope":"project","projectPath":{:?},"version":"p1"}}]}}}}"#,
+                elsewhere.display().to_string()
+            ),
+        );
+        let out = render_claude(Some(&claude), &project);
+        assert!(
+            out.contains("installed only for") && out.contains("elsewhere"),
+            "{out}"
+        );
+        let out = render_claude(Some(&claude), &elsewhere.join("sub"));
+        assert!(out.contains("installed (p1)"), "{out}");
+
+        write(
+            &installed,
+            r#"{"version":2,"plugins":{"secondo@secondo":[{"scope":"user","version":"u1"}]}}"#,
+        );
+        assert!(render_claude(Some(&claude), &project).contains("installed (u1)\n"));
+
+        // User settings turn it off; project local settings win over that.
+        write(
+            &claude.join("settings.json"),
+            r#"{"enabledPlugins":{"secondo@secondo":false}}"#,
+        );
+        assert!(render_claude(Some(&claude), &project).contains("turned off"));
+        write(
+            &project.join(".claude/settings.local.json"),
+            r#"{"enabledPlugins":{"secondo@secondo":true}}"#,
+        );
+        assert!(render_claude(Some(&claude), &project).contains("installed (u1)\n"));
+        write(
+            &project.join(".claude/settings.local.json"),
+            r#"{"enabledPlugins":{"secondo@secondo":false}}"#,
+        );
+        let out = render_claude(Some(&claude), &project);
+        assert!(
+            out.contains("turned off") && out.contains("settings.local.json"),
+            "{out}"
+        );
     }
 }
