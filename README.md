@@ -109,6 +109,9 @@ Codex (`~/.codex/config.toml`):
 command = "secondo"
 args = ["serve"]
 default_tools_approval_mode = "approve"
+# Above the longest wait (wait_seconds is capped at 600 s), so Codex does
+# not cut off a call that is still waiting for its job.
+tool_timeout_sec = 660
 ```
 
 Then ask your agent for a second opinion, for example "ask Codex whether this
