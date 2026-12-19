@@ -2754,7 +2754,11 @@ async fn delegate_continues_an_earlier_delegate_on_its_branch() {
     assert!(
         stdin.contains(&format!(
             "your working directory is {}",
-            dir.path().join("state/worktrees").join(&first_id).display()
+            dir.path()
+                .join("state")
+                .join("worktrees")
+                .join(&first_id)
+                .display()
         )) && !stdin.contains("secondo job"),
         "{stdin}"
     );
