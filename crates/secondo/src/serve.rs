@@ -134,10 +134,33 @@ pub struct Setup {
     pub actions: Vec<String>,
 }
 
-/// Typed tool arguments, like `Json<T>`, but a call that sends no
-/// `arguments` (JSON null) is read as an empty object, so the tool's own
-/// checks name what is missing instead of a serde type error.
-pub struct Args<T>(pub T);
+/// Typed tool arguments. Unlike `Json<T>`, a call that sends no
+/// `arguments` (JSON null) is read as an empty object, a null value for an
+/// argument is read as the argument left out, and arguments that do not
+/// deserialize become an `invalid_argument` error the handler returns as
+/// an envelope, instead of a plain tool error.
+pub struct Args<T>(pub Result<T, ErrorInfo>);
+
+/// Drop object members whose value is null, at every depth.
+fn drop_nulls(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Null => serde_json::Value::Object(Default::default()),
+        serde_json::Value::Object(map) => serde_json::Value::Object(drop_null_members(map)),
+        other => other,
+    }
+}
+
+fn drop_null_members(
+    map: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    map.into_iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, v)| match v {
+            serde_json::Value::Object(m) => (k, serde_json::Value::Object(drop_null_members(m))),
+            other => (k, other),
+        })
+        .collect()
+}
 
 impl<S, T: serde::de::DeserializeOwned> tower_mcp::extract::FromToolRequest<S> for Args<T> {
     type Rejection = tower_mcp::extract::JsonRejection;
@@ -147,11 +170,14 @@ impl<S, T: serde::de::DeserializeOwned> tower_mcp::extract::FromToolRequest<S> f
         _state: &S,
         args: &serde_json::Value,
     ) -> Result<Self, Self::Rejection> {
-        let args = match args {
-            serde_json::Value::Null => serde_json::Value::Object(Default::default()),
-            other => other.clone(),
-        };
-        serde_json::from_value(args).map(Args).map_err(Into::into)
+        Ok(Args(
+            serde_json::from_value(drop_nulls(args.clone())).map_err(|e| {
+                ErrorInfo::new(
+                    ErrorCode::InvalidArgument,
+                    format!("invalid arguments: {e}"),
+                )
+            }),
+        ))
     }
 }
 
@@ -159,6 +185,16 @@ impl<T: JsonSchema> tower_mcp::extract::HasSchema for Args<T> {
     fn schema() -> Option<serde_json::Value> {
         <Json<T> as tower_mcp::extract::HasSchema>::schema()
     }
+}
+
+/// The arguments, or return their error from the handler as an envelope.
+macro_rules! take_args {
+    ($args:expr) => {
+        match $args {
+            Ok(input) => input,
+            Err(e) => return envelope_result(&Envelope::error(e)),
+        }
+    };
 }
 
 /// Arguments a call sent that its tool does not have.
@@ -369,7 +405,8 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .output_schema_for::<Envelope>()
         .extractor_handler(
             Arc::clone(&app),
-            |State(app): State<Arc<App>>, ctx: Context, Args(input): Args<AskInput>| async move {
+            |State(app): State<Arc<App>>, ctx: Context, Args(args): Args<AskInput>| async move {
+                let input = take_args!(args);
                 let envelope = ask(&app, &ctx, input).await;
                 envelope_result(&envelope)
             },
@@ -390,7 +427,8 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .output_schema_for::<Envelope>()
         .extractor_handler(
             Arc::clone(&app),
-            |State(app): State<Arc<App>>, ctx: Context, Args(input): Args<ReviewInput>| async move {
+            |State(app): State<Arc<App>>, ctx: Context, Args(args): Args<ReviewInput>| async move {
+                let input = take_args!(args);
                 let envelope = crate::review::review(&app, &ctx, input).await;
                 envelope_result(&envelope)
             },
@@ -409,7 +447,8 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .output_schema_for::<Envelope>()
         .extractor_handler(
             Arc::clone(&app),
-            |State(app): State<Arc<App>>, ctx: Context, Args(input): Args<ChallengeInput>| async move {
+            |State(app): State<Arc<App>>, ctx: Context, Args(args): Args<ChallengeInput>| async move {
+                let input = take_args!(args);
                 let envelope = crate::review::challenge(&app, &ctx, input).await;
                 envelope_result(&envelope)
             },
@@ -423,7 +462,8 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .output_schema_for::<JobStatusOutput>()
         .extractor_handler(
             Arc::clone(&app),
-            |State(app): State<Arc<App>>, Args(input): Args<JobStatusInput>| async move {
+            |State(app): State<Arc<App>>, Args(args): Args<JobStatusInput>| async move {
+                let input = take_args!(args);
                 match job_status(&app, input) {
                     Ok(output) => CallToolResult::from_serialize(&output),
                     Err(e) => envelope_result(&Envelope::error(e)),
@@ -441,7 +481,8 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .output_schema_for::<Envelope>()
         .extractor_handler(
             Arc::clone(&app),
-            |State(app): State<Arc<App>>, ctx: Context, Args(input): Args<JobResultInput>| async move {
+            |State(app): State<Arc<App>>, ctx: Context, Args(args): Args<JobResultInput>| async move {
+                let input = take_args!(args);
                 if let Err(e) = refuse_unknown(&input.unknown, "", "") {
                     return envelope_result(&Envelope::error(e));
                 }
@@ -468,7 +509,8 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .output_schema_for::<Envelope>()
         .extractor_handler(
             Arc::clone(&app),
-            |State(app): State<Arc<App>>, Args(input): Args<JobCancelInput>| async move {
+            |State(app): State<Arc<App>>, Args(args): Args<JobCancelInput>| async move {
+                let input = take_args!(args);
                 if let Err(e) = refuse_unknown(&input.unknown, "", "") {
                     return envelope_result(&Envelope::error(e));
                 }
@@ -1187,6 +1229,54 @@ mod tests {
         assert_eq!(v["error"]["code"], "setup_error", "{v}");
         assert_eq!(v["error"]["retryable"], false, "{v}");
         assert_eq!(v["error"]["next_step"]["tool"], "secondo_backends", "{v}");
+    }
+
+    #[tokio::test]
+    async fn bad_arguments_are_invalid_argument_envelopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = TestClient::from_router(router(Arc::new(test_app(dir.path()))));
+        client.initialize().await;
+        for (tool, args, needle) in [
+            ("secondo_ask", json!({}), "question"),
+            ("secondo_job_result", json!({}), "job_id"),
+            (
+                "secondo_job_cancel",
+                json!({"job_id": 5}),
+                "expected a string",
+            ),
+            (
+                "secondo_review",
+                json!({"target": "uncommitted"}),
+                "uncommitted",
+            ),
+            (
+                "secondo_ask",
+                json!({"question": "q", "wait_seconds": "5"}),
+                "expected u64",
+            ),
+        ] {
+            let result = client.call_tool(tool, args.clone()).await;
+            assert!(result.is_error, "{tool} {args}");
+            let envelope = result.structured_content.expect("an envelope");
+            assert_eq!(envelope["ok"], false, "{tool} {args}: {envelope}");
+            assert_eq!(envelope["error"]["code"], "invalid_argument", "{envelope}");
+            assert_eq!(envelope["error"]["retryable"], false, "{envelope}");
+            let message = envelope["error"]["message"].as_str().unwrap();
+            assert!(message.contains(needle), "{tool} {args}: {message}");
+        }
+
+        // Null for an optional argument is read as absent.
+        let response = client
+            .send_request(
+                "tools/call",
+                Some(json!({"name": "secondo_job_status", "arguments": {"running_only": null}})),
+            )
+            .await;
+        assert_eq!(response["isError"], serde_json::Value::Null, "{response}");
+        assert!(
+            response["structuredContent"]["jobs"].is_array(),
+            "{response}"
+        );
     }
 
     #[tokio::test]
