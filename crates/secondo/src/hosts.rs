@@ -64,7 +64,8 @@ pub fn render_setup(
                 crate::config::Verb::Challenge,
             ]
             .into_iter()
-            .map(|v| c.wait_seconds(v).unwrap_or(default))
+            // Clamped the way the server clamps a call's wait.
+            .map(|v| crate::serve::wait_duration(c.wait_seconds(v)).as_secs())
             .max()
             .unwrap_or(default)
         })
@@ -235,8 +236,10 @@ pub fn render_codex(codex_home: Option<&Path>, longest_wait: u64) -> String {
                 .and_then(Value::as_str)
                 .unwrap_or("not set (Codex asks)");
             let _ = writeln!(out, "  tool approval: {approval}");
-            match server.get("tool_timeout_sec").and_then(Value::as_u64) {
-                Some(t) if t > longest_wait + TIMEOUT_MARGIN => {
+            // Codex reads the timeout as seconds, fractions allowed.
+            match server.get("tool_timeout_sec").and_then(Value::as_f64) {
+                #[allow(clippy::cast_precision_loss)]
+                Some(t) if t > (longest_wait + TIMEOUT_MARGIN) as f64 => {
                     let _ = writeln!(out, "  tool timeout: {t} s");
                 }
                 Some(t) => {
@@ -361,5 +364,37 @@ trusted_hash = "sha256:z"
 
         let out = render_codex(Some(home), 640);
         assert!(out.contains("problem: tool_timeout_sec is 660 s"), "{out}");
+
+        // A fractional timeout is a timeout, not a missing one.
+        write(
+            &home.join("plugins/cache/secondo/secondo/local/.mcp.json"),
+            r#"{"mcpServers":{"secondo":{"tool_timeout_sec":660.5}}}"#,
+        );
+        let out = render_codex(Some(home), 600);
+        assert!(out.contains("tool timeout: 660.5 s"), "{out}");
+    }
+
+    #[test]
+    fn setup_clamps_wait_seconds_like_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("codex");
+        write(
+            &home.join("config.toml"),
+            "[plugins.\"secondo@secondo\"]\nenabled = true\n",
+        );
+        write(
+            &home.join("plugins/cache/secondo/secondo/local/.mcp.json"),
+            r#"{"mcpServers":{"secondo":{"tool_timeout_sec":660}}}"#,
+        );
+        let user = dir.path().join("config.toml");
+        std::fs::write(&user, "wait_seconds = 900\n").unwrap();
+        let paths = SetupPaths {
+            state_dir: Ok(dir.path().join("state")),
+            claude_dir: None,
+            codex_home: Some(home),
+        };
+        let (out, _) = render_setup(&paths, dir.path(), Some(&user));
+        assert!(out.contains("tool timeout: 660 s"), "{out}");
+        assert!(!out.contains("problem: tool_timeout_sec"), "{out}");
     }
 }
