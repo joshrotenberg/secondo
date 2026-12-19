@@ -13,6 +13,39 @@ use crate::{BackendKind, findings};
 /// The sandbox ask jobs run under.
 pub const ASK_SANDBOX: &str = "read_only";
 
+/// `job.resolved.sandbox` when the CLI's own config decides.
+pub const INHERIT_SANDBOX: &str = "inherit";
+
+/// The sandbox recorded for a job.
+fn sandbox_name(inherit: bool) -> String {
+    if inherit {
+        INHERIT_SANDBOX
+    } else {
+        ASK_SANDBOX
+    }
+    .to_string()
+}
+
+/// Remove each adjacent `flag value` pair from `args`.
+fn drop_pairs(args: &mut Vec<String>, pairs: &[(&str, &str)]) {
+    for (flag, value) in pairs {
+        if let Some(i) = args
+            .windows(2)
+            .position(|w| w[0] == *flag && w[1] == *value)
+        {
+            args.drain(i..i + 2);
+        }
+    }
+}
+
+/// The flags that force read-only, for `inherit`.
+const CODEX_READ_ONLY: [(&str, &str); 2] =
+    [("-s", "read-only"), ("-c", r#"sandbox_mode="read-only""#)];
+const CLAUDE_READ_ONLY: [(&str, &str); 2] = [
+    ("--permission-mode", "dontAsk"),
+    ("--allowedTools", "Read,Grep,Glob"),
+];
+
 /// An ask job to build.
 #[derive(Debug, Clone)]
 pub struct AskRequest {
@@ -46,6 +79,9 @@ pub struct AskRequest {
     pub warnings: Vec<String>,
     /// Appended to the CLI arguments as given.
     pub extra_args: Vec<String>,
+    /// Leave the sandbox and permissions to the CLI's own config instead of
+    /// forcing read-only.
+    pub inherit_sandbox: bool,
 }
 
 /// Structured output settings for review and challenge.
@@ -178,6 +214,8 @@ pub struct NativeReviewRequest {
     pub warnings: Vec<String>,
     /// Appended to the CLI arguments as given.
     pub extra_args: Vec<String>,
+    /// Leave the sandbox to Codex's own config instead of forcing read-only.
+    pub inherit_sandbox: bool,
 }
 
 /// Build a `codex exec review` job. It takes no prompt and no output
@@ -217,11 +255,14 @@ pub fn native_review_job(req: NativeReviewRequest) -> AskJob {
         NativeTarget::Commit(sha) => args.extend(["--commit".into(), sha.clone()]),
         NativeTarget::Base(sha) => args.extend(["--base".into(), sha.clone()]),
     }
+    if req.inherit_sandbox {
+        drop_pairs(&mut args, &CODEX_READ_ONLY);
+    }
     let resolved = Resolved {
         model: req.model.clone(),
         effort: req.effort.clone(),
         profile: req.profile.clone(),
-        sandbox: ASK_SANDBOX.to_string(),
+        sandbox: sandbox_name(req.inherit_sandbox),
         cli_version: None,
     };
     // Codex may print the worktree path as given or resolved (on macOS,
@@ -332,7 +373,7 @@ pub fn ask_job(req: AskRequest) -> AskJob {
         model: req.model.clone(),
         effort: req.effort.clone(),
         profile: req.profile.clone(),
-        sandbox: ASK_SANDBOX.to_string(),
+        sandbox: sandbox_name(req.inherit_sandbox),
         cli_version: req.cli_version.clone(),
     };
     let shape = Shape::from_request(req.structured.as_ref());
@@ -361,6 +402,9 @@ pub fn ask_job(req: AskRequest) -> AskJob {
             }
             if !req.persist_session {
                 args.push("--no-session-persistence".to_string());
+            }
+            if req.inherit_sandbox {
+                drop_pairs(&mut args, &CLAUDE_READ_ONLY);
             }
             args.extend(req.extra_args.iter().cloned());
             AskJob {
@@ -416,6 +460,9 @@ pub fn ask_job(req: AskRequest) -> AskJob {
             if !req.persist_session {
                 let at = args.len() - tail;
                 args.insert(at, "--ephemeral".to_string());
+            }
+            if req.inherit_sandbox {
+                drop_pairs(&mut args, &CODEX_READ_ONLY);
             }
             let at = args.len() - tail;
             args.splice(at..at, req.extra_args.iter().cloned());
@@ -1173,6 +1220,7 @@ command = 'C:\tools\secondo.exe'
             resume: None,
             warnings: vec![],
             extra_args: vec![],
+            inherit_sandbox: false,
         };
         let claude = ask_job(base.clone()).spec.args.join(" ");
         assert!(claude.contains("--json-schema {"));
@@ -1190,5 +1238,52 @@ command = 'C:\tools\secondo.exe'
         assert!(joined.contains("--ephemeral"));
         assert_eq!(codex.last().map(String::as_str), Some("-"));
         assert!(dir.path().join("schema.json").is_file());
+    }
+
+    #[test]
+    fn inherit_drops_the_read_only_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = AskRequest {
+            backend: BackendKind::Claude,
+            program: PathBuf::from("claude"),
+            workspace: dir.path().to_path_buf(),
+            prompt: "p".into(),
+            model: None,
+            effort: None,
+            profile: None,
+            codex_home: Some(dir.path().join("codex-home")),
+            cli_version: None,
+            structured: None,
+            persist_session: true,
+            resume: None,
+            warnings: vec![],
+            extra_args: vec![],
+            inherit_sandbox: true,
+        };
+        let job = ask_job(base.clone());
+        let claude = job.spec.args.join(" ");
+        assert!(
+            !claude.contains("dontAsk") && !claude.contains("--allowedTools"),
+            "{claude}"
+        );
+        assert!(claude.contains("--strict-mcp-config"), "{claude}");
+        assert_eq!(job.resolved.sandbox, "inherit");
+
+        for resume in [None, Some("t-1".to_string())] {
+            let job = ask_job(AskRequest {
+                backend: BackendKind::Codex,
+                resume,
+                ..base.clone()
+            });
+            let codex = job.spec.args.join(" ");
+            assert!(!codex.contains("read-only"), "{codex}");
+            assert_eq!(job.resolved.sandbox, "inherit");
+        }
+        let job = ask_job(AskRequest {
+            inherit_sandbox: false,
+            ..base
+        });
+        assert!(job.spec.args.join(" ").contains("dontAsk"));
+        assert_eq!(job.resolved.sandbox, "read_only");
     }
 }

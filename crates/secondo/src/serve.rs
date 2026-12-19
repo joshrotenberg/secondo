@@ -151,6 +151,10 @@ pub struct AskInput {
     /// config sets `allow_extra_args = true`.
     #[serde(default)]
     pub extra_args: Option<Vec<String>>,
+    /// `read_only` (default). Ask always runs read-only in your working
+    /// tree; `inherit` is refused here.
+    #[serde(default)]
+    pub sandbox: Option<SandboxMode>,
     /// How long the call holds before returning a running job (0 to 600,
     /// default 120).
     #[serde(default)]
@@ -473,6 +477,7 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
     let workspace = resolve_workspace(requested_workspace.as_deref(), &app.default_workspace)?;
     let config = app.config(&workspace)?;
     let extra_args = check_extra_args(&config, input.extra_args)?;
+    let inherit_sandbox = check_sandbox(&config, input.sandbox, false)?;
     let host = ctx.client_info().map(|i| i.name);
     let (backend, program) = choose_backend(
         resume
@@ -509,6 +514,7 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
         structured: None,
         persist_session: true,
         extra_args,
+        inherit_sandbox,
     });
     let timeout = Duration::from_secs(
         input
@@ -534,6 +540,52 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
         progress_reporter(ctx),
     )
     .await
+}
+
+/// The `sandbox` argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    /// Read-only (the default for ask, review and challenge).
+    ReadOnly,
+    /// The CLI's own config decides. Only for jobs that run in a temporary
+    /// snapshot: review, and challenge of git changes.
+    Inherit,
+    /// Writes in the workspace: for `secondo_delegate`, not these verbs.
+    WorkspaceWrite,
+    /// No sandbox: for `secondo_delegate`, and only with
+    /// `allow_full_access = true` in the user config.
+    Full,
+}
+
+/// Whether a job inherits the CLI's sandbox, or why the requested sandbox
+/// is refused. `in_snapshot` is true when the backend runs in a temporary
+/// worktree rather than the caller's tree.
+pub(crate) fn check_sandbox(
+    config: &crate::config::Config,
+    requested: Option<SandboxMode>,
+    in_snapshot: bool,
+) -> Result<bool, ErrorInfo> {
+    let refuse = |m: String| Err(ErrorInfo::new(ErrorCode::InvalidArgument, m));
+    match requested.unwrap_or(SandboxMode::ReadOnly) {
+        SandboxMode::ReadOnly => Ok(false),
+        SandboxMode::Inherit if in_snapshot => Ok(true),
+        SandboxMode::Inherit => refuse(
+            "sandbox `inherit` is accepted only where the backend runs in a temporary snapshot \
+             (secondo_review, or secondo_challenge of git changes); this job would run in your \
+             working tree, so it stays read_only"
+                .to_string(),
+        ),
+        SandboxMode::Full if !config.allow_full_access() => refuse(
+            "sandbox `full` needs `allow_full_access = true` in the user config file, and is \
+             only for secondo_delegate"
+                .to_string(),
+        ),
+        SandboxMode::WorkspaceWrite | SandboxMode::Full => refuse(
+            "ask, review and challenge are read-only; write sandboxes are for secondo_delegate"
+                .to_string(),
+        ),
+    }
 }
 
 /// `extra_args` pass only when the user config allows them.
