@@ -206,12 +206,20 @@ fn continuation(
     }
     // Its result must still be in the repository: a pruned branch and a gc
     // take the commit away.
+    secondo_core::git::repo_root(&workspace)?;
     if secondo_core::git::resolve_commit(&workspace, &commit).is_none() {
-        let branch = format!("secondo/{id}");
+        let short = commit.get(..12).unwrap_or(&commit);
+        let why = if result["commit"].is_string() {
+            format!(
+                "its result (commit {short}) is no longer in the repository: its branch secondo/{id} was removed"
+            )
+        } else {
+            format!(
+                "it made no changes, and the commit it started from ({short}) is no longer in the repository"
+            )
+        };
         return Err(invalid(format!(
-            "job {id}'s result (commit {}) is no longer in the repository: its branch {branch} \
-             was removed. Start a fresh delegate job",
-            commit.get(..12).unwrap_or(&commit)
+            "job {id} cannot be continued: {why}. Start a fresh delegate job"
         ))
         .next_step(secondo_core::NextStep::tool(
             "secondo_delegate",
