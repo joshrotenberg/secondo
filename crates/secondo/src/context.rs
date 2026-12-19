@@ -201,6 +201,14 @@ pub(crate) fn resolve_continue(
 ) -> Result<Resume, ErrorInfo> {
     let id = continue_from.trim();
     let fresh = || NextStep::tool(tool, serde_json::json!({"continue_from": null}));
+    if id.is_empty() {
+        return Err(ErrorInfo::new(
+            ErrorCode::InvalidArgument,
+            "`continue_from` is empty: give a secondo job ID (j-...) or a backend session ID, \
+             or leave it out to start a new session",
+        )
+        .next_step(fresh()));
+    }
     if id.starts_with("j-") {
         let record = sup.record(id)?;
         if record.info.state == JobState::Running {
