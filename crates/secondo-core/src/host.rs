@@ -164,11 +164,15 @@ fn walk(
 }
 
 /// Whether `parent` started after `child`, so it cannot be its parent.
-/// False when either start time is unknown.
+/// False when either start time is unknown. Creation times are wall-clock,
+/// so a parent must be more than a second newer, which a small clock step
+/// back does not reach.
 #[cfg(windows)]
 fn started_after(parent: u32, child: u32) -> bool {
+    // FILETIME counts 100 ns intervals.
+    const SLACK: u64 = 10_000_000;
     let time = |pid| start_time(pid).and_then(|t| t.parse::<u64>().ok());
-    matches!((time(parent), time(child)), (Some(p), Some(c)) if p > c)
+    matches!((time(parent), time(child)), (Some(p), Some(c)) if p > c.saturating_add(SLACK))
 }
 
 /// Elsewhere a parent PID is the live parent (Unix reparents orphans).
