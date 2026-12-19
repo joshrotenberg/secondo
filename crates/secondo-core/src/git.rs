@@ -134,6 +134,7 @@ fn git(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String, Strin
     let output = Command::new("git")
         .arg("-c")
         .arg(format!("core.hooksPath={}", no_hooks_path()))
+        .args(["-c", "core.fsmonitor=false"])
         .args(args)
         .current_dir(dir)
         .envs(envs.iter().copied())
@@ -162,12 +163,10 @@ fn internal(message: String) -> ErrorInfo {
 }
 
 /// The caller's git data a job in linked worktree `worktree` must not
-/// change: every existing entry of the repository's common git directory
-/// (refs, `HEAD`, index, logs, info and so on) except `objects` and the
-/// worktree's own directory under `worktrees`. Empty when `worktree` is not
-/// a linked worktree. Only existing paths are listed: on Linux the sandbox
-/// creates a placeholder file at a denied path that does not exist, and an
-/// empty `MERGE_HEAD` or `packed-refs` would break the repository.
+/// change: the repository's whole common git directory, which holds the
+/// caller's refs, `HEAD`, index, config and every worktree's state, the
+/// job's own included. Empty when `worktree` is not a linked worktree. The
+/// directory exists, so the Linux sandbox creates no placeholder for it.
 pub fn protected_git_paths(worktree: &Path) -> Vec<PathBuf> {
     let Ok(out) = git(
         worktree,
@@ -188,21 +187,12 @@ pub fn protected_git_paths(worktree: &Path) -> Vec<PathBuf> {
     if common == own {
         return Vec::new();
     }
-    let entries = |dir: &Path| -> Vec<PathBuf> {
-        std::fs::read_dir(dir)
-            .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect())
-            .unwrap_or_default()
-    };
-    let mut out = Vec::new();
-    for path in entries(&common) {
-        match path.file_name().and_then(|n| n.to_str()) {
-            Some("objects") => {}
-            Some("worktrees") => out.extend(entries(&path).into_iter().filter(|p| *p != own)),
-            _ => out.push(path),
-        }
-    }
-    out.sort();
-    out
+    // The whole common dir: a write deny cannot be narrowed by an allow,
+    // and listing its entries misses files created later (packed-refs,
+    // FETCH_HEAD, a new ref directory). The backend then cannot stage or
+    // commit in the worktree either; secondo stages and commits the
+    // result itself.
+    vec![common]
 }
 
 /// The repository root of `workspace`.
@@ -517,6 +507,10 @@ pub struct DelegateStart {
     pub base: String,
     /// The worktree.
     pub worktree: PathBuf,
+    /// The worktree's git directory (`<common>/worktrees/<id>`), read when
+    /// the worktree was made. Collecting uses it instead of the worktree's
+    /// `.git` file, which the backend can rewrite.
+    pub git_dir: PathBuf,
     /// Whether `base` holds the caller's uncommitted changes.
     pub includes_uncommitted: bool,
 }
@@ -573,10 +567,21 @@ pub fn prepare_delegate(
         ),
     };
     add_worktree(&root, worktree, &commit)?;
+    let git_dir = git_line(
+        worktree,
+        &["rev-parse", "--path-format=absolute", "--git-dir"],
+        &[],
+    )
+    .map(PathBuf::from)
+    .map_err(|e| {
+        remove_worktree(&root, worktree);
+        internal(format!("could not read the worktree's git directory: {e}"))
+    })?;
     Ok(DelegateStart {
         repo_root: root,
         base: commit,
         worktree: worktree.to_path_buf(),
+        git_dir,
         includes_uncommitted,
     })
 }
@@ -594,6 +599,45 @@ pub struct DelegateChanges {
     pub stat: String,
     /// Size of the diff file.
     pub diff_bytes: u64,
+    /// `.git` entries the run left below the worktree root, removed before
+    /// collecting, relative to the worktree.
+    pub removed_git_entries: Vec<String>,
+}
+
+/// Remove every `.git` file or directory below `wt` except its own. A run
+/// cannot make a real submodule (the common git directory is denied to
+/// it), and git started by secondo outside the sandbox would read a
+/// planted one's config, which can run commands (filters). Symlinks are not
+/// followed.
+fn remove_nested_git(wt: &Path) -> Vec<String> {
+    fn walk(dir: &Path, wt: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if entry.file_name() == ".git" && dir != wt {
+                let removed = if meta.is_dir() {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+                if removed.is_ok() {
+                    let rel = path.strip_prefix(wt).unwrap_or(&path);
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            } else if meta.is_dir() && !(dir == wt && entry.file_name() == ".git") {
+                walk(&path, wt, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(wt, wt, &mut out);
+    out.sort();
+    out
 }
 
 /// After a delegate run: commit everything left in the worktree, point
@@ -605,14 +649,36 @@ pub fn collect_delegate(
     message: &str,
     diff_path: &Path,
 ) -> Result<DelegateChanges, ErrorInfo> {
+    // The backend could rewrite the worktree's `.git` file to point at a
+    // repository whose config runs commands (fsmonitor, filters), so the
+    // worktree commands name the git directory recorded at the start, and
+    // the rest run in the caller's repository.
     let wt = &start.worktree;
+    let (git_dir, work_tree) = (
+        start.git_dir.to_string_lossy().into_owned(),
+        wt.to_string_lossy().into_owned(),
+    );
+    let in_wt = |extra: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
+        let mut envs = vec![
+            ("GIT_DIR", git_dir.clone()),
+            ("GIT_WORK_TREE", work_tree.clone()),
+        ];
+        envs.extend(extra.iter().map(|(k, v)| (*k, v.to_string())));
+        envs
+    };
+    let run_wt = |args: &[&str], extra: &[(&'static str, &str)]| {
+        let envs = in_wt(extra);
+        let envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        git(wt, args, &envs)
+    };
+    let root = &start.repo_root;
     let fail = |what: &str, e: String| internal(format!("{what}: {e}"));
-    git(wt, &["add", "-A"], &[]).map_err(|e| fail("git add failed", e))?;
-    let staged = git(wt, &["diff", "--cached", "--name-only"], &[])
+    let removed_git_entries = remove_nested_git(wt);
+    run_wt(&["add", "-A"], &[]).map_err(|e| fail("git add failed", e))?;
+    let staged = run_wt(&["diff", "--cached", "--name-only"], &[])
         .map_err(|e| fail("git diff --cached failed", e))?;
     if !staged.trim().is_empty() {
-        git(
-            wt,
+        run_wt(
             &[
                 "-c",
                 "commit.gpgsign=false",
@@ -626,9 +692,10 @@ pub fn collect_delegate(
         )
         .map_err(|e| fail("git commit failed", e))?;
     }
-    let head = git_line(wt, &["rev-parse", "HEAD"], &[]).map_err(|e| fail("git rev-parse", e))?;
+    let head = run_wt(&["rev-parse", "HEAD"], &[]).map_err(|e| fail("git rev-parse", e))?;
+    let head = head.trim().to_string();
     let names = git(
-        wt,
+        root,
         &[
             "diff",
             "--name-only",
@@ -647,19 +714,23 @@ pub fn collect_delegate(
         .collect();
     if changed_files.is_empty() {
         let _ = std::fs::write(diff_path, "");
-        return Ok(DelegateChanges::default());
+        return Ok(DelegateChanges {
+            removed_git_entries,
+            ..DelegateChanges::default()
+        });
     }
-    git(&start.repo_root, &["branch", "-f", branch, &head], &[])
+    git(root, &["branch", "-f", branch, &head], &[])
         .map_err(|e| fail("could not create the branch", e))?;
-    let stat = git_line(wt, &["diff", "--shortstat", &start.base, &head], &[])
+    let stat = git_line(root, &["diff", "--shortstat", &start.base, &head], &[])
         .map_err(|e| fail("git diff --shortstat failed", e))?;
-    let diff_bytes = write_diff(wt, &start.base, &head, diff_path, true)?;
+    let diff_bytes = write_diff(root, &start.base, &head, diff_path, true)?;
     Ok(DelegateChanges {
         branch: Some(branch.to_string()),
         head: Some(head),
         changed_files,
         stat,
         diff_bytes,
+        removed_git_entries,
     })
 }
 
@@ -734,8 +805,95 @@ mod tests {
         assert!(status.success() && log.exists());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn protected_git_paths_cover_the_callers_git_but_not_the_job() {
+    fn collect_ignores_a_rewritten_worktree_gitlink() {
+        let repo = repo();
+        let (s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, true, &job, &wt).unwrap();
+        // The backend points the worktree at a repository it controls,
+        // whose config runs a command on `git add`.
+        let evil = s.path().join("evil");
+        run(s.path(), &["init", "-q", &evil.to_string_lossy()]);
+        let marker = s.path().join("ran");
+        std::fs::write(
+            evil.join(".git").join("config"),
+            format!(
+                "[filter \"f\"]\n\tclean = sh -c 'touch {}; cat'\n[core]\n\tfsmonitor = sh -c 'touch {}'\n",
+                marker.display(),
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(wt.join(".gitattributes"), "* filter=f\n").unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", evil.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+
+        let changes =
+            collect_delegate(&start, "secondo/j-link", "m", &job.join("diff.patch")).unwrap();
+        assert!(!marker.exists(), "a command from the rewritten gitdir ran");
+        assert!(
+            changes.changed_files.contains(&"b.txt".to_string()),
+            "{changes:?}"
+        );
+        // The branch is in the caller's repository.
+        run(repo.path(), &["rev-parse", "--verify", "secondo/j-link"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_removes_a_planted_submodule_repository() {
+        let repo = repo();
+        // The base has a submodule entry; the worktree gets an empty dir.
+        let head = git_line(repo.path(), &["rev-parse", "HEAD"], &[]).unwrap();
+        run(
+            repo.path(),
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},sub"),
+            ],
+        );
+        run(repo.path(), &["commit", "-q", "-m", "sub"]);
+        let (s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+
+        // The backend makes `sub` a repository whose config runs a command
+        // when git refreshes its index.
+        let marker = s.path().join("ran");
+        let sub = wt.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        run(&sub, &["init", "-q"]);
+        std::fs::write(sub.join("f"), "f\n").unwrap();
+        std::fs::write(sub.join(".gitattributes"), "f filter=x\n").unwrap();
+        run(&sub, &["add", "f", ".gitattributes"]);
+        std::fs::write(
+            sub.join(".git").join("config"),
+            format!(
+                "[filter \"x\"]\n\tclean = sh -c 'touch {}; cat'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        // Make the index entry stale so status rereads the file.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(sub.join("f"), "f\n").unwrap();
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+
+        let changes =
+            collect_delegate(&start, "secondo/j-sub", "m", &job.join("diff.patch")).unwrap();
+        assert!(!marker.exists(), "a command from the planted submodule ran");
+        assert_eq!(changes.removed_git_entries, vec!["sub/.git"]);
+        assert!(!sub.join(".git").exists());
+    }
+
+    #[test]
+    fn protected_git_paths_cover_the_whole_common_dir() {
         let repo = repo();
         assert!(
             protected_git_paths(repo.path()).is_empty(),
@@ -743,54 +901,10 @@ mod tests {
         );
         let (_s, job, wt) = scratch();
         prepare_delegate(repo.path(), None, true, &job, &wt).unwrap();
-        // Another worktree of the caller's.
-        let other = tempfile::tempdir().unwrap();
-        run(
-            repo.path(),
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "--detach",
-                &other.path().join("o").to_string_lossy(),
-            ],
-        );
         let paths = protected_git_paths(&wt);
         let common = std::fs::canonicalize(repo.path().join(".git")).unwrap();
-        let names: Vec<String> = paths
-            .iter()
-            .map(|p| {
-                std::fs::canonicalize(p)
-                    .unwrap()
-                    .strip_prefix(&common)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/")
-            })
-            .collect();
-        for name in ["HEAD", "index", "refs", "info"] {
-            assert!(names.contains(&name.to_string()), "{name}: {names:?}");
-        }
-        assert!(!names.iter().any(|n| n == "objects"), "{names:?}");
-        let own = std::fs::canonicalize(
-            git_line(
-                &wt,
-                &["rev-parse", "--path-format=absolute", "--git-dir"],
-                &[],
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert!(
-            !paths
-                .iter()
-                .any(|p| std::fs::canonicalize(p).unwrap() == own),
-            "the job's own gitdir stays writable: {names:?}"
-        );
-        assert!(
-            names.iter().any(|n| n.starts_with("worktrees/")),
-            "other worktrees are protected: {names:?}"
-        );
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        assert_eq!(std::fs::canonicalize(&paths[0]).unwrap(), common);
     }
 
     #[test]
