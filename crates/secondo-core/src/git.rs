@@ -846,44 +846,53 @@ fn link_path(link: &str, target: &str) -> Option<Vec<String>> {
     Some(visited)
 }
 
-/// The paths, lowercased, whose replacement by a link would change where the
-/// link at `link` with `target` resolves: every named component that a
-/// later `..` climbs back out of, following `links` (lowercased path to
-/// target) through chains. A link `d -> a/b/../..` resolves to the root only
-/// while `a/b` is a directory; turned into `a/b -> .`, it points above the
-/// root.
+/// The paths, lowercased, that resolving the link at `link` with `target`
+/// visits, following `links` (lowercased path to the targets of the base
+/// links with that name) through chains. A new link at any of them would
+/// change where this link resolves: `d -> a/b/../..` points above the root
+/// once `a/b -> .` exists, and `docs -> X/kept/bin` reaches `kept -> /usr`
+/// once `X -> .` exists.
 fn redirectable(
     link: &str,
     target: &str,
-    links: &std::collections::HashMap<String, String>,
+    links: &std::collections::HashMap<String, Vec<String>>,
 ) -> Vec<String> {
+    type State = (Vec<String>, std::collections::VecDeque<String>, usize);
     let mut parts: Vec<String> = link.split('/').map(str::to_string).collect();
     parts.pop();
-    let mut queue: std::collections::VecDeque<String> =
-        target.split('/').map(str::to_string).collect();
-    let (mut out, mut pending) = (Vec::new(), Vec::new());
-    let mut hops = 0;
-    while let Some(part) = queue.pop_front() {
-        match part.as_str() {
-            "" | "." => {}
-            ".." => {
-                out.append(&mut pending);
-                if parts.pop().is_none() {
-                    break;
-                }
+    let mut stack: Vec<State> = vec![(parts, target.split('/').map(str::to_string).collect(), 0)];
+    let mut out = Vec::new();
+    let mut steps = 0;
+    while let Some((mut parts, mut queue, hops)) = stack.pop() {
+        while let Some(part) = queue.pop_front() {
+            steps += 1;
+            if steps > 4096 {
+                return out;
             }
-            _ => {
-                parts.push(part);
-                let path = parts.join("/").to_lowercase();
-                pending.push(path.clone());
-                if let Some(next) = links.get(&path) {
-                    hops += 1;
-                    if hops > 64 || next.starts_with('/') {
+            match part.as_str() {
+                "" | "." => {}
+                ".." => {
+                    if parts.pop().is_none() {
                         break;
                     }
-                    parts.pop();
-                    for comp in next.split('/').rev() {
-                        queue.push_front(comp.to_string());
+                }
+                _ => {
+                    parts.push(part);
+                    let path = parts.join("/").to_lowercase();
+                    out.push(path.clone());
+                    if let Some(next) = links.get(&path) {
+                        // Follow every base link with this name; a name that
+                        // differs only in case may resolve to either.
+                        parts.pop();
+                        if hops < 64 {
+                            for t in next.iter().filter(|t| !t.starts_with('/')) {
+                                let mut q: std::collections::VecDeque<String> =
+                                    t.split('/').map(str::to_string).collect();
+                                q.extend(queue.iter().cloned());
+                                stack.push((parts.clone(), q, hops + 1));
+                            }
+                        }
+                        break;
                     }
                 }
             }
@@ -907,10 +916,10 @@ type RunRaw<'a> = &'a dyn Fn(&[&str], Option<&[u8]>) -> Result<Vec<u8>, String>;
 /// without case, as macOS and Windows resolve paths), or one in the
 /// caller's tree at `caller`, which holds ignored links the run never saw.
 /// A new link is also refused where it could redirect another link: where
-/// the base has a directory or a link, where the caller's tree has a
-/// directory or a link (the caller's ignored links may pass through it), or
-/// at a path that a base link's target climbs out of with `..`, following
-/// chains of base links.
+/// the base or the caller's tree has any entry (the caller's ignored links
+/// may pass through it), or at a path that resolving a base link visits,
+/// following chains of base links. What remains open is an ignored link in
+/// the caller's tree that passes through a path that exists nowhere.
 /// Read from the index, not the filesystem, so a link the run made hard to
 /// delete, or a placeholder file standing in for a link where
 /// `core.symlinks` is off, is judged as git will commit it. A path or
@@ -958,14 +967,14 @@ fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<Vec<Uns
         let path = String::from_utf8_lossy(&entry[tab + 1..]).into_owned();
         let mut cols = meta.split(' ');
         let (mode, oid) = (cols.next().unwrap_or(""), cols.nth(1).unwrap_or(""));
-        if mode == "040000" || mode == "120000" {
-            occupied.insert(path.to_lowercase());
-        }
+        occupied.insert(path.to_lowercase());
         if mode == "120000" {
             base_links.push((path, oid.to_string()));
         }
     }
-    let mut links = std::collections::HashMap::new();
+    let mut links: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut targets = Vec::new();
     if !base_links.is_empty() {
         let input: String = base_links
             .iter()
@@ -987,23 +996,24 @@ fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<Vec<Uns
             let body = rest
                 .get(nl + 1..nl + 1 + size)
                 .ok_or("short cat-file output")?;
-            links.insert(
-                path.to_lowercase(),
-                String::from_utf8_lossy(body).into_owned(),
-            );
+            let target = String::from_utf8_lossy(body).into_owned();
+            links
+                .entry(path.to_lowercase())
+                .or_default()
+                .push(target.clone());
+            targets.push((path.clone(), target));
             rest = rest.get(nl + 2 + size..).unwrap_or_default();
         }
     }
     let mut sensitive = std::collections::HashSet::new();
-    for (path, _) in &base_links {
-        sensitive.extend(redirectable(path, &links[&path.to_lowercase()], &links));
+    for (path, target) in &targets {
+        sensitive.extend(redirectable(path, target, &links));
     }
     let redirects = |p: &str| {
         let lower = p.to_lowercase();
         occupied.contains(&lower)
             || sensitive.contains(&lower)
-            || std::fs::symlink_metadata(caller.join(p))
-                .is_ok_and(|m| m.is_dir() || m.file_type().is_symlink())
+            || std::fs::symlink_metadata(caller.join(p)).is_ok()
     };
     let through_link = |p: &str| {
         index_links.contains(&p.to_lowercase())
@@ -1969,6 +1979,8 @@ mod tests {
             ("e/..", "d"),
             ("g2", "h"),
             ("h/..", "k"),
+            ("/usr", "kept"),
+            ("Y/kept/bin", "docs"),
         ] {
             symlink(target, repo.path().join(link)).unwrap();
         }
@@ -1979,14 +1991,16 @@ mod tests {
         symlink("e/..", repo.path().join("cache")).unwrap();
         let (_s, job, wt) = scratch();
         let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
-        // Retarget the tracked f, and make the dangling g2 a link.
+        // Retarget the tracked f, make the dangling g2 a link, and give
+        // docs -> Y/kept/bin (no ..) a Y that leads to kept -> /usr.
         std::fs::remove_file(wt.join("f")).unwrap();
         symlink(".", wt.join("f")).unwrap();
         symlink(".", wt.join("g2")).unwrap();
+        symlink(".", wt.join("Y")).unwrap();
 
         let changes =
             collect_delegate(&start, "secondo/j-chain", "m", &job.join("diff.patch")).unwrap();
-        assert_eq!(changes.removed_symlinks, vec!["f", "g2"]);
+        assert_eq!(changes.removed_symlinks, vec!["Y", "f", "g2"]);
         assert!(
             changes.changed_files.is_empty(),
             "{:?}",
@@ -1995,22 +2009,33 @@ mod tests {
     }
 
     #[test]
-    fn redirectable_paths_are_the_ones_a_later_dot_dot_climbs_out_of() {
+    fn redirectable_paths_are_the_ones_resolving_a_link_visits() {
         let none = std::collections::HashMap::new();
         assert_eq!(
             super::redirectable("d", "a/b/../..", &none),
             vec!["a", "a/b"]
         );
-        assert_eq!(super::redirectable("s/d", "A/../c", &none), vec!["s/a"]);
-        assert!(super::redirectable("d", "a/b", &none).is_empty());
+        assert_eq!(
+            super::redirectable("s/d", "A/../c", &none),
+            vec!["s/a", "s/c"]
+        );
+        assert_eq!(
+            super::redirectable("d", "X/kept/bin", &none),
+            vec!["x", "x/kept", "x/kept/bin"]
+        );
         assert!(super::redirectable("d", "../a", &none).is_empty());
         // Through a chain e -> g, d -> e/..: both e and g matter.
         let links = std::collections::HashMap::from([
-            ("e".to_string(), "g".to_string()),
-            ("loop".to_string(), "loop".to_string()),
+            ("e".to_string(), vec!["g".to_string()]),
+            ("loop".to_string(), vec!["loop".to_string()]),
+            ("c".to_string(), vec!["p".to_string(), "q".to_string()]),
         ]);
         assert_eq!(super::redirectable("d", "e/..", &links), vec!["e", "g"]);
         assert!(super::redirectable("d", "loop/..", &links).len() <= 66);
+        // Both of two links that differ only in case are followed.
+        let mut both = super::redirectable("d", "c", &links);
+        both.sort();
+        assert_eq!(both, vec!["c", "p", "q"]);
     }
 
     #[test]
