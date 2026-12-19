@@ -33,7 +33,15 @@ cargo test
 | `crates/secondo-core/` | Job supervisor, state database, git targets and worktrees, result envelope |
 | `crates/secondo-backends/` | Backend trait; Claude Code and Codex adapters |
 | `crates/secondo-hooks/` | Host hook event types, delivery rules, gate and plan-review logic |
+| `docs/adr/` | Architecture decision records, managed with `adrs` |
 | `docs/` | Internal notes, not published |
+
+## Decisions
+
+Significant decisions are ADRs in `docs/adr/`, managed with the `adrs` tool
+(`adrs new --no-edit`, `adrs list`, `adrs doctor`). Search them before
+changing architecture. New ADRs start as `proposed`; only Josh marks one
+`accepted`. A changed decision gets a new ADR that supersedes the old one.
 
 ## Invariants
 
