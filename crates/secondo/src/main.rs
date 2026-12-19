@@ -1,5 +1,6 @@
 //! The `secondo` binary: `serve`, `hook`, `doctor` and the CLI verbs.
 
+mod context;
 mod doctor;
 mod fake;
 mod review;

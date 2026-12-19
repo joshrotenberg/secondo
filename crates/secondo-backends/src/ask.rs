@@ -39,6 +39,11 @@ pub struct AskRequest {
     pub structured: Option<Structured>,
     /// Keep the backend session so it can be resumed. Off for reviews.
     pub persist_session: bool,
+    /// Resume this backend session (Claude Code session ID or Codex thread
+    /// ID) instead of starting a new one.
+    pub resume: Option<String>,
+    /// Warnings to return with the result.
+    pub warnings: Vec<String>,
 }
 
 /// Structured output settings for review and challenge.
@@ -229,7 +234,7 @@ pub fn native_review_job(req: NativeReviewRequest) -> AskJob {
             cwd: req.worktree,
             stdin: None,
         },
-        parser: Box::new(CodexParser::new(warnings, shape)),
+        parser: Box::new(NoSession(Box::new(CodexParser::new(warnings, shape)))),
         resolved,
     }
 }
@@ -246,6 +251,35 @@ fn toml_string(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// Forwards to a parser but reports no session: for runs whose session the
+/// CLI does not keep (`--no-session-persistence`, `--ephemeral`), so a job
+/// never offers a resume that cannot work.
+struct NoSession(Box<dyn OutputParser>);
+
+impl OutputParser for NoSession {
+    fn line(&mut self, line: &str) -> Option<String> {
+        self.0.line(line)
+    }
+
+    fn session(&self) -> Option<secondo_core::SessionInfo> {
+        None
+    }
+
+    fn finish(self: Box<Self>, exit: &Exit) -> Parsed {
+        let mut parsed = self.0.finish(exit);
+        parsed.session = None;
+        parsed
+    }
+}
+
+fn keep_session_if(persist: bool, parser: Box<dyn OutputParser>) -> Box<dyn OutputParser> {
+    if persist {
+        parser
+    } else {
+        Box::new(NoSession(parser))
+    }
 }
 
 /// JSON from a final message, allowing a fenced code block around it.
@@ -281,15 +315,23 @@ pub fn ask_job(req: AskRequest) -> AskJob {
         cli_version: req.cli_version.clone(),
     };
     let shape = Shape::from_request(req.structured.as_ref());
-    let mut warnings = Vec::new();
+    let mut warnings = req.warnings.clone();
     match req.backend {
         BackendKind::Claude => {
-            let session_id = uuid::Uuid::new_v4().to_string();
+            let session_id = req
+                .resume
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             if req.profile.is_some() {
                 warnings.push("Claude Code has no profiles; `profile` was ignored".to_string());
             }
             let mut args =
                 claude_ask_args(&session_id, req.model.as_deref(), req.effort.as_deref());
+            if req.resume.is_some()
+                && let Some(flag) = args.iter_mut().find(|a| *a == "--session-id")
+            {
+                *flag = "--resume".to_string();
+            }
             if let Some(s) = &req.structured {
                 args.extend(["--json-schema".to_string(), s.schema.to_string()]);
                 if let Some(dir) = &s.read_dir {
@@ -307,24 +349,38 @@ pub fn ask_job(req: AskRequest) -> AskJob {
                     cwd: req.workspace.clone(),
                     stdin: Some(req.prompt),
                 },
-                parser: Box::new(ClaudeParser::new(Some(session_id), warnings, shape)),
+                parser: keep_session_if(
+                    req.persist_session,
+                    Box::new(ClaudeParser::new(Some(session_id), warnings, shape)),
+                ),
                 resolved,
             }
         }
         BackendKind::Codex => {
             let secondo_entries = codex_secondo_entries(req.codex_home.as_deref());
-            let mut args = codex_ask_args(
-                &req.workspace,
-                req.model.as_deref(),
-                req.effort.as_deref(),
-                req.profile.as_deref(),
-                &secondo_entries,
-            );
+            let mut args = match &req.resume {
+                Some(id) => codex_resume_args(
+                    id,
+                    req.model.as_deref(),
+                    req.effort.as_deref(),
+                    req.profile.as_deref(),
+                    &secondo_entries,
+                ),
+                None => codex_ask_args(
+                    &req.workspace,
+                    req.model.as_deref(),
+                    req.effort.as_deref(),
+                    req.profile.as_deref(),
+                    &secondo_entries,
+                ),
+            };
+            // Options go before the trailing `-` (and, when resuming, before
+            // the thread ID).
+            let tail = if req.resume.is_some() { 2 } else { 1 };
             if let Some(s) = &req.structured {
                 match std::fs::write(&s.schema_file, s.schema.to_string()) {
                     Ok(()) => {
-                        // Before the trailing `-` that reads the prompt.
-                        let at = args.len() - 1;
+                        let at = args.len() - tail;
                         args.splice(
                             at..at,
                             ["--output-schema".to_string(), s.schema_file.display().to_string()],
@@ -336,7 +392,7 @@ pub fn ask_job(req: AskRequest) -> AskJob {
                 }
             }
             if !req.persist_session {
-                let at = args.len() - 1;
+                let at = args.len() - tail;
                 args.insert(at, "--ephemeral".to_string());
             }
             AskJob {
@@ -351,7 +407,10 @@ pub fn ask_job(req: AskRequest) -> AskJob {
                     cwd: req.workspace.clone(),
                     stdin: Some(req.prompt),
                 },
-                parser: Box::new(CodexParser::new(warnings, shape)),
+                parser: keep_session_if(
+                    req.persist_session,
+                    Box::new(CodexParser::new(warnings, shape)),
+                ),
                 resolved,
             }
         }
@@ -426,6 +485,43 @@ pub(crate) fn codex_ask_args(
     args
 }
 
+/// `codex exec resume`, which takes no `-C`, `-s` or `-p`: the process cwd
+/// is the workspace, and sandbox, profile and effort go through `-c`.
+pub(crate) fn codex_resume_args(
+    thread_id: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    profile: Option<&str>,
+    secondo_entries: &[String],
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "exec".into(),
+        "resume".into(),
+        "--json".into(),
+        "--skip-git-repo-check".into(),
+        "-c".into(),
+        r#"sandbox_mode="read-only""#.into(),
+    ];
+    if let Some(model) = model {
+        args.extend(["-m".into(), model.into()]);
+    }
+    if let Some(profile) = profile {
+        args.extend(["-c".into(), format!("profile={}", toml_string(profile))]);
+    }
+    if let Some(effort) = effort {
+        args.extend([
+            "-c".into(),
+            format!("model_reasoning_effort={}", toml_string(effort)),
+        ]);
+    }
+    for name in secondo_entries {
+        args.extend(["-c".into(), format!("mcp_servers.{name}.enabled=false")]);
+    }
+    args.push(thread_id.into());
+    args.push("-".into());
+    args
+}
+
 /// Names of MCP entries in Codex's `config.toml` that run secondo. Codex
 /// rejects `-c mcp_servers.<name>.enabled=false` for a name that is not
 /// configured, so only entries that exist are turned off.
@@ -474,6 +570,26 @@ fn runs_secondo(command: &str) -> bool {
 
 fn ask_result(answer: String) -> Value {
     json!({ "answer": answer, "references": [] })
+}
+
+/// What each CLI prints for a session it does not have.
+const SESSION_NOT_FOUND: [&str; 2] = [
+    // Claude Code 2.1.353
+    "No conversation found with session ID",
+    // codex-cli 0.177.4
+    "no rollout found for thread id",
+];
+
+/// Turn a failure that says the resumed session does not exist into
+/// `session_not_found`.
+fn mark_session_not_found(parsed: &mut Parsed, exit: &Exit) {
+    if let Some(error) = parsed.error.as_mut() {
+        let says = |text: &str| SESSION_NOT_FOUND.iter().any(|m| text.contains(m));
+        if says(&exit.stderr_tail) || says(&error.message) {
+            error.code = ErrorCode::SessionNotFound;
+            error.retryable = false;
+        }
+    }
 }
 
 fn backend_failed(exit: &Exit, what: &str) -> ErrorInfo {
@@ -637,9 +753,12 @@ impl OutputParser for ClaudeParser {
             }
             None => {
                 if let Some(text) = self.last_text {
-                    parsed.result = Some(ask_result(text));
+                    let (result, raw, warnings) = self.shape.result(text, None);
+                    parsed.result = result;
+                    parsed.raw = raw;
+                    parsed.warnings.extend(warnings);
                     parsed.warnings.push(
-                        "Claude Code ended without a result event; the last message is returned"
+                        "Claude Code ended without a result event; the last message is used"
                             .to_string(),
                     );
                 }
@@ -655,6 +774,7 @@ impl OutputParser for ClaudeParser {
         if parsed.error.is_none() && exit.stopped.is_none() && exit.code.is_some_and(|c| c != 0) {
             parsed.error = Some(backend_failed(exit, "claude"));
         }
+        mark_session_not_found(&mut parsed, exit);
         parsed
     }
 }
@@ -793,6 +913,7 @@ impl OutputParser for CodexParser {
                 parsed.error = Some(backend_failed(exit, "codex"));
             }
         }
+        mark_session_not_found(&mut parsed, exit);
         parsed
     }
 }
@@ -1009,6 +1130,8 @@ command = 'C:\tools\secondo.exe'
             cli_version: None,
             structured: Some(structured),
             persist_session: false,
+            resume: None,
+            warnings: vec![],
         };
         let claude = ask_job(base.clone()).spec.args.join(" ");
         assert!(claude.contains("--json-schema {"));
