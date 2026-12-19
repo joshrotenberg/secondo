@@ -2371,6 +2371,51 @@ async fn cleanup_removes_leftover_worktrees_and_expired_branches() {
 }
 
 #[tokio::test]
+async fn cleanup_prunes_a_branch_after_its_linked_worktree_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let linked = dir.path().join("linked");
+    git(
+        &work,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=changed\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "t", "workspace": linked}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    let branch = format!("secondo/{id}");
+    let recorded = envelope["result"]["repository"].as_str().unwrap();
+    assert_eq!(
+        std::fs::canonicalize(recorded).unwrap(),
+        std::fs::canonicalize(work.join(".git")).unwrap()
+    );
+    server.close().await;
+    git(
+        &work,
+        &["worktree", "remove", "-f", linked.to_str().unwrap()],
+    );
+
+    let state = dir.path().join("state");
+    let sup = secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state)).unwrap();
+    let report = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
+    assert_eq!(report.branches_deleted, 1, "{report:?}");
+    assert!(git(&work, &["branch", "--list", &branch]).trim().is_empty());
+}
+
+#[tokio::test]
 async fn delegate_copies_ignored_paths_into_the_worktree() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
