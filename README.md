@@ -4,8 +4,8 @@ Ask another coding agent to review your changes, challenge a plan, or take on
 a task, from Claude Code, Codex or any MCP client.
 
 > Status: in development. `secondo serve`, `secondo doctor`, `secondo_backends`,
-> `secondo_ask` and the job tools work; review and challenge do not exist yet.
-> This README
+> `secondo_ask`, `secondo_review`, `secondo_challenge` and the job tools work;
+> delegate does not exist yet. This README
 > describes the v0.1 target and is written first, so the code can be built to
 > it. The tool table says what works today.
 
@@ -80,8 +80,9 @@ default_tools_approval_mode = "approve"
 ```
 
 Then ask your agent for a second opinion, for example "ask Codex whether this
-retry loop can spin forever". It calls `secondo_ask`. Once review lands,
-"ask Codex to review my uncommitted changes" calls `secondo_review`.
+retry loop can spin forever". It calls `secondo_ask`. "Ask Codex to review my
+uncommitted changes" calls `secondo_review`, and "have Claude poke holes in
+this plan" calls `secondo_challenge`.
 
 Without a `backend` argument, secondo picks the provider that is not the host:
 Codex from Claude Code, Claude Code from Codex. A call holds for up to
@@ -90,12 +91,23 @@ names it, and `secondo_job_result` collects it later. Every job runs in its
 own process group (a Job Object on Windows), and cancel, timeout, an inactivity
 watchdog and server exit kill the whole tree.
 
+A review reads a snapshot, not the live tree. Secondo records the changes as a
+commit built from a copy of the index (untracked files included, your index and
+tree untouched), checks it out in a detached worktree under the state
+directory, and removes the worktree when the job ends. The diff goes to a file
+in the job directory; past `max_diff_bytes` (default 1 MiB) it is cut and
+`coverage.truncated` is set. Binary files, symlinks and submodules are listed
+in `coverage.files_skipped` with the reason. Both backends return the same
+findings schema: `verdict`, `summary`, and findings with `severity`
+(`critical`, `high`, `medium`, `low`), `confidence`, `file`, lines, `body` and
+`recommendation`, each with an `id` and a `fingerprint` that secondo adds.
+
 | Tool | Does |
 |---|---|
 | `secondo_backends` | Lists installed backends, versions and sign-in state. Free. Works today |
 | `secondo_ask` | Read-only question or second opinion. Works today |
-| `secondo_review` | Reviews the working tree, staged changes, a branch or a commit |
-| `secondo_challenge` | Argues against a plan, a decision, files or a diff |
+| `secondo_review` | Reviews the working tree, staged changes, a branch or a commit. Returns findings and coverage. Works today |
+| `secondo_challenge` | Argues against a plan, a decision, files or a diff. Returns a verdict, findings and the assumptions tested. Works today |
 | `secondo_delegate` | Does a task in a temporary worktree and returns a diff. Comes in v0.1.x |
 | `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free. Work today |
 

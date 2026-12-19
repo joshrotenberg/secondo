@@ -78,8 +78,14 @@ pub struct Parsed {
     pub error: Option<ErrorInfo>,
 }
 
+/// Runs once when a job ends, or when it fails to start.
+pub type OnFinish = Box<dyn FnOnce() + Send + 'static>;
+
 /// A job to start.
 pub struct JobRequest {
+    /// The job ID, from [`Supervisor::new_job_id`] when the caller needs the
+    /// job directory before the job starts. `None` picks one.
+    pub id: Option<String>,
     /// The verb.
     pub kind: String,
     /// The backend name.
@@ -94,6 +100,8 @@ pub struct JobRequest {
     pub timeout: Duration,
     /// The parser for its output.
     pub parser: Box<dyn OutputParser>,
+    /// Cleanup after the job, such as removing its worktree.
+    pub on_finish: Option<OnFinish>,
 }
 
 /// Supervisor settings.
@@ -127,6 +135,7 @@ struct Handle {
 
 /// Owns this server's jobs.
 pub struct Supervisor {
+    state_dir: PathBuf,
     db: Arc<Db>,
     server_id: String,
     jobs_dir: PathBuf,
@@ -148,6 +157,7 @@ impl Supervisor {
         db.register_server(&server_id, std::process::id(), now)?;
         db.fail_orphans(now, orphan_envelope)?;
         Ok(Arc::new(Supervisor {
+            state_dir: config.state_dir.clone(),
             db,
             server_id,
             jobs_dir,
@@ -155,6 +165,28 @@ impl Supervisor {
             idle_timeout: config.idle_timeout,
             running: Mutex::new(HashMap::new()),
         }))
+    }
+
+    /// A fresh job ID, for a caller that prepares files before starting.
+    pub fn new_job_id(&self) -> String {
+        format!("j-{}", short_id())
+    }
+
+    /// The directory for a job's files. It exists once this returns.
+    pub fn job_dir(&self, id: &str) -> Result<PathBuf, ErrorInfo> {
+        let dir = self.jobs_dir.join(id);
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            ErrorInfo::new(
+                ErrorCode::Internal,
+                format!("could not create {}: {e}", dir.display()),
+            )
+        })?;
+        Ok(dir)
+    }
+
+    /// Where a job's worktree goes.
+    pub fn worktree_dir(&self, id: &str) -> PathBuf {
+        self.state_dir.join("worktrees").join(id)
     }
 
     /// Send heartbeats until the supervisor is dropped.
@@ -173,8 +205,22 @@ impl Supervisor {
 
     /// Start a job. Fails with `concurrency_limit` when `max_jobs` jobs are
     /// already running across every server.
-    pub fn start(self: &Arc<Self>, req: JobRequest) -> Result<JobInfo, ErrorInfo> {
-        let id = format!("j-{}", short_id());
+    pub fn start(self: &Arc<Self>, mut req: JobRequest) -> Result<JobInfo, ErrorInfo> {
+        let on_finish = req.on_finish.take();
+        self.start_inner(req, on_finish)
+    }
+
+    fn start_inner(
+        self: &Arc<Self>,
+        req: JobRequest,
+        mut on_finish: Option<OnFinish>,
+    ) -> Result<JobInfo, ErrorInfo> {
+        let cleanup = |on_finish: &mut Option<OnFinish>| {
+            if let Some(f) = on_finish.take() {
+                f();
+            }
+        };
+        let id = req.id.clone().unwrap_or_else(|| self.new_job_id());
         let info = JobInfo {
             id: id.clone(),
             kind: req.kind.clone(),
@@ -189,8 +235,16 @@ impl Supervisor {
         let inserted = self
             .db
             .insert_job_within_limit(&info, &self.server_id, self.max_jobs, now_ms())
-            .map_err(|e| ErrorInfo::new(ErrorCode::Internal, e))?;
+            .map_err(|e| ErrorInfo::new(ErrorCode::Internal, e));
+        let inserted = match inserted {
+            Ok(inserted) => inserted,
+            Err(e) => {
+                cleanup(&mut on_finish);
+                return Err(e);
+            }
+        };
         if !inserted {
+            cleanup(&mut on_finish);
             return Err(ErrorInfo::new(
                 ErrorCode::ConcurrencyLimit,
                 format!(
@@ -216,6 +270,7 @@ impl Supervisor {
                 },
             );
             let _ = self.db.finish(&envelope, now_ms());
+            cleanup(&mut on_finish);
             return Err(envelope.error.unwrap_or_else(|| {
                 ErrorInfo::new(ErrorCode::Internal, "could not create the job directory")
             }));
@@ -241,6 +296,9 @@ impl Supervisor {
             let envelope = sup
                 .run(job, req, job_dir.clone(), cancel, progress_tx, session)
                 .await;
+            if let Some(f) = on_finish {
+                let _ = tokio::task::spawn_blocking(f).await;
+            }
             let _ = std::fs::write(
                 job_dir.join("result.json"),
                 serde_json::to_vec_pretty(&envelope).unwrap_or_default(),

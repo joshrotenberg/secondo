@@ -220,6 +220,12 @@ pub enum ErrorCode {
     BackendFailed,
     /// The workspace does not exist or is not absolute.
     WorkspaceUnresolved,
+    /// A git target outside a repository.
+    NotARepository,
+    /// The target has no changes.
+    NothingToReview,
+    /// `git worktree add` failed.
+    WorktreeFailed,
     /// The hard timeout or the inactivity watchdog stopped the job.
     JobTimeout,
     /// The job was cancelled.

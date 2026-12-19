@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::review::{ChallengeInput, ReviewInput};
 use schemars::JsonSchema;
 use secondo_backends::ask::{AskRequest, ask_job};
 use secondo_backends::{BackendKind, Probe, ProbeConfig, executable, probe_all};
@@ -19,13 +20,15 @@ use tower_mcp::{CallToolResult, Content, McpRouter, StdioTransport, ToolBuilder}
 const INSTRUCTIONS: &str = "\
 secondo lets you ask another coding agent CLI (Claude Code or Codex) for a \
 second opinion. Call secondo_backends first: it is free and reports which \
-backends are installed and signed in. secondo_ask runs a read-only question \
-as a job; if it is still running when the call returns, collect it with \
-secondo_job_result.";
+backends are installed and signed in. secondo_ask answers a read-only \
+question, secondo_review reviews git changes and returns findings, and \
+secondo_challenge argues against a plan, files or changes. Each runs as a \
+job; if it is still running when the call returns, collect it with \
+secondo_job_result. Findings are claims to check, not facts.";
 
 const DEFAULT_WAIT_SECONDS: u64 = 120;
 const MAX_WAIT_SECONDS: u64 = 600;
-const DEFAULT_TIMEOUT_SECONDS: u64 = 1800;
+pub(crate) const DEFAULT_TIMEOUT_SECONDS: u64 = 1800;
 
 /// Shared server state.
 pub struct App {
@@ -73,7 +76,7 @@ impl App {
         }
     }
 
-    fn supervisor(&self) -> Result<&Arc<Supervisor>, ErrorInfo> {
+    pub(crate) fn supervisor(&self) -> Result<&Arc<Supervisor>, ErrorInfo> {
         self.supervisor
             .as_ref()
             .map_err(|e| ErrorInfo::new(ErrorCode::Internal, e.clone()))
@@ -210,6 +213,46 @@ pub fn router(app: Arc<App>) -> McpRouter {
         )
         .build();
 
+    let review = ToolBuilder::new("secondo_review")
+        .title("Review changes")
+        .description(
+            "Paid: runs a model. Has Claude Code or Codex review git changes: uncommitted \
+             work with untracked files (default), staged changes, the branch against a base, \
+             or one commit. The backend reads a snapshot in a temporary worktree, so edits made \
+             meanwhile do not change what is reviewed. Returns a verdict and findings with \
+             severity, file and lines, plus coverage: files reviewed, files skipped and why, \
+             and whether the diff was cut. Holds up to wait_seconds like secondo_ask.",
+        )
+        .read_only()
+        .output_schema_for::<Envelope>()
+        .extractor_handler(
+            Arc::clone(&app),
+            |State(app): State<Arc<App>>, ctx: Context, Json(input): Json<ReviewInput>| async move {
+                let envelope = crate::review::review(&app, &ctx, input).await;
+                envelope_result(&envelope)
+            },
+        )
+        .build();
+
+    let challenge = ToolBuilder::new("secondo_challenge")
+        .title("Challenge a plan or change")
+        .description(
+            "Paid: runs a model. Has Claude Code or Codex argue against a subject: a plan or \
+             decision as text, files, or git changes as in secondo_review. Returns a verdict \
+             (approve, needs_attention, block), findings, and the assumptions it tested. \
+             Read-only. Holds up to wait_seconds like secondo_ask.",
+        )
+        .read_only()
+        .output_schema_for::<Envelope>()
+        .extractor_handler(
+            Arc::clone(&app),
+            |State(app): State<Arc<App>>, ctx: Context, Json(input): Json<ChallengeInput>| async move {
+                let envelope = crate::review::challenge(&app, &ctx, input).await;
+                envelope_result(&envelope)
+            },
+        )
+        .build();
+
     let job_status = ToolBuilder::new("secondo_job_status")
         .title("Job status")
         .description("Free. One job's state and progress, or recent jobs, newest first.")
@@ -277,6 +320,8 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .instructions(INSTRUCTIONS)
         .tool(backends)
         .tool(ask)
+        .tool(review)
+        .tool(challenge)
         .tool(job_status)
         .tool(job_result)
         .tool(job_cancel)
@@ -303,13 +348,19 @@ async fn ask(app: &App, ctx: &Context, input: AskInput) -> Envelope {
     }
 }
 
-async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope, ErrorInfo> {
+/// Jobs never start from a server that itself runs inside a job.
+pub(crate) fn refuse_inside_job(app: &App) -> Result<(), ErrorInfo> {
     if app.depth >= 1 {
         return Err(ErrorInfo::new(
             ErrorCode::RecursionRefused,
             "this secondo server runs inside a secondo job (SECONDO_DEPTH is set), so it does not start jobs",
         ));
     }
+    Ok(())
+}
+
+async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope, ErrorInfo> {
+    refuse_inside_job(app)?;
     if input.question.trim().is_empty() {
         return Err(ErrorInfo::new(
             ErrorCode::InvalidArgument,
@@ -331,6 +382,8 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
         profile: input.profile,
         codex_home: app.probe.codex_home.clone(),
         cli_version: None,
+        structured: None,
+        persist_session: true,
     });
     let timeout = Duration::from_secs(
         input
@@ -339,6 +392,8 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
             .max(1),
     );
     let info = sup.start(JobRequest {
+        id: None,
+        on_finish: None,
         kind: "ask".to_string(),
         backend: backend.program().to_string(),
         workspace,
@@ -355,7 +410,7 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
     .await
 }
 
-fn progress_reporter(ctx: &Context) -> impl FnMut(String) + '_ {
+pub(crate) fn progress_reporter(ctx: &Context) -> impl FnMut(String) + '_ {
     let mut step = 0.0;
     move |message: String| {
         step += 1.0;
@@ -363,7 +418,7 @@ fn progress_reporter(ctx: &Context) -> impl FnMut(String) + '_ {
     }
 }
 
-fn wait_duration(seconds: Option<u64>) -> Duration {
+pub(crate) fn wait_duration(seconds: Option<u64>) -> Duration {
     Duration::from_secs(
         seconds
             .unwrap_or(DEFAULT_WAIT_SECONDS)
@@ -371,7 +426,10 @@ fn wait_duration(seconds: Option<u64>) -> Duration {
     )
 }
 
-fn resolve_workspace(requested: Option<&str>, default: &Path) -> Result<PathBuf, ErrorInfo> {
+pub(crate) fn resolve_workspace(
+    requested: Option<&str>,
+    default: &Path,
+) -> Result<PathBuf, ErrorInfo> {
     let path = match requested {
         Some(p) => {
             let path = PathBuf::from(p);
@@ -397,7 +455,7 @@ fn resolve_workspace(requested: Option<&str>, default: &Path) -> Result<PathBuf,
 
 /// The requested backend, or the provider that is not the host, falling
 /// back to whichever is installed.
-fn choose_backend(
+pub(crate) fn choose_backend(
     requested: Option<BackendKind>,
     host: Option<&str>,
     probe: &ProbeConfig,
@@ -493,6 +551,9 @@ fn render_markdown(envelope: &Envelope) -> String {
     {
         let _ = writeln!(out, "\n{answer}");
     }
+    if let Some(result) = &envelope.result {
+        render_findings(&mut out, result);
+    }
     if let Some(raw) = &envelope.raw {
         let _ = writeln!(out, "\nUnparsed backend output:\n\n```\n{raw}\n```");
     }
@@ -510,6 +571,80 @@ fn render_markdown(envelope: &Envelope) -> String {
         let _ = writeln!(out, "\nStill running. Collect it with `{tool}` {args}.");
     }
     out
+}
+
+/// Verdict, findings, assumptions and coverage of a review or challenge.
+fn render_findings(out: &mut String, result: &serde_json::Value) {
+    let str_of =
+        |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    if let Some(verdict) = str_of(result, "verdict") {
+        let _ = writeln!(out, "\nVerdict: **{verdict}**");
+    }
+    if let Some(summary) = str_of(result, "summary") {
+        let _ = writeln!(out, "\n{summary}");
+    }
+    if let Some(findings) = result.get("findings").and_then(|f| f.as_array()) {
+        if findings.is_empty() {
+            let _ = writeln!(out, "\nNo findings.");
+        }
+        for f in findings {
+            let id = str_of(f, "id").unwrap_or_default();
+            let severity = str_of(f, "severity").unwrap_or_default();
+            let title = str_of(f, "title").unwrap_or_default();
+            let location = match (
+                str_of(f, "file"),
+                f.get("line_start").and_then(|l| l.as_u64()),
+            ) {
+                (Some(file), Some(start)) => match f.get("line_end").and_then(|l| l.as_u64()) {
+                    Some(end) if end != start => format!(" `{file}:{start}-{end}`"),
+                    _ => format!(" `{file}:{start}`"),
+                },
+                (Some(file), None) => format!(" `{file}`"),
+                _ => String::new(),
+            };
+            let _ = writeln!(out, "\n- **{id} {severity}**{location}: {title}");
+            if let Some(body) = str_of(f, "body") {
+                let _ = writeln!(out, "  {body}");
+            }
+            if let Some(rec) = str_of(f, "recommendation").filter(|r| !r.is_empty()) {
+                let _ = writeln!(out, "  Recommendation: {rec}");
+            }
+        }
+    }
+    if let Some(assumptions) = result.get("assumptions").and_then(|a| a.as_array())
+        && !assumptions.is_empty()
+    {
+        let _ = writeln!(out, "\nAssumptions tested:");
+        for a in assumptions.iter().filter_map(|a| a.as_str()) {
+            let _ = writeln!(out, "- {a}");
+        }
+    }
+    if let Some(coverage) = result.get("coverage") {
+        let reviewed = coverage
+            .get("files_reviewed")
+            .and_then(|f| f.as_array())
+            .map_or(0, Vec::len);
+        let _ = write!(out, "\nCoverage: {reviewed} files reviewed");
+        if let Some(skipped) = coverage.get("files_skipped").and_then(|f| f.as_array())
+            && !skipped.is_empty()
+        {
+            let list: Vec<String> = skipped
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{} ({})",
+                        str_of(s, "path").unwrap_or_default(),
+                        str_of(s, "reason").unwrap_or_default()
+                    )
+                })
+                .collect();
+            let _ = write!(out, "; skipped {}", list.join(", "));
+        }
+        if coverage.get("truncated").and_then(|t| t.as_bool()) == Some(true) {
+            let _ = write!(out, "; the diff was cut at its size limit");
+        }
+        let _ = writeln!(out, ".");
+    }
 }
 
 fn code_name(code: ErrorCode) -> String {
@@ -568,9 +703,11 @@ mod tests {
             vec![
                 "secondo_ask",
                 "secondo_backends",
+                "secondo_challenge",
                 "secondo_job_cancel",
                 "secondo_job_result",
-                "secondo_job_status"
+                "secondo_job_status",
+                "secondo_review",
             ]
         );
         for tool in &tools {

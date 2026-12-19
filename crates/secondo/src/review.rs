@@ -1,0 +1,453 @@
+//! `secondo_review` and `secondo_challenge`.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use schemars::JsonSchema;
+use secondo_backends::BackendKind;
+use secondo_backends::ask::{AskRequest, Structured, ask_job};
+use secondo_backends::findings::{self, Subject};
+use secondo_core::git::{self, DEFAULT_MAX_DIFF_BYTES, Prepared, Target, TargetKind};
+use secondo_core::{Envelope, ErrorCode, ErrorInfo, JobRequest, Supervisor};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use tower_mcp::extract::Context;
+
+use crate::serve::{
+    App, DEFAULT_TIMEOUT_SECONDS, choose_backend, progress_reporter, refuse_inside_job,
+    resolve_workspace, wait_duration,
+};
+
+/// Arguments of `secondo_review`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReviewInput {
+    /// What to review: `working_tree` (default: uncommitted changes plus
+    /// untracked files), `staged`, `branch` (against `base`) or `commit`.
+    #[serde(default)]
+    pub target: Option<TargetKind>,
+    /// Base ref for `branch`, such as `main` or `origin/main`.
+    #[serde(default)]
+    pub base: Option<String>,
+    /// The commit for `commit`. Defaults to `HEAD`.
+    #[serde(default)]
+    pub commit: Option<String>,
+    /// What to look at hardest, such as "error handling" or "the migration".
+    #[serde(default)]
+    pub focus: Option<String>,
+    /// Keep at most this many findings. No limit by default.
+    #[serde(default)]
+    pub max_findings: Option<usize>,
+    /// Diff size limit in bytes (default 1 MiB). Past it the diff is cut and
+    /// `coverage.truncated` is set.
+    #[serde(default)]
+    pub max_diff_bytes: Option<u64>,
+    #[serde(flatten)]
+    pub common: Common,
+}
+
+/// Arguments every read-only verb shares.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct Common {
+    /// `claude` or `codex`. Defaults to the provider that is not the host.
+    #[serde(default)]
+    pub backend: Option<BackendKind>,
+    /// Model, passed to the CLI as given.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Effort, passed to the CLI as given.
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Codex profile, passed as given.
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// Absolute path of the repository or directory. Defaults to the
+    /// server's working directory.
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// How long the call holds before returning a running job (0 to 600,
+    /// default 120).
+    #[serde(default)]
+    pub wait_seconds: Option<u64>,
+    /// Hard limit on the whole job (default 1800).
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+}
+
+/// What `secondo_challenge` argues against. Give exactly one of `text`,
+/// `paths` or `target`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct SubjectInput {
+    /// A plan, a decision or a claim, as text.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Files to read, relative to the workspace or absolute.
+    #[serde(default)]
+    pub paths: Option<Vec<String>>,
+    /// A git target, as in `secondo_review`.
+    #[serde(default)]
+    pub target: Option<TargetKind>,
+    /// Base ref for `target: branch`.
+    #[serde(default)]
+    pub base: Option<String>,
+    /// The commit for `target: commit`. Defaults to `HEAD`.
+    #[serde(default)]
+    pub commit: Option<String>,
+}
+
+/// Arguments of `secondo_challenge`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ChallengeInput {
+    /// What to argue against.
+    pub subject: SubjectInput,
+    /// Extra text for the backend, such as the goal or the constraints.
+    #[serde(default)]
+    pub context: Option<String>,
+    /// What to press on hardest.
+    #[serde(default)]
+    pub focus: Option<String>,
+    /// Keep at most this many findings. No limit by default.
+    #[serde(default)]
+    pub max_findings: Option<usize>,
+    #[serde(flatten)]
+    pub common: Common,
+}
+
+fn target_from(
+    kind: Option<TargetKind>,
+    base: Option<String>,
+    commit: Option<String>,
+) -> Result<Target, ErrorInfo> {
+    Ok(match kind.unwrap_or(TargetKind::WorkingTree) {
+        TargetKind::WorkingTree => Target::WorkingTree,
+        TargetKind::Staged => Target::Staged,
+        TargetKind::Branch => Target::Branch {
+            base: base.filter(|b| !b.trim().is_empty()).ok_or_else(|| {
+                ErrorInfo::new(
+                    ErrorCode::InvalidArgument,
+                    "`target: branch` needs `base`, such as `main`",
+                )
+            })?,
+        },
+        TargetKind::Commit => Target::Commit {
+            rev: commit.unwrap_or_else(|| "HEAD".to_string()),
+        },
+    })
+}
+
+/// A job ID, its directory and its worktree path, reserved before the job
+/// starts so the snapshot can be prepared into them.
+struct Slot {
+    id: String,
+    dir: PathBuf,
+    worktree: PathBuf,
+}
+
+fn slot(sup: &Supervisor) -> Result<Slot, ErrorInfo> {
+    let id = sup.new_job_id();
+    let dir = sup.job_dir(&id)?;
+    let worktree = sup.worktree_dir(&id);
+    Ok(Slot { id, dir, worktree })
+}
+
+async fn prepare(
+    workspace: &Path,
+    target: Target,
+    slot: &Slot,
+    max_diff_bytes: u64,
+) -> Result<Prepared, ErrorInfo> {
+    let (ws, dir, wt) = (
+        workspace.to_path_buf(),
+        slot.dir.clone(),
+        slot.worktree.clone(),
+    );
+    let result =
+        tokio::task::spawn_blocking(move || git::prepare(&ws, &target, &dir, &wt, max_diff_bytes))
+            .await
+            .map_err(|e| ErrorInfo::new(ErrorCode::Internal, format!("snapshot task failed: {e}")))
+            .and_then(|r| r);
+    if result.is_err() {
+        // No job was recorded, so its directory is not needed.
+        let _ = std::fs::remove_dir_all(&slot.dir);
+    }
+    result
+}
+
+struct Run {
+    kind: &'static str,
+    backend: BackendKind,
+    program: PathBuf,
+    /// Where the job is recorded as running: the caller's workspace.
+    workspace: PathBuf,
+    /// Where the backend runs: the snapshot worktree, or the workspace.
+    cwd: PathBuf,
+    prompt: String,
+    slot: Slot,
+    with_assumptions: bool,
+    max_findings: Option<usize>,
+    extra: Map<String, Value>,
+    /// The worktree to remove when the job ends.
+    cleanup: Option<(PathBuf, PathBuf)>,
+}
+
+async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Envelope, ErrorInfo> {
+    let sup = app.supervisor()?;
+    let Run {
+        kind,
+        backend,
+        program,
+        workspace,
+        cwd,
+        prompt,
+        slot,
+        with_assumptions,
+        max_findings,
+        extra,
+        cleanup,
+    } = run;
+    let on_finish = cleanup.map(|(root, wt)| {
+        Box::new(move || git::remove_worktree(&root, &wt)) as secondo_core::OnFinish
+    });
+    let job = ask_job(AskRequest {
+        backend,
+        program,
+        workspace: cwd,
+        prompt,
+        model: common.model,
+        effort: common.effort,
+        profile: common.profile,
+        codex_home: app.probe.codex_home.clone(),
+        cli_version: None,
+        structured: Some(Structured {
+            schema: findings::schema(with_assumptions),
+            schema_file: slot.dir.join("schema.json"),
+            read_dir: Some(slot.dir.clone()),
+            max_findings,
+            extra,
+        }),
+        persist_session: false,
+    });
+    let timeout = Duration::from_secs(
+        common
+            .timeout_seconds
+            .unwrap_or(DEFAULT_TIMEOUT_SECONDS)
+            .max(1),
+    );
+    let info = sup.start(JobRequest {
+        id: Some(slot.id.clone()),
+        kind: kind.to_string(),
+        backend: backend.program().to_string(),
+        workspace,
+        resolved: job.resolved,
+        spec: job.spec,
+        timeout,
+        parser: job.parser,
+        on_finish,
+    })?;
+    sup.wait(
+        &info.id,
+        wait_duration(common.wait_seconds),
+        progress_reporter(ctx),
+    )
+    .await
+}
+
+fn coverage_extra(target: &Target, prepared: &Prepared) -> Map<String, Value> {
+    let mut extra = Map::new();
+    extra.insert("target".into(), json!(target.describe()));
+    extra.insert("snapshot".into(), json!(prepared.snapshot));
+    extra.insert(
+        "coverage".into(),
+        serde_json::to_value(&prepared.coverage).unwrap_or(Value::Null),
+    );
+    extra
+}
+
+/// Remove a worktree if a step after `prepare` fails before the job owns it.
+fn discard(prepared: &Prepared) {
+    git::remove_worktree(&prepared.repo_root, &prepared.worktree);
+}
+
+pub(crate) async fn review(app: &App, ctx: &Context, input: ReviewInput) -> Envelope {
+    match start_review(app, ctx, input).await {
+        Ok(e) => e,
+        Err(e) => Envelope::error(e),
+    }
+}
+
+async fn start_review(app: &App, ctx: &Context, input: ReviewInput) -> Result<Envelope, ErrorInfo> {
+    refuse_inside_job(app)?;
+    let sup = Arc::clone(app.supervisor()?);
+    let workspace = resolve_workspace(input.common.workspace.as_deref(), &app.default_workspace)?;
+    let host = ctx.client_info().map(|i| i.name);
+    let (backend, program) = choose_backend(input.common.backend, host.as_deref(), &app.probe)?;
+    let target = target_from(input.target, input.base, input.commit)?;
+    let slot = slot(&sup)?;
+    let prepared = prepare(
+        &workspace,
+        target.clone(),
+        &slot,
+        input
+            .max_diff_bytes
+            .unwrap_or(DEFAULT_MAX_DIFF_BYTES)
+            .max(1),
+    )
+    .await?;
+    let prompt = findings::review_prompt(
+        &target.describe(),
+        &prepared.diff_path.display().to_string(),
+        &prepared.coverage.files_reviewed,
+        prepared.coverage.truncated,
+        input.focus.as_deref(),
+    );
+    let run = Run {
+        kind: "review",
+        backend,
+        program,
+        workspace,
+        cwd: prepared.worktree.clone(),
+        prompt,
+        slot,
+        with_assumptions: false,
+        max_findings: input.max_findings,
+        extra: coverage_extra(&target, &prepared),
+        cleanup: Some((prepared.repo_root.clone(), prepared.worktree.clone())),
+    };
+    let result = start(app, ctx, input.common, run).await;
+    if result.is_err() && prepared.worktree.exists() {
+        discard(&prepared);
+    }
+    result
+}
+
+pub(crate) async fn challenge(app: &App, ctx: &Context, input: ChallengeInput) -> Envelope {
+    match start_challenge(app, ctx, input).await {
+        Ok(e) => e,
+        Err(e) => Envelope::error(e),
+    }
+}
+
+async fn start_challenge(
+    app: &App,
+    ctx: &Context,
+    input: ChallengeInput,
+) -> Result<Envelope, ErrorInfo> {
+    refuse_inside_job(app)?;
+    let sup = Arc::clone(app.supervisor()?);
+    let workspace = resolve_workspace(input.common.workspace.as_deref(), &app.default_workspace)?;
+    let subject = input.subject;
+    let given = [
+        subject.text.is_some(),
+        subject.paths.is_some(),
+        subject.target.is_some(),
+    ]
+    .iter()
+    .filter(|b| **b)
+    .count();
+    if given != 1 {
+        return Err(ErrorInfo::new(
+            ErrorCode::InvalidArgument,
+            "`subject` needs exactly one of `text`, `paths` or `target`",
+        ));
+    }
+    let host = ctx.client_info().map(|i| i.name);
+    let (backend, program) = choose_backend(input.common.backend, host.as_deref(), &app.probe)?;
+    let slot = slot(&sup)?;
+    let context = input.context.as_deref();
+    let focus = input.focus.as_deref();
+
+    let mut run = Run {
+        kind: "challenge",
+        backend,
+        program,
+        workspace: workspace.clone(),
+        cwd: workspace.clone(),
+        prompt: String::new(),
+        slot,
+        with_assumptions: true,
+        max_findings: input.max_findings,
+        extra: Map::new(),
+        cleanup: None,
+    };
+
+    let mut prepared = None;
+    if let Some(text) = &subject.text {
+        if text.trim().is_empty() {
+            return Err(ErrorInfo::new(
+                ErrorCode::InvalidArgument,
+                "`subject.text` is empty",
+            ));
+        }
+        run.prompt = findings::challenge_prompt(&Subject::Text(text), context, focus);
+    } else if let Some(paths) = &subject.paths {
+        let paths = check_paths(&workspace, paths)?;
+        run.prompt = findings::challenge_prompt(&Subject::Paths(&paths), context, focus);
+        run.extra.insert("paths".into(), json!(paths));
+    } else {
+        let target = target_from(subject.target, subject.base, subject.commit)?;
+        let p = prepare(
+            &workspace,
+            target.clone(),
+            &run.slot,
+            DEFAULT_MAX_DIFF_BYTES,
+        )
+        .await?;
+        let diff = p.diff_path.display().to_string();
+        run.prompt = findings::challenge_prompt(
+            &Subject::Diff {
+                target: &target.describe(),
+                diff_path: &diff,
+                files: &p.coverage.files_reviewed,
+                truncated: p.coverage.truncated,
+            },
+            context,
+            focus,
+        );
+        run.extra = coverage_extra(&target, &p);
+        run.cwd = p.worktree.clone();
+        run.cleanup = Some((p.repo_root.clone(), p.worktree.clone()));
+        prepared = Some(p);
+    }
+
+    let result = start(app, ctx, input.common, run).await;
+    if result.is_err()
+        && let Some(p) = &prepared
+        && p.worktree.exists()
+    {
+        discard(p);
+    }
+    result
+}
+
+/// Paths must exist. Relative paths are relative to the workspace.
+fn check_paths(workspace: &Path, paths: &[String]) -> Result<Vec<String>, ErrorInfo> {
+    if paths.is_empty() {
+        return Err(ErrorInfo::new(
+            ErrorCode::InvalidArgument,
+            "`subject.paths` is empty",
+        ));
+    }
+    let mut missing = Vec::new();
+    for p in paths {
+        let full = if Path::new(p).is_absolute() {
+            PathBuf::from(p)
+        } else {
+            workspace.join(p)
+        };
+        if !full.exists() {
+            missing.push(p.as_str());
+        }
+    }
+    if missing.is_empty() {
+        Ok(paths.to_vec())
+    } else {
+        Err(ErrorInfo::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "not found in {}: {}",
+                workspace.display(),
+                missing.join(", ")
+            ),
+        ))
+    }
+}

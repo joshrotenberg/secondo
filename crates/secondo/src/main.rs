@@ -2,6 +2,7 @@
 
 mod doctor;
 mod fake;
+mod review;
 mod serve;
 
 use std::process::ExitCode;

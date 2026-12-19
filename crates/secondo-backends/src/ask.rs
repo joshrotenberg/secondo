@@ -1,13 +1,14 @@
-//! Read-only ask jobs: the process to run and the parser for its output.
+//! Read-only jobs (ask, review, challenge): the process to run and the
+//! parser for its output.
 
 use std::path::{Path, PathBuf};
 
 use secondo_core::{
     ErrorCode, ErrorInfo, Exit, OutputParser, Parsed, ProcessSpec, Resolved, SessionInfo, Usage,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use crate::BackendKind;
+use crate::{BackendKind, findings};
 
 /// The sandbox ask jobs run under.
 pub const ASK_SANDBOX: &str = "read_only";
@@ -34,6 +35,87 @@ pub struct AskRequest {
     pub codex_home: Option<PathBuf>,
     /// The CLI version, when probed.
     pub cli_version: Option<String>,
+    /// Ask for structured output (review, challenge). `None` for ask.
+    pub structured: Option<Structured>,
+    /// Keep the backend session so it can be resumed. Off for reviews.
+    pub persist_session: bool,
+}
+
+/// Structured output settings for review and challenge.
+#[derive(Debug, Clone)]
+pub struct Structured {
+    /// The JSON Schema the result must match.
+    pub schema: Value,
+    /// Where to write the schema for Codex's `--output-schema`.
+    pub schema_file: PathBuf,
+    /// An extra directory the backend must be able to read, such as the job
+    /// directory with the diff.
+    pub read_dir: Option<PathBuf>,
+    /// Keep at most this many findings.
+    pub max_findings: Option<usize>,
+    /// Merged into the result, such as `coverage`.
+    pub extra: Map<String, Value>,
+}
+
+/// How a parser turns the final output into a result.
+#[derive(Debug, Clone)]
+pub(crate) enum Shape {
+    Answer,
+    Findings {
+        max_findings: Option<usize>,
+        extra: Map<String, Value>,
+    },
+}
+
+impl Shape {
+    fn from_request(structured: Option<&Structured>) -> Shape {
+        match structured {
+            None => Shape::Answer,
+            Some(s) => Shape::Findings {
+                max_findings: s.max_findings,
+                extra: s.extra.clone(),
+            },
+        }
+    }
+
+    /// The result from the final text, or from a structured object when the
+    /// backend gave one. Text that should be JSON and is not is returned as
+    /// `raw` with a warning.
+    fn result(
+        &self,
+        text: String,
+        structured: Option<Value>,
+    ) -> (Option<Value>, Option<String>, Vec<String>) {
+        match self {
+            Shape::Answer => (Some(ask_result(text)), None, Vec::new()),
+            Shape::Findings {
+                max_findings,
+                extra,
+            } => {
+                let value = structured.or_else(|| parse_json_text(&text));
+                match value {
+                    Some(value) if value.is_object() => {
+                        let (value, warnings) = findings::normalize(value, *max_findings, extra);
+                        (Some(value), None, warnings)
+                    }
+                    _ => (None, Some(text), vec!["output_unparseable".to_string()]),
+                }
+            }
+        }
+    }
+}
+
+/// JSON from a final message, allowing a fenced code block around it.
+fn parse_json_text(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Some(v);
+    }
+    let inner = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))?
+        .strip_suffix("```")?;
+    serde_json::from_str(inner.trim()).ok()
 }
 
 /// The process, its parser, and what the job will use.
@@ -55,37 +137,69 @@ pub fn ask_job(req: AskRequest) -> AskJob {
         sandbox: ASK_SANDBOX.to_string(),
         cli_version: req.cli_version.clone(),
     };
+    let shape = Shape::from_request(req.structured.as_ref());
+    let mut warnings = Vec::new();
     match req.backend {
         BackendKind::Claude => {
             let session_id = uuid::Uuid::new_v4().to_string();
-            let mut warnings = Vec::new();
             if req.profile.is_some() {
                 warnings.push("Claude Code has no profiles; `profile` was ignored".to_string());
+            }
+            let mut args =
+                claude_ask_args(&session_id, req.model.as_deref(), req.effort.as_deref());
+            if let Some(s) = &req.structured {
+                args.extend(["--json-schema".to_string(), s.schema.to_string()]);
+                if let Some(dir) = &s.read_dir {
+                    args.extend(["--add-dir".to_string(), dir.display().to_string()]);
+                }
+            }
+            if !req.persist_session {
+                args.push("--no-session-persistence".to_string());
             }
             AskJob {
                 spec: ProcessSpec {
                     program: req.program.clone(),
-                    args: claude_ask_args(&session_id, req.model.as_deref(), req.effort.as_deref()),
+                    args,
                     env: Vec::new(),
                     cwd: req.workspace.clone(),
                     stdin: Some(req.prompt),
                 },
-                parser: Box::new(ClaudeParser::new(Some(session_id), warnings)),
+                parser: Box::new(ClaudeParser::new(Some(session_id), warnings, shape)),
                 resolved,
             }
         }
         BackendKind::Codex => {
             let secondo_entries = codex_secondo_entries(req.codex_home.as_deref());
+            let mut args = codex_ask_args(
+                &req.workspace,
+                req.model.as_deref(),
+                req.effort.as_deref(),
+                req.profile.as_deref(),
+                &secondo_entries,
+            );
+            if let Some(s) = &req.structured {
+                match std::fs::write(&s.schema_file, s.schema.to_string()) {
+                    Ok(()) => {
+                        // Before the trailing `-` that reads the prompt.
+                        let at = args.len() - 1;
+                        args.splice(
+                            at..at,
+                            ["--output-schema".to_string(), s.schema_file.display().to_string()],
+                        );
+                    }
+                    Err(e) => warnings.push(format!(
+                        "could not write the output schema, so the result may not be structured: {e}"
+                    )),
+                }
+            }
+            if !req.persist_session {
+                let at = args.len() - 1;
+                args.insert(at, "--ephemeral".to_string());
+            }
             AskJob {
                 spec: ProcessSpec {
                     program: req.program.clone(),
-                    args: codex_ask_args(
-                        &req.workspace,
-                        req.model.as_deref(),
-                        req.effort.as_deref(),
-                        req.profile.as_deref(),
-                        &secondo_entries,
-                    ),
+                    args,
                     env: req
                         .codex_home
                         .iter()
@@ -94,7 +208,7 @@ pub fn ask_job(req: AskRequest) -> AskJob {
                     cwd: req.workspace.clone(),
                     stdin: Some(req.prompt),
                 },
-                parser: Box::new(CodexParser::default()),
+                parser: Box::new(CodexParser::new(warnings, shape)),
                 resolved,
             }
         }
@@ -244,9 +358,11 @@ fn truncate(s: &str, max: usize) -> String {
 
 /// Parser for `claude -p --output-format stream-json --verbose`.
 pub(crate) struct ClaudeParser {
+    shape: Shape,
     session_id: Option<String>,
     model: Option<String>,
     result: Option<(bool, String, Option<String>)>,
+    structured: Option<Value>,
     last_text: Option<String>,
     usage: Option<Usage>,
     unparsed: Vec<String>,
@@ -254,11 +370,13 @@ pub(crate) struct ClaudeParser {
 }
 
 impl ClaudeParser {
-    pub(crate) fn new(session_id: Option<String>, warnings: Vec<String>) -> Self {
+    pub(crate) fn new(session_id: Option<String>, warnings: Vec<String>, shape: Shape) -> Self {
         ClaudeParser {
+            shape,
             session_id,
             model: None,
             result: None,
+            structured: None,
             last_text: None,
             usage: None,
             unparsed: Vec::new(),
@@ -323,6 +441,10 @@ impl OutputParser for ClaudeParser {
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 self.result = Some((is_error, text, subtype));
+                self.structured = event
+                    .get("structured_output")
+                    .filter(|v| v.is_object())
+                    .cloned();
                 if let Some(u) = event.get("usage") {
                     let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
                     self.usage = Some(Usage {
@@ -355,7 +477,12 @@ impl OutputParser for ClaudeParser {
             ..Parsed::default()
         };
         match self.result {
-            Some((false, text, _)) => parsed.result = Some(ask_result(text)),
+            Some((false, text, _)) => {
+                let (result, raw, warnings) = self.shape.result(text, self.structured);
+                parsed.result = result;
+                parsed.raw = raw;
+                parsed.warnings.extend(warnings);
+            }
             Some((true, text, subtype)) => {
                 let what = subtype.unwrap_or_else(|| "error".to_string());
                 let message = if text.is_empty() {
@@ -373,11 +500,11 @@ impl OutputParser for ClaudeParser {
                             .to_string(),
                     );
                 }
-                if !self.unparsed.is_empty() {
+                if !self.unparsed.is_empty() && parsed.raw.is_none() {
                     parsed.raw = Some(self.unparsed.join("\n"));
                     parsed.warnings.push("output_unparseable".to_string());
                 }
-                if exit.stopped.is_none() && parsed.result.is_none() {
+                if exit.stopped.is_none() && parsed.result.is_none() && parsed.raw.is_none() {
                     parsed.error = Some(backend_failed(exit, "claude"));
                 }
             }
@@ -392,12 +519,24 @@ impl OutputParser for ClaudeParser {
 /// Parser for `codex exec --json`.
 #[derive(Default)]
 pub(crate) struct CodexParser {
+    shape: Option<Shape>,
+    warnings: Vec<String>,
     thread_id: Option<String>,
     final_answer: Option<String>,
     last_message: Option<String>,
     usage: Option<Usage>,
     failure: Option<String>,
     unparsed: Vec<String>,
+}
+
+impl CodexParser {
+    pub(crate) fn new(warnings: Vec<String>, shape: Shape) -> Self {
+        CodexParser {
+            shape: Some(shape),
+            warnings,
+            ..CodexParser::default()
+        }
+    }
 }
 
 impl OutputParser for CodexParser {
@@ -484,13 +623,18 @@ impl OutputParser for CodexParser {
         let mut parsed = Parsed {
             usage: self.usage,
             session,
+            warnings: self.warnings,
             ..Parsed::default()
         };
         let answer = self.final_answer.or(self.last_message);
         if let Some(answer) = answer {
-            parsed.result = Some(ask_result(answer));
+            let shape = self.shape.unwrap_or(Shape::Answer);
+            let (result, raw, warnings) = shape.result(answer, None);
+            parsed.result = result;
+            parsed.raw = raw;
+            parsed.warnings.extend(warnings);
         }
-        if !self.unparsed.is_empty() {
+        if !self.unparsed.is_empty() && parsed.raw.is_none() {
             parsed.raw = Some(self.unparsed.join("\n"));
             parsed.warnings.push("output_unparseable".to_string());
         }
@@ -500,7 +644,9 @@ impl OutputParser for CodexParser {
                     ErrorCode::BackendFailed,
                     format!("Codex reported an error: {failure}"),
                 ));
-            } else if exit.code.is_some_and(|c| c != 0) || parsed.result.is_none() {
+            } else if exit.code.is_some_and(|c| c != 0)
+                || (parsed.result.is_none() && parsed.raw.is_none())
+            {
                 parsed.error = Some(backend_failed(exit, "codex"));
             }
         }
@@ -529,7 +675,7 @@ mod tests {
 
     #[test]
     fn claude_fixture_parses() {
-        let mut p = ClaudeParser::new(None, vec![]);
+        let mut p = ClaudeParser::new(None, vec![], Shape::Answer);
         let progress = feed(&mut p, CLAUDE);
         assert!(progress.iter().any(|m| m == "using Read"));
         let parsed = Box::new(p).finish(&ok_exit());
@@ -547,7 +693,7 @@ mod tests {
 
     #[test]
     fn claude_error_result_fails_the_job() {
-        let mut p = ClaudeParser::new(None, vec![]);
+        let mut p = ClaudeParser::new(None, vec![], Shape::Answer);
         p.line(r#"{"type":"result","subtype":"error_max_turns","is_error":true,"result":""}"#);
         let parsed = Box::new(p).finish(&ok_exit());
         let e = parsed.error.unwrap();
@@ -557,7 +703,7 @@ mod tests {
 
     #[test]
     fn claude_garbage_is_returned_raw() {
-        let mut p = ClaudeParser::new(None, vec![]);
+        let mut p = ClaudeParser::new(None, vec![], Shape::Answer);
         p.line("not json at all");
         let parsed = Box::new(p).finish(&Exit {
             code: Some(1),
@@ -571,7 +717,7 @@ mod tests {
 
     #[test]
     fn codex_fixture_parses_final_answer() {
-        let mut p = CodexParser::default();
+        let mut p = CodexParser::new(vec![], Shape::Answer);
         let progress = feed(&mut p, CODEX);
         assert!(progress.iter().any(|m| m.starts_with("running ")));
         let parsed = Box::new(p).finish(&ok_exit());
@@ -586,7 +732,7 @@ mod tests {
 
     #[test]
     fn codex_turn_failed_is_an_error() {
-        let mut p = CodexParser::default();
+        let mut p = CodexParser::new(vec![], Shape::Answer);
         p.line(r#"{"type":"turn.failed","error":{"message":"usage limit reached"}}"#);
         let parsed = Box::new(p).finish(&Exit {
             code: Some(1),
@@ -642,5 +788,100 @@ command = 'C:\tools\secondo.exe'
         assert!(!joined.contains("mcp_servers.other"));
         assert_eq!(args.last().map(String::as_str), Some("-"));
         assert!(secondo_entries_in("not toml [").is_empty());
+    }
+
+    const CLAUDE_REVIEW: &str = include_str!("../fixtures/claude-2.1.353-review.jsonl");
+    const CODEX_REVIEW: &str = include_str!("../fixtures/codex-0.177.4-review.jsonl");
+
+    fn findings_shape() -> Shape {
+        let mut extra = Map::new();
+        extra.insert("coverage".into(), json!({"files_reviewed": ["notes.txt"]}));
+        Shape::Findings {
+            max_findings: None,
+            extra,
+        }
+    }
+
+    #[test]
+    fn claude_structured_output_becomes_findings() {
+        let mut p = ClaudeParser::new(None, vec![], findings_shape());
+        feed(&mut p, CLAUDE_REVIEW);
+        let parsed = Box::new(p).finish(&ok_exit());
+        assert!(parsed.error.is_none(), "{:?}", parsed.error);
+        let r = parsed.result.unwrap();
+        assert_eq!(r["verdict"], "needs_attention");
+        assert!(!r["findings"].as_array().unwrap().is_empty());
+        assert_eq!(r["findings"][0]["id"], "f-1");
+        assert_eq!(r["coverage"]["files_reviewed"][0], "notes.txt");
+    }
+
+    #[test]
+    fn codex_final_message_json_becomes_findings() {
+        let mut p = CodexParser::new(vec![], findings_shape());
+        feed(&mut p, CODEX_REVIEW);
+        let parsed = Box::new(p).finish(&ok_exit());
+        assert!(parsed.error.is_none(), "{:?}", parsed.error);
+        let r = parsed.result.unwrap();
+        assert_eq!(r["verdict"], "needs_attention");
+        assert_eq!(r["findings"][0]["file"], "notes.txt");
+        assert!(r["findings"][0]["fingerprint"].is_string());
+    }
+
+    #[test]
+    fn findings_text_that_is_not_json_is_raw() {
+        let mut p = CodexParser::new(vec![], findings_shape());
+        p.line(r#"{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Looks fine to me."}}"#);
+        let parsed = Box::new(p).finish(&ok_exit());
+        assert!(parsed.error.is_none());
+        assert!(parsed.result.is_none());
+        assert_eq!(parsed.raw.as_deref(), Some("Looks fine to me."));
+        assert!(parsed.warnings.iter().any(|w| w == "output_unparseable"));
+    }
+
+    #[test]
+    fn fenced_json_is_accepted() {
+        let v = parse_json_text("```json\n{\"a\": 1}\n```").unwrap();
+        assert_eq!(v["a"], 1);
+    }
+
+    #[test]
+    fn structured_args_for_both_backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let structured = Structured {
+            schema: findings::schema(false),
+            schema_file: dir.path().join("schema.json"),
+            read_dir: Some(dir.path().to_path_buf()),
+            max_findings: None,
+            extra: Map::new(),
+        };
+        let base = AskRequest {
+            backend: BackendKind::Claude,
+            program: PathBuf::from("claude"),
+            workspace: dir.path().to_path_buf(),
+            prompt: "p".into(),
+            model: None,
+            effort: None,
+            profile: None,
+            codex_home: Some(dir.path().join("codex-home")),
+            cli_version: None,
+            structured: Some(structured),
+            persist_session: false,
+        };
+        let claude = ask_job(base.clone()).spec.args.join(" ");
+        assert!(claude.contains("--json-schema {"));
+        assert!(claude.contains("--add-dir"));
+        assert!(claude.ends_with("--no-session-persistence"));
+
+        let codex = ask_job(AskRequest {
+            backend: BackendKind::Codex,
+            ..base
+        })
+        .spec
+        .args;
+        let joined = codex.join(" ");
+        assert!(joined.contains("--output-schema"));
+        assert!(joined.contains("--ephemeral"));
+        assert_eq!(codex.last().map(String::as_str), Some("-"));
+        assert!(dir.path().join("schema.json").is_file());
     }
 }
