@@ -1408,7 +1408,7 @@ async fn job_files_are_resources_and_verbs_are_prompts() {
         .iter()
         .map(|t| t["uriTemplate"].as_str().unwrap().to_string())
         .collect();
-    for name in ["result", "log", "diff"] {
+    for name in ["result", "log", "diff", "commands"] {
         assert!(
             uris.contains(&format!("secondo://jobs/{{id}}/{name}")),
             "{uris:?}"
@@ -1714,6 +1714,27 @@ async fn delegate_commits_to_a_branch_and_leaves_the_caller_alone() {
         .await;
     let text = resource["contents"][0]["text"].as_str().unwrap();
     assert!(text.contains("+The answer is 43."), "{text}");
+
+    // The commands the backend ran, from its event log.
+    let cat =
+        json!([{"command": "/bin/zsh -lc 'cat notes.txt'", "exit_code": 0, "status": "completed"}]);
+    assert_eq!(result["commands"], cat, "{result}");
+    assert_eq!(result["commands_total"], 1);
+    assert_eq!(
+        result["commands_resource"],
+        format!("secondo://jobs/{id}/commands")
+    );
+    let (resource, _) = server
+        .request(
+            "resources/read",
+            json!({"uri": format!("secondo://jobs/{id}/commands")}),
+        )
+        .await;
+    let text = resource["contents"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(text).unwrap(),
+        cat
+    );
 
     // The worktree is gone; the caller's tree, index and branch are not
     // changed, and the result branch stays.

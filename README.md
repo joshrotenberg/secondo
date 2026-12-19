@@ -208,6 +208,7 @@ For clients that read MCP resources, each job's files are available by URI:
 | `secondo://jobs/{id}/result` | The result envelope as JSON: final once the job has finished, its current state while it runs |
 | `secondo://jobs/{id}/log` | The backend's raw output, one JSON event per line; the last 1 MiB |
 | `secondo://jobs/{id}/diff` | The diff a review (or a challenge of git changes) read, or the change a delegate job made |
+| `secondo://jobs/{id}/commands` | The shell commands a delegate job's backend ran, as JSON |
 
 ### Delegate
 
@@ -249,6 +250,14 @@ When the job ends, secondo commits what is left in the worktree to the branch
 `take`, the commands to bring the change in: `git cherry-pick` or
 `git diff ... | git apply`. A job that changed nothing makes no branch. Work
 from a job that failed or timed out is collected the same way.
+
+The result also lists the shell commands the backend ran: `commands` (the
+first 100, each with `command`, `exit_code` and `status`), `commands_total`
+and `commands_resource`, which has them all. They come from the CLI's event
+log: Claude Code `Bash` tool calls, whose exit code is 0 on success and
+read from the tool's "Exit code N" message on failure, and Codex
+`command_execution` items. A command still running when the job stopped
+has status `unknown`.
 
 When a server starts, it removes worktree directories that jobs left behind
 (a killed server, say) an hour after the job ended, and deletes the `secondo/<job-id>` branches of

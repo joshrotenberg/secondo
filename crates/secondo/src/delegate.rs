@@ -287,6 +287,9 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     let diff_path = dir.join("diff.patch");
     let job_id = id.clone();
     let after_run = Box::new(move |envelope: &mut Envelope| {
+        if let Some(job_dir) = diff_path.parent() {
+            record_commands(backend, job_dir, &job_id, envelope);
+        }
         collect(&collect_start, &branch, &job_id, &diff_path, envelope);
     }) as secondo_core::AfterRun;
     let (root, wt) = (start.repo_root.clone(), start.worktree.clone());
@@ -324,6 +327,35 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
 /// Commit what the backend left, and put the branch, changed files and how
 /// to take the change into the result. Runs whether or not the job
 /// succeeded, so partial work is kept.
+/// Commands listed in the result; the resource has all of them.
+const RESULT_COMMANDS: usize = 100;
+
+/// Read the commands from the job log, write them all to `commands.json`,
+/// and add the first ones to the result.
+fn record_commands(backend: BackendKind, job_dir: &Path, job_id: &str, envelope: &mut Envelope) {
+    let log = std::fs::read_to_string(job_dir.join("log.jsonl")).unwrap_or_default();
+    let all = secondo_backends::commands::commands(backend, log.lines());
+    let text = serde_json::to_string_pretty(&all).unwrap_or_else(|_| "[]".to_string());
+    let written = std::fs::write(job_dir.join("commands.json"), text).is_ok();
+    let result = envelope.result.get_or_insert_with(|| json!({}));
+    if !result.is_object() {
+        *result = json!({ "answer": result.clone() });
+    }
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert(
+            "commands".to_string(),
+            json!(all.iter().take(RESULT_COMMANDS).collect::<Vec<_>>()),
+        );
+        obj.insert("commands_total".to_string(), json!(all.len()));
+        if written {
+            obj.insert(
+                "commands_resource".to_string(),
+                json!(format!("secondo://jobs/{job_id}/commands")),
+            );
+        }
+    }
+}
+
 fn collect(
     start: &DelegateStart,
     branch: &str,

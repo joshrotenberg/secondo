@@ -124,6 +124,13 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
             "text/x-diff",
             "The diff a review job (or a challenge of git changes) read.",
         ),
+        file(
+            "commands",
+            "Job commands",
+            "commands.json",
+            "application/json",
+            "The shell commands a delegate job's backend ran, with exit codes where the CLI reports them.",
+        ),
     ]
 }
 
