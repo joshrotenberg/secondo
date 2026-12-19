@@ -599,6 +599,45 @@ pub struct DelegateChanges {
     pub stat: String,
     /// Size of the diff file.
     pub diff_bytes: u64,
+    /// `.git` entries the run left below the worktree root, removed before
+    /// collecting, relative to the worktree.
+    pub removed_git_entries: Vec<String>,
+}
+
+/// Remove every `.git` file or directory below `wt` except its own. A run
+/// cannot make a real submodule (the common git directory is denied to
+/// it), and git started by secondo outside the sandbox would read a
+/// planted one's config, which can run commands (filters). Symlinks are not
+/// followed.
+fn remove_nested_git(wt: &Path) -> Vec<String> {
+    fn walk(dir: &Path, wt: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if entry.file_name() == ".git" && dir != wt {
+                let removed = if meta.is_dir() {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+                if removed.is_ok() {
+                    let rel = path.strip_prefix(wt).unwrap_or(&path);
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            } else if meta.is_dir() && !(dir == wt && entry.file_name() == ".git") {
+                walk(&path, wt, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(wt, wt, &mut out);
+    out.sort();
+    out
 }
 
 /// After a delegate run: commit everything left in the worktree, point
@@ -634,6 +673,7 @@ pub fn collect_delegate(
     };
     let root = &start.repo_root;
     let fail = |what: &str, e: String| internal(format!("{what}: {e}"));
+    let removed_git_entries = remove_nested_git(wt);
     run_wt(&["add", "-A"], &[]).map_err(|e| fail("git add failed", e))?;
     let staged = run_wt(&["diff", "--cached", "--name-only"], &[])
         .map_err(|e| fail("git diff --cached failed", e))?;
@@ -674,7 +714,10 @@ pub fn collect_delegate(
         .collect();
     if changed_files.is_empty() {
         let _ = std::fs::write(diff_path, "");
-        return Ok(DelegateChanges::default());
+        return Ok(DelegateChanges {
+            removed_git_entries,
+            ..DelegateChanges::default()
+        });
     }
     git(root, &["branch", "-f", branch, &head], &[])
         .map_err(|e| fail("could not create the branch", e))?;
@@ -687,6 +730,7 @@ pub fn collect_delegate(
         changed_files,
         stat,
         diff_bytes,
+        removed_git_entries,
     })
 }
 
@@ -798,6 +842,54 @@ mod tests {
         );
         // The branch is in the caller's repository.
         run(repo.path(), &["rev-parse", "--verify", "secondo/j-link"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_removes_a_planted_submodule_repository() {
+        let repo = repo();
+        // The base has a submodule entry; the worktree gets an empty dir.
+        let head = git_line(repo.path(), &["rev-parse", "HEAD"], &[]).unwrap();
+        run(
+            repo.path(),
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},sub"),
+            ],
+        );
+        run(repo.path(), &["commit", "-q", "-m", "sub"]);
+        let (s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+
+        // The backend makes `sub` a repository whose config runs a command
+        // when git refreshes its index.
+        let marker = s.path().join("ran");
+        let sub = wt.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        run(&sub, &["init", "-q"]);
+        std::fs::write(sub.join("f"), "f\n").unwrap();
+        std::fs::write(sub.join(".gitattributes"), "f filter=x\n").unwrap();
+        run(&sub, &["add", "f", ".gitattributes"]);
+        std::fs::write(
+            sub.join(".git").join("config"),
+            format!(
+                "[filter \"x\"]\n\tclean = sh -c 'touch {}; cat'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        // Make the index entry stale so status rereads the file.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(sub.join("f"), "f\n").unwrap();
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+
+        let changes =
+            collect_delegate(&start, "secondo/j-sub", "m", &job.join("diff.patch")).unwrap();
+        assert!(!marker.exists(), "a command from the planted submodule ran");
+        assert_eq!(changes.removed_git_entries, vec!["sub/.git"]);
+        assert!(!sub.join(".git").exists());
     }
 
     #[test]

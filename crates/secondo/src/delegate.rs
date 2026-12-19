@@ -278,6 +278,13 @@ fn collect(
     let message = format!("secondo delegate {job_id}");
     let fields = match git::collect_delegate(start, branch, &message, diff_path) {
         Ok(changes) => {
+            if !changes.removed_git_entries.is_empty() {
+                envelope.warnings.push(format!(
+                    "removed .git entries the run created inside the worktree, which secondo \
+                     does not collect: {}",
+                    changes.removed_git_entries.join(", ")
+                ));
+            }
             let take = changes.branch.as_ref().map(|b| take_steps(start, b));
             json!({
                 "branch": changes.branch,
