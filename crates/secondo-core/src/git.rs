@@ -764,7 +764,8 @@ pub struct DelegateChanges {
     /// link, and base links the run turned into directories.
     pub removed_symlinks: Vec<String>,
     /// Base links whose resolution could not be followed to the end (too
-    /// many links or steps), so every new link was left out.
+    /// many links or steps, or an outside link that cannot be read or
+    /// depends on the process following it), so every new link was left out.
     pub unresolved_links: Vec<String>,
     /// The run's own commits touched symlinks, so the result was made one
     /// commit on the base.
