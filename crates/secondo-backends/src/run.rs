@@ -55,23 +55,73 @@ pub(crate) async fn run(
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
-    let child = command
+    let mut child = command
         .spawn()
         .map_err(|e| format!("could not start `{}`: {e}", display(program, args)))?;
     // Kills the group on every way out: timeout, a dropped call, shutdown.
-    let _group = GroupGuard(child.id());
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(output)) => Ok(Output {
-            success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        }),
-        Ok(Err(e)) => Err(format!("`{}` failed: {e}", display(program, args))),
-        Err(_) => Err(format!(
-            "`{}` did not finish within {} seconds",
-            display(program, args),
-            timeout.as_secs()
-        )),
+    let group = GroupGuard(child.id());
+    let stdout = reader(child.stdout.take());
+    let stderr = reader(child.stderr.take());
+    // Finish when the process exits, not when its output closes: a CLI can
+    // leave a background child holding stdout.
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => return Err(format!("`{}` failed: {e}", display(program, args))),
+        Err(_) => {
+            return Err(format!(
+                "`{}` did not finish within {} seconds",
+                display(program, args),
+                timeout.as_secs()
+            ));
+        }
+    };
+    // Stop what it left running, which closes the pipes, then take what
+    // was read. Where the group cannot be killed (Windows), stop waiting
+    // after a moment.
+    drop(group);
+    let drain = Duration::from_millis(500);
+    let stdout = stdout.take(drain).await;
+    let stderr = stderr.take(drain).await;
+    Ok(Output {
+        success: status.success(),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
+/// Reads a pipe in the background into a buffer that can be taken before
+/// the pipe closes.
+struct Reader {
+    buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+fn reader(pipe: Option<impl tokio::io::AsyncRead + Unpin + Send + 'static>) -> Reader {
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = buf.clone();
+    let task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let Some(mut pipe) = pipe else { return };
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = pipe.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            if let Ok(mut b) = sink.lock() {
+                b.extend_from_slice(&chunk[..n]);
+            }
+        }
+    });
+    Reader { buf, task }
+}
+
+impl Reader {
+    async fn take(self, wait: Duration) -> Vec<u8> {
+        let mut task = self.task;
+        if tokio::time::timeout(wait, &mut task).await.is_err() {
+            task.abort();
+        }
+        self.buf.lock().map(|b| b.clone()).unwrap_or_default()
     }
 }
 
@@ -149,6 +199,40 @@ pub(crate) fn parse_version(stdout: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_probe_that_leaves_a_child_holding_stdout_finishes_on_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("child.pid");
+        let script = format!(
+            "(sleep 30; echo x) & echo $! > '{}'; echo '2.1.353 (Claude Code)'; exit 0",
+            pidfile.display()
+        );
+        let started = std::time::Instant::now();
+        let out = run(
+            Path::new("/bin/sh"),
+            &["-c", &script],
+            &[],
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(out.success);
+        assert_eq!(out.stdout.trim(), "2.1.353 (Claude Code)");
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err());
+    }
 
     #[cfg(unix)]
     #[tokio::test]
