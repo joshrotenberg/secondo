@@ -52,14 +52,15 @@ impl SetupPaths {
 }
 
 /// The state directory and both host plugins, as `secondo doctor` prints
-/// them. Returns the report and whether the state directory is usable.
+/// them. Returns the report and whether it has no problems: the state
+/// directory is usable and no plugin check printed a `problem:` line.
 pub fn render_setup(
     paths: &SetupPaths,
     workspace: &Path,
     user_config: Option<&Path>,
 ) -> (String, bool) {
     let (mut out, state_ok) = render_state(paths.state_dir.as_deref().map_err(String::as_str));
-    out.push_str(&render_claude(paths.claude_dir.as_deref(), workspace));
+    let mut plugins = render_claude(paths.claude_dir.as_deref(), workspace);
     let default = crate::serve::DEFAULT_WAIT_SECONDS;
     let longest_wait = crate::config::load(user_config, Some(workspace))
         .map(|c| {
@@ -75,8 +76,14 @@ pub fn render_setup(
             .unwrap_or(default)
         })
         .unwrap_or(default);
-    out.push_str(&render_codex(paths.codex_home.as_deref(), longest_wait));
-    (out, state_ok)
+    plugins.push_str(&render_codex(paths.codex_home.as_deref(), longest_wait));
+    // An installed plugin that cannot work is as much a failure as an
+    // unusable state directory; `next:` steps alone are advice.
+    let plugins_ok = !plugins
+        .lines()
+        .any(|l| l.trim_start().starts_with("problem:"));
+    out.push_str(&plugins);
+    (out, state_ok && plugins_ok)
 }
 
 /// The `problem:` and `next:` lines of a report.
@@ -460,9 +467,16 @@ trusted_hash = "sha256:z"
             claude_dir: None,
             codex_home: Some(home),
         };
-        let (out, _) = render_setup(&paths, dir.path(), Some(&user));
+        let (out, ok) = render_setup(&paths, dir.path(), Some(&user));
         assert!(out.contains("tool timeout: 660 s"), "{out}");
         assert!(!out.contains("problem: tool_timeout_sec"), "{out}");
+        assert!(ok, "{out}");
+
+        // A plugin problem fails the report.
+        let codex = paths.codex_home.clone().unwrap();
+        write(&codex.join("config.toml"), "not toml [[[\n");
+        let (out, ok) = render_setup(&paths, dir.path(), Some(&user));
+        assert!(out.contains("problem:") && !ok, "{out}");
     }
 
     #[test]

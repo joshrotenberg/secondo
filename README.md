@@ -36,7 +36,8 @@ secondo doctor
 
 `secondo doctor` reports which backend CLIs are installed, their versions and
 whether they are signed in. It runs only each CLI's `--version` and status
-command, never a model, and exits 1 when no backend is installed:
+command, never a model. It exits 1 when no backend is installed or when any
+check prints a `problem:` line (config files, state directory, host plugins):
 
 ```text
 claude: 2.1.353 (tested), signed in (claude.ai)
