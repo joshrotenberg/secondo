@@ -1,0 +1,42 @@
+# Testing
+
+How secondo is tested, and which tests cover each class of bug that the
+design set out to prevent. `crates/secondo/tests/coverage.rs` checks this
+file: every test named in the table must exist. It also checks that every
+error code and every MCP tool has a test.
+
+## Layers
+
+| Layer | Where | What |
+|---|---|---|
+| Unit | `#[cfg(test)]` modules in each crate | Parsers, argument building, config, git targets, redaction |
+| Fake backend | `crates/secondo/tests/jobs.rs` | The real server over stdio, driving `secondo-fake-<name>` scripts that replay recorded CLI output (`crates/secondo/src/fake.rs`) |
+| Probes | `crates/secondo-backends/tests/probe_fake.rs` | `--version` and sign-in checks against fake CLIs |
+| Plugins and CLI | `crates/secondo/tests/plugins.rs`, `cli.rs` | Plugin manifests, skills, slash commands, `secondo` subcommands |
+| Live | `crates/secondo/tests/live.rs` | Opt-in runs against the real CLIs, `SECONDO_LIVE=1` ([live-runs.md](live-runs.md)) |
+
+CI runs every layer but the live one on Linux, macOS and Windows.
+
+## Bug classes
+
+| Bug class | Tests |
+|---|---|
+| Leaked processes | `cancel_kills_the_process_tree`, `closing_stdin_cancels_running_jobs`, `a_timeout_kills_the_whole_process_tree`, `sigterm_stops_the_server_and_its_jobs`, `a_killed_servers_jobs_are_stopped_by_the_next_server` |
+| Jobs stuck as running | `orphans_of_stale_servers_are_failed`, `a_killed_servers_jobs_are_stopped_by_the_next_server`, `limit_counts_jobs_of_live_servers_only`, `held_call_returns_running_job_then_result_collects_it` |
+| Hook env-file and stdin failures | `a_bad_hook_invocation_exits_0_with_no_output`, `hooks_exit_zero_and_never_create_state`, `parses_a_recorded_claude_code_event`, `jobs_record_the_host_session_codex_sends` |
+| Hangs with no output | `idle_watchdog_stops_a_silent_job`, `hard_timeout_stops_the_job`, `a_git_command_that_runs_too_long_is_stopped`, `hooks_are_fast` |
+| Windows spawning and paths | `start_time_is_stable_on_windows`, `cancel_kills_the_process_tree`, `a_timeout_kills_the_whole_process_tree`, `codex_manifest_paths_resolve`, `plugin_install_runs_the_host_cli` |
+| Hardcoded sandbox and model rules | `claude_args_are_read_only_and_keep_secondo_out`, `inherit_drops_the_read_only_flags`, `write_modes_open_exactly_the_sandbox_asked_for`, `sandbox_inherit_only_in_a_snapshot_and_no_write_sandboxes`, `user_config_sets_backend_and_model_defaults` |
+| Install and auth checks | `claude_fake_signed_in`, `codex_fake_stored_login_rejected`, `missing_override_reports_not_installed`, `a_signed_out_backend_is_backend_signed_out`, `claude_plugin_scope_and_settings_precedence`, `codex_plugin_trust_approval_and_timeout` |
+| Commands hidden from the agent | `slash_commands_call_real_tools_and_stay_visible_to_the_agent`, `both_plugins_ship_the_same_skill` |
+| Review input crashes | `binary_files_are_skipped_and_large_diffs_cut`, `symlinks_and_submodules_are_skipped`, `root_commit_diffs_against_the_empty_tree`, `findings_citing_lines_past_the_file_lose_their_lines`, `empty_working_tree_is_nothing_to_review` |
+| Output and rendering | `claude_garbage_is_returned_raw`, `findings_text_that_is_not_json_is_raw`, `fenced_json_is_accepted`, `output_is_host_json_and_capped`, `lists_tools_with_output_schemas` |
+| CI broken by CLI releases | `unreadable_version_is_a_problem_not_a_failure`, `versions_below_the_minimum_are_too_old`, `parses_claude_version`, `parses_codex_version`, `unreadable_output_is_unknown_with_the_cli_message` |
+| Recursion | `ask_refuses_inside_a_job`, `ask_refuses_when_an_ancestor_is_a_running_job`, `config_set_refuses_inside_a_job`, `setup_and_argument_failures_have_their_own_codes` |
+| Delegate escaping its worktree | `delegate_commits_to_a_branch_and_leaves_the_caller_alone`, `protected_git_paths_cover_the_whole_common_dir`, `collect_removes_a_planted_submodule_repository`, `delegate_runs_none_of_the_repositorys_hooks`, `delegate_refuses_a_claude_code_too_old_to_require_its_sandbox` |
+
+## Error codes not reached by a test
+
+`internal` marks a failure of secondo itself (a database or filesystem error
+on its own state). No test forces one; the state directory failures that a
+user can cause are `setup_error` and are tested.

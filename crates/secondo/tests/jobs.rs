@@ -214,6 +214,36 @@ fn alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(windows)]
+fn alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: plain Win32 calls on a handle this function opens and closes.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code) != 0;
+        CloseHandle(handle);
+        ok && code == STILL_ACTIVE as u32
+    }
+}
+
+/// Wait up to five seconds for a process to exit.
+async fn gone(pid: u32) -> bool {
+    for _ in 0..50 {
+        if !alive(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
 #[tokio::test]
 async fn ask_claude_completes() {
     let dir = tempfile::tempdir().unwrap();
@@ -424,12 +454,7 @@ async fn cancel_kills_the_process_tree() {
         envelope["job"]["session"].is_null(),
         "Claude Code never reported a session: {envelope}"
     );
-    #[cfg(unix)]
-    {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!alive(child), "grandchild {child} survived the cancel");
-    }
-    let _ = child;
+    assert!(gone(child).await, "grandchild {child} survived the cancel");
     server.close().await;
 }
 
@@ -452,12 +477,7 @@ async fn closing_stdin_cancels_running_jobs() {
         .unwrap();
     let state_dir = dir.path().join("state");
     server.close().await;
-    #[cfg(unix)]
-    {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!alive(child), "grandchild {child} survived server exit");
-    }
-    let _ = child;
+    assert!(gone(child).await, "grandchild {child} survived server exit");
     let result: Value = serde_json::from_str(
         &std::fs::read_to_string(state_dir.join("jobs").join(&id).join("result.json")).unwrap(),
     )
@@ -1233,17 +1253,6 @@ async fn slow_job(server: &mut Server, dir: &Path) -> (String, u32) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("no backend pid for {id}");
-}
-
-#[cfg(unix)]
-async fn gone(pid: u32) -> bool {
-    for _ in 0..100 {
-        if !secondo_core::alive(pid) {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    false
 }
 
 #[cfg(unix)]
@@ -2117,5 +2126,166 @@ async fn the_stop_hook_starts_no_fsmonitor() {
     let (out, _) = hook(dir.path(), "claude", &stop, &[]);
     assert!(out.contains("block"), "the gate still runs: {out}");
     assert!(!marker.exists(), "the hook started the fsmonitor");
+    server.close().await;
+}
+
+/// The error code of a failed call.
+fn code_of(envelope: &Value, is_error: bool) -> String {
+    assert!(is_error, "{envelope}");
+    envelope["error"]["code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[tokio::test]
+async fn setup_and_argument_failures_have_their_own_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let (out, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "workspace": "relative/path"}),
+        )
+        .await;
+    assert_eq!(code_of(&out, is_error), "workspace_unresolved");
+    let missing = dir.path().join("no-such-dir");
+    let (out, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "workspace": missing}),
+        )
+        .await;
+    assert_eq!(code_of(&out, is_error), "workspace_unresolved");
+    server.close().await;
+
+    // A backend that is not installed.
+    let dir = tempfile::tempdir().unwrap();
+    let nowhere = dir.path().join("nowhere").join("claude");
+    let nowhere = nowhere.to_str().unwrap();
+    let mut server = Server::start(
+        dir.path(),
+        &claude_script(),
+        &codex_script(),
+        &[("SECONDO_CLAUDE_BIN", nowhere)],
+    )
+    .await;
+    let (out, is_error, _) = server
+        .call("secondo_ask", json!({"question": "q", "backend": "claude"}))
+        .await;
+    assert_eq!(code_of(&out, is_error), "backend_missing");
+    server.close().await;
+
+    // A server running inside a job refuses to start jobs.
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(
+        dir.path(),
+        &claude_script(),
+        &codex_script(),
+        &[("SECONDO_DEPTH", "1")],
+    )
+    .await;
+    let (out, is_error, _) = server
+        .call("secondo_ask", json!({"question": "q", "backend": "claude"}))
+        .await;
+    assert_eq!(code_of(&out, is_error), "recursion_refused");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn a_signed_out_backend_is_backend_signed_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let claude = format!(
+        "#version 2.1.353 (Claude Code)\n{}#exit 1\n",
+        include_str!("../../secondo-backends/fixtures/claude-2.1.353-signed-out.jsonl")
+    );
+    let codex = format!(
+        "#version codex-cli 0.179.0\n#stderr {}#exit 1\n",
+        include_str!("../../secondo-backends/fixtures/codex-0.179.0-signed-out.stderr")
+    );
+    let mut server = Server::start(dir.path(), &claude, &codex, &[]).await;
+    for (backend, login) in [("claude", "claude auth login"), ("codex", "codex login")] {
+        let (out, is_error, _) = server
+            .call("secondo_ask", json!({"question": "q", "backend": backend}))
+            .await;
+        assert_eq!(code_of(&out, is_error), "backend_signed_out", "{backend}");
+        assert_eq!(out["error"]["retryable"], false, "{out}");
+        assert!(
+            out["error"]["message"].as_str().unwrap().contains(login),
+            "{out}"
+        );
+    }
+    server.close().await;
+}
+
+#[tokio::test]
+async fn a_cancelled_job_reports_job_cancelled_and_others_cannot_cancel_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let claude = format!("#version 2.1.353 (Claude Code)\n#hang\n{CLAUDE_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude, &codex_script(), &[]).await;
+    let (envelope, _, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "wait_seconds": 0}),
+        )
+        .await;
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+
+    // A second server on the same state directory sees the job but does not
+    // own it.
+    let other = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let mut second = Server::start(
+        other.path(),
+        &claude_script(),
+        &codex_script(),
+        &[("SECONDO_STATE_DIR", state.to_str().unwrap())],
+    )
+    .await;
+    let (out, is_error, _) = second
+        .call("secondo_job_cancel", json!({"job_id": id}))
+        .await;
+    assert_eq!(code_of(&out, is_error), "job_not_owned");
+    second.close().await;
+
+    let (out, is_error, _) = server
+        .call("secondo_job_cancel", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{out}");
+    let (out, is_error, _) = server
+        .call(
+            "secondo_job_result",
+            json!({"job_id": id, "wait_seconds": 0}),
+        )
+        .await;
+    assert_eq!(code_of(&out, is_error), "job_cancelled");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn a_timeout_kills_the_whole_process_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), "#child\n#hang\n", &codex_script(), &[]).await;
+    let (envelope, _, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "wait_seconds": 0, "timeout_seconds": 1}),
+        )
+        .await;
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    let child: u32 = server
+        .wait_for_file("secondo-fake-claude.child")
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+    let (out, is_error, _) = server
+        .call(
+            "secondo_job_result",
+            json!({"job_id": id, "wait_seconds": 30}),
+        )
+        .await;
+    assert_eq!(code_of(&out, is_error), "job_timeout");
+    assert!(gone(child).await, "grandchild {child} survived the timeout");
     server.close().await;
 }

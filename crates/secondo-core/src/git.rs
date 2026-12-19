@@ -880,6 +880,23 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn a_failed_worktree_add_is_worktree_failed() {
+        let repo = repo();
+        let target = tempfile::tempdir().unwrap();
+        // git refuses a worktree at a directory that already has files.
+        let worktree = target.path().join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(worktree.join("busy.txt"), "x").unwrap();
+        let err = add_worktree(repo.path(), &worktree, "HEAD").unwrap_err();
+        assert_eq!(err.code, ErrorCode::WorktreeFailed, "{err:?}");
+        assert!(
+            err.message.contains("git worktree add failed"),
+            "{}",
+            err.message
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn delegate_runs_none_of_the_repositorys_hooks() {

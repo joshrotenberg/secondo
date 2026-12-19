@@ -853,6 +853,30 @@ const SESSION_NOT_FOUND: [&str; 2] = [
     "no rollout found for thread id",
 ];
 
+/// What each CLI prints when it has no usable sign-in.
+const SIGNED_OUT: [&str; 2] = [
+    // Claude Code 2.1.353 ("Not logged in · Please run /login ...") and
+    // codex-cli 0.179.0 ("Error: Not logged in. Run `codex login` ...")
+    "Not logged in",
+    // Claude Code with a rejected ANTHROPIC_API_KEY
+    "Invalid API key",
+];
+
+/// Turn a failure that says the CLI is not signed in into
+/// `backend_signed_out`, naming the command that fixes it.
+fn mark_signed_out(parsed: &mut Parsed, exit: &Exit, login: &str) {
+    if let Some(error) = parsed.error.as_mut() {
+        let says = |text: &str| SIGNED_OUT.iter().any(|m| text.contains(m));
+        if error.code == ErrorCode::BackendFailed
+            && (says(&exit.stderr_tail) || says(&error.message))
+        {
+            error.code = ErrorCode::BackendSignedOut;
+            error.retryable = false;
+            error.message = format!("{} (run `{login}`)", error.message);
+        }
+    }
+}
+
 /// Turn a failure that says the resumed session does not exist into
 /// `session_not_found`.
 fn mark_session_not_found(parsed: &mut Parsed, exit: &Exit) {
@@ -1062,6 +1086,7 @@ impl OutputParser for ClaudeParser {
             parsed.error = Some(backend_failed(exit, "claude"));
         }
         mark_session_not_found(&mut parsed, exit);
+        mark_signed_out(&mut parsed, exit, "claude auth login");
         parsed
     }
 }
@@ -1201,6 +1226,7 @@ impl OutputParser for CodexParser {
             }
         }
         mark_session_not_found(&mut parsed, exit);
+        mark_signed_out(&mut parsed, exit, "codex login");
         parsed
     }
 }
@@ -1240,6 +1266,33 @@ mod tests {
         assert_eq!(session.provider_id, "11111111-2222-4333-8444-555555555555");
         assert!(session.resume.starts_with("claude --resume "));
         assert!(parsed.usage.unwrap().input_tokens > 0);
+    }
+
+    #[test]
+    fn a_signed_out_cli_is_backend_signed_out() {
+        let mut p = ClaudeParser::new(None, vec![], Shape::Answer);
+        feed(
+            &mut p,
+            include_str!("../fixtures/claude-2.1.353-signed-out.jsonl"),
+        );
+        let exit = Exit {
+            code: Some(1),
+            ..ok_exit()
+        };
+        let e = Box::new(p).finish(&exit).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendSignedOut, "{e:?}");
+        assert!(!e.retryable);
+        assert!(e.message.contains("claude auth login"), "{}", e.message);
+
+        let p = CodexParser::new(vec![], Shape::Answer);
+        let exit = Exit {
+            code: Some(1),
+            stderr_tail: include_str!("../fixtures/codex-0.179.0-signed-out.stderr").into(),
+            stopped: None,
+        };
+        let e = Box::new(p).finish(&exit).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendSignedOut, "{e:?}");
+        assert!(e.message.contains("codex login"), "{}", e.message);
     }
 
     #[test]
