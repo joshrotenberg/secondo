@@ -293,25 +293,57 @@ pub fn render_codex(codex_home: Option<&Path>, longest_wait: u64) -> String {
         }
     }
 
-    let trusted: Vec<&str> = CODEX_HOOK_EVENTS
+    // Codex runs a plugin hook only while the plugin's files hash to what
+    // was approved, so an approval made before the plugin changed no
+    // longer counts.
+    let content_hash = installed_plugin(home).map(|dir| plugin_content_hash(&dir));
+    let states = config
+        .as_ref()
+        .and_then(|c| c.get("hooks")?.get("state")?.as_table());
+    let approval = |event: &str| -> Option<&toml::Value> {
+        let prefix = format!("{PLUGIN}:hooks/hooks.json:{event}:");
+        states?
+            .iter()
+            .find(|(k, _)| k.starts_with(&prefix))
+            .map(|(_, v)| v)
+    };
+    let stale: Vec<&str> = CODEX_HOOK_EVENTS
         .iter()
         .copied()
         .filter(|event| {
-            let prefix = format!("{PLUGIN}:hooks/hooks.json:{event}:");
-            config
-                .as_ref()
-                .and_then(|c| c.get("hooks")?.get("state")?.as_table())
-                .is_some_and(|state| state.keys().any(|k| k.starts_with(&prefix)))
+            let approved = approval(event).and_then(|a| a.get("trusted_content_hash")?.as_str());
+            matches!((approved, &content_hash), (Some(a), Some(Ok(h))) if a != h)
         })
         .collect();
+    let pinned = CODEX_HOOK_EVENTS
+        .iter()
+        .any(|e| approval(e).is_some_and(|a| a.get("trusted_content_hash").is_some()));
+    if let (true, Some(Err(e))) = (pinned, &content_hash) {
+        let _ = writeln!(
+            out,
+            "  problem: could not hash the installed plugin to check its hook approvals: {e}"
+        );
+    }
     let untrusted: Vec<&str> = CODEX_HOOK_EVENTS
         .iter()
         .copied()
-        .filter(|e| !trusted.contains(e))
+        .filter(|e| approval(e).is_none())
         .collect();
-    if untrusted.is_empty() {
+    if !stale.is_empty() {
+        let _ = writeln!(
+            out,
+            "  hooks: {} approved for an earlier version of the plugin ({}); Codex skips them",
+            stale.len(),
+            stale.join(", ")
+        );
+        let _ = writeln!(
+            out,
+            "  next: the plugin changed since its hooks were approved; open /hooks in Codex and approve them again"
+        );
+    }
+    if untrusted.is_empty() && stale.is_empty() {
         let _ = writeln!(out, "  hooks: all {} trusted", CODEX_HOOK_EVENTS.len());
-    } else {
+    } else if !untrusted.is_empty() {
         let _ = writeln!(
             out,
             "  hooks: {} not trusted ({}); Codex skips them",
@@ -359,22 +391,80 @@ pub fn render_codex(codex_home: Option<&Path>, longest_wait: u64) -> String {
     out
 }
 
-/// The `secondo` entry of the most recently installed Codex plugin copy.
-fn installed_mcp(home: &Path) -> Option<Value> {
+/// The most recently installed Codex plugin copy.
+fn installed_plugin(home: &Path) -> Option<PathBuf> {
     let cache = home
         .join("plugins")
         .join("cache")
         .join("secondo")
         .join("secondo");
-    let newest: PathBuf = std::fs::read_dir(&cache)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter(|e| e.path().join(".mcp.json").is_file())
-        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())?
-        .path();
-    read_json(&newest.join(".mcp.json"))?
+    Some(
+        std::fs::read_dir(&cache)
+            .ok()?
+            .filter_map(Result::ok)
+            .filter(|e| e.path().join(".mcp.json").is_file())
+            .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())?
+            .path(),
+    )
+}
+
+/// The `secondo` entry of the most recently installed Codex plugin copy.
+fn installed_mcp(home: &Path) -> Option<Value> {
+    read_json(&installed_plugin(home)?.join(".mcp.json"))?
         .pointer("/mcpServers/secondo")
         .cloned()
+}
+
+/// The hash Codex keeps as `trusted_content_hash` when hooks are approved:
+/// sha256 over every entry of the plugin directory, depth first in name
+/// order, as Codex's `plugin_content_hash` computes it.
+fn plugin_content_hash(root: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    if !std::fs::symlink_metadata(root)?.is_dir() {
+        return Err(std::io::Error::other("plugin root is not a directory"));
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"codex-plugin-bundle-v1");
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let relative = path.strip_prefix(root).map_err(std::io::Error::other)?;
+        if relative
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|name| {
+                matches!(name, "__pycache__" | ".venv")
+                    || name.ends_with(".pyc")
+                    || name.ends_with(".egg-info")
+            })
+        {
+            continue;
+        }
+        let name = relative.as_os_str().as_encoded_bytes();
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name);
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if metadata.is_dir() {
+            hash.update(b"directory");
+            let mut entries = std::fs::read_dir(&path)?.collect::<Result<Vec<_>, _>>()?;
+            entries.sort_by_key(std::fs::DirEntry::file_name);
+            pending.extend(entries.iter().rev().map(std::fs::DirEntry::path));
+        } else if metadata.is_file() {
+            let bytes = std::fs::read(&path)?;
+            hash.update(b"file");
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(&bytes);
+        } else {
+            return Err(std::io::Error::other("unsupported plugin entry type"));
+        }
+    }
+    let digest = hash.finalize();
+    Ok(format!(
+        "sha256:{}",
+        digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    ))
 }
 
 /// `path` with symlinks resolved, or as given when it does not exist.
@@ -472,6 +562,93 @@ trusted_hash = "sha256:z"
         );
         let out = render_codex(Some(home), 600);
         assert!(out.contains("tool timeout: 660.5 s"), "{out}");
+    }
+
+    #[test]
+    fn codex_hooks_approved_for_other_plugin_contents_are_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let plugin = home.join("plugins/cache/secondo/secondo/local");
+        write(
+            &plugin.join(".mcp.json"),
+            r#"{"mcpServers":{"secondo":{}}}"#,
+        );
+        write(&plugin.join("skills/a/SKILL.md"), "one");
+        let current = plugin_content_hash(&plugin).unwrap();
+        // Bytecode is left out, as Codex leaves it out.
+        write(&plugin.join("__pycache__/x.pyc"), "bytes");
+        assert_eq!(plugin_content_hash(&plugin).unwrap(), current);
+        let config = |hash: &str| {
+            let mut text = "[plugins.\"secondo@secondo\"]\nenabled = true\n".to_string();
+            for event in CODEX_HOOK_EVENTS {
+                text.push_str(&format!(
+                    "[hooks.state.\"secondo@secondo:hooks/hooks.json:{event}:0:0\"]\ntrusted_hash = \"sha256:x\"\ntrusted_content_hash = \"{hash}\"\n"
+                ));
+            }
+            text
+        };
+        write(&home.join("config.toml"), &config(&current));
+        let out = render_codex(Some(home), 120);
+        assert!(out.contains("hooks: all 4 trusted"), "{out}");
+
+        // A skill edit changes the hash, and Codex then skips every hook.
+        write(&plugin.join("skills/a/SKILL.md"), "two");
+        let out = render_codex(Some(home), 120);
+        assert!(
+            out.contains("4 approved for an earlier version of the plugin"),
+            "{out}"
+        );
+        assert!(out.contains("approve them again"), "{out}");
+
+        // Stale and missing approvals are both reported.
+        let text = config(&current).replace(
+            "[hooks.state.\"secondo@secondo:hooks/hooks.json:session_end:0:0\"]",
+            "[hooks.state.\"other@other:hooks/hooks.json:session_end:0:0\"]",
+        );
+        write(&home.join("config.toml"), &text);
+        let out = render_codex(Some(home), 120);
+        assert!(out.contains("3 approved for an earlier version"), "{out}");
+        assert!(out.contains("1 not trusted (session_end)"), "{out}");
+    }
+
+    #[test]
+    fn plugin_content_hash_matches_codex() {
+        // The walk Codex does: depth first, entries in name order.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("b.txt"), "b");
+        write(&root.join("a/c.txt"), "c");
+        let mut expected = sha2::Sha256::new();
+        use sha2::Digest;
+        expected.update(b"codex-plugin-bundle-v1");
+        for (name, kind, body) in [
+            ("", "directory", None),
+            ("a", "directory", None),
+            // Codex hashes the path as the platform spells it.
+            (
+                Path::new("a").join("c.txt").to_str().unwrap(),
+                "file",
+                Some("c"),
+            ),
+            ("b.txt", "file", Some("b")),
+        ] {
+            expected.update((name.len() as u64).to_le_bytes());
+            expected.update(name.as_bytes());
+            expected.update(kind.as_bytes());
+            if let Some(body) = body {
+                expected.update((body.len() as u64).to_le_bytes());
+                expected.update(body.as_bytes());
+            }
+        }
+        let expected: String = expected
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            plugin_content_hash(root).unwrap(),
+            format!("sha256:{expected}")
+        );
     }
 
     #[test]
