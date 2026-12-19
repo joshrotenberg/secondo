@@ -440,13 +440,15 @@ fn snapshot_commit(
 /// whose stat matches only when it is older than the index file itself;
 /// a copy with a new time would make a same-size edit from the second of
 /// the last index write look clean, and leave it out of the snapshot.
+/// The time and bytes come from one open file, so an index git replaces
+/// meanwhile cannot pair old entries with a newer time; the copy is a new
+/// file, writable whatever the original's mode.
 fn copy_index(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::copy(from, to)?;
-    let modified = std::fs::metadata(from)?.modified()?;
-    std::fs::File::options()
-        .write(true)
-        .open(to)?
-        .set_modified(modified)
+    let mut src = std::fs::File::open(from)?;
+    let modified = src.metadata()?.modified()?;
+    let mut dst = std::fs::File::create(to)?;
+    std::io::copy(&mut src, &mut dst)?;
+    dst.set_modified(modified)
 }
 
 /// Prepare a target: snapshot, diff file and coverage, and a detached
