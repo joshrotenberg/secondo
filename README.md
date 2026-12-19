@@ -5,7 +5,7 @@ a task, from Claude Code, Codex or any MCP client.
 
 > Status: in development. `secondo serve`, `secondo doctor`, `secondo_backends`,
 > `secondo_config`, `secondo_ask`, `secondo_review`, `secondo_challenge`, `secondo_delegate`
-> and the job tools work; delegate's slash command is still to come. This README
+> and the job tools work; resuming a delegate job (`continue_from`) is still to come. This README
 > describes the v0.1 target and is written first, so the code can be built to
 > it. The tool table says what works today.
 
@@ -85,7 +85,7 @@ claude plugin install secondo@secondo
 
 Or in a session: `/plugin install secondo --marketplace joshrotenberg/secondo`.
 Slash commands: `/secondo:review`, `/secondo:challenge`, `/secondo:ask`,
-`/secondo:jobs`, `/secondo:setup`, `/secondo:feedback`.
+`/secondo:delegate`, `/secondo:jobs`, `/secondo:setup`, `/secondo:feedback`.
 
 Codex:
 
@@ -278,6 +278,7 @@ prompt per verb. Each returns an instruction to call the matching tool:
 | `secondo_ask` | `question` (required) |
 | `secondo_review` | `target` (`working_tree`, `staged`, `branch` or `commit`), `base` (needed for `branch`), `commit`, `focus` |
 | `secondo_challenge` | `subject` (required, text), `focus` |
+| `secondo_delegate` | `task` (required), `from_job` |
 
 ## Hooks
 

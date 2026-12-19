@@ -1449,8 +1449,13 @@ async fn job_files_are_resources_and_verbs_are_prompts() {
         .iter()
         .map(|p| p["name"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(names.len(), 3, "{names:?}");
-    for name in ["secondo_ask", "secondo_review", "secondo_challenge"] {
+    assert_eq!(names.len(), 4, "{names:?}");
+    for name in [
+        "secondo_ask",
+        "secondo_review",
+        "secondo_challenge",
+        "secondo_delegate",
+    ] {
         assert!(names.contains(&name.to_string()), "{names:?}");
     }
     let (prompt, _) = server
@@ -1464,6 +1469,19 @@ async fn job_files_are_resources_and_verbs_are_prompts() {
         text.contains("secondo_review")
             && text.contains("target: staged")
             && text.contains("focus: errors"),
+        "{text}"
+    );
+    let (prompt, _) = server
+        .request(
+            "prompts/get",
+            json!({"name": "secondo_delegate", "arguments": {"task": "add a test", "from_job": "j-1"}}),
+        )
+        .await;
+    let text = prompt["messages"][0]["content"]["text"].as_str().unwrap();
+    assert!(
+        text.contains("secondo_delegate")
+            && text.contains("task: add a test")
+            && text.contains("from_job: j-1"),
         "{text}"
     );
     server.close().await;
