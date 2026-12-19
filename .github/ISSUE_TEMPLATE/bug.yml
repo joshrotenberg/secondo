@@ -1,0 +1,44 @@
+name: Bug report
+description: Something secondo did wrong
+title: "fix(area): "
+labels: [bug]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: The part of secondo this is about. Replace `area` in the title with it.
+      options:
+        - review (ask, review, challenge, the stop review gate)
+        - delegate (secondo_delegate)
+        - config (config files, secondo_config)
+        - cli (CLI commands, doctor, host plugins, setup)
+        - mcp (MCP server, tool arguments, jobs, backends)
+        - ci (CI, release, packaging)
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: The call or command, and what secondo returned. Leave out anything private.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest steps that show it, such as the tool call and its arguments.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Paste the output of `secondo feedback`. It holds versions, the doctor report and recent job metadata, with your home directory shown as `~`.
+    validations:
+      required: true
