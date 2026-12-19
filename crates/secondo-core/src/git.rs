@@ -870,15 +870,15 @@ fn redirectable(
     let mut stack: Vec<State> = Vec::new();
     let mut parts: Vec<String> = link.split('/').map(str::to_string).collect();
     parts.pop();
+    let mut steps = 0;
     if target.starts_with('/') {
-        match walk_outside(Path::new("/"), split(target), root)? {
+        match walk_outside(Path::new("/"), split(target), root, &mut steps)? {
             Some(rest) => stack.push((Vec::new(), rest, 0)),
             None => return Some(out),
         }
     } else {
         stack.push((parts, split(target), 0));
     }
-    let mut steps = 0;
     while let Some((mut parts, mut queue, hops)) = stack.pop() {
         while let Some(part) = queue.pop_front() {
             steps += 1;
@@ -892,7 +892,7 @@ fn redirectable(
                         // Above the root: on outside, and back in if the
                         // rest of the path returns.
                         let parent = root.parent().unwrap_or(root);
-                        match walk_outside(parent, std::mem::take(&mut queue), root)? {
+                        match walk_outside(parent, std::mem::take(&mut queue), root, &mut steps)? {
                             Some(rest) => queue = rest,
                             None => break,
                         }
@@ -913,7 +913,9 @@ fn redirectable(
                             let mut q = split(t);
                             q.extend(queue.iter().cloned());
                             if t.starts_with('/') {
-                                if let Some(rest) = walk_outside(Path::new("/"), q, root)? {
+                                if let Some(rest) =
+                                    walk_outside(Path::new("/"), q, root, &mut steps)?
+                                {
                                     stack.push((Vec::new(), rest, hops + 1));
                                 }
                             } else {
@@ -935,22 +937,27 @@ fn redirectable(
 /// directory `root` (compared by identity, so `/tmp` for `/private/tmp`, a
 /// symlinked parent, a case variant or a `..` detour all count), `Some(None)`
 /// when it never does (a missing component ends it, as it would end the
-/// lookup), and `None` when it cannot be followed: a link that is not UTF-8
-/// or too many links.
+/// lookup), and `None` when it cannot be followed: a link that is not UTF-8,
+/// too many links or steps (`steps` is shared with the caller's walk), or a
+/// link under `/proc` or `/dev`, whose target depends on the process that
+/// follows it. Not seen: a directory of the repository reached without
+/// passing through `root`, such as a bind mount of a subdirectory.
 fn walk_outside(
     from: &Path,
     mut queue: std::collections::VecDeque<String>,
     root: &Path,
+    steps: &mut usize,
 ) -> Option<Option<std::collections::VecDeque<String>>> {
+    let root_id = dir_id(root)?;
+    let is_root = |p: &Path| dir_id(p).is_some_and(|id| id == root_id);
     let mut cur = from.to_path_buf();
     let mut hops = 0;
-    let mut steps = 0;
-    if same_dir(&cur, root) {
+    if is_root(&cur) {
         return Some(Some(queue));
     }
     while let Some(part) = queue.pop_front() {
-        steps += 1;
-        if steps > 4096 {
+        *steps += 1;
+        if *steps > 4096 {
             return None;
         }
         match part.as_str() {
@@ -965,7 +972,7 @@ fn walk_outside(
         };
         if meta.is_symlink() {
             hops += 1;
-            if hops > 64 {
+            if hops > 64 || cur.starts_with("/proc") || cur.starts_with("/dev") {
                 return None;
             }
             let target = std::fs::read_link(&cur).ok()?;
@@ -977,30 +984,24 @@ fn walk_outside(
             for p in target.split('/').rev() {
                 queue.push_front(p.to_string());
             }
-        } else if meta.is_dir() && same_dir(&cur, root) {
+        } else if meta.is_dir() && is_root(&cur) {
             return Some(Some(queue));
         }
     }
     Some(None)
 }
 
-/// Whether `a` and `b` are the same directory.
-fn same_dir(a: &Path, b: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        match (std::fs::metadata(a), std::fs::metadata(b)) {
-            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
-            _ => false,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            (Ok(x), Ok(y)) => x == y,
-            _ => false,
-        }
-    }
+/// What identifies a directory: device and inode on Unix, the canonical
+/// path elsewhere.
+#[cfg(unix)]
+fn dir_id(p: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn dir_id(p: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(p).ok()
 }
 
 /// A staged symlink [`collect_delegate`] leaves out of the result.
@@ -2291,7 +2292,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap().join("repo");
         std::fs::create_dir(&root).unwrap();
-        let root_s = root.display().to_string();
         let r =
             |link, target: &str, links| super::redirectable(link, target, links, &root).unwrap();
         let none = std::collections::HashMap::new();
@@ -2311,19 +2311,20 @@ mod tests {
         assert_eq!(r("d", "e/..", &links), vec!["e", "g"]);
         // A walk too long to finish is reported, not cut short.
         assert!(super::redirectable("d", "loop/..", &links, &root).is_none());
-        // An absolute target into the repository is walked from its root.
-        assert_eq!(
-            r("s/d", &format!("{root_s}/Y/kept"), &none),
-            vec!["y", "y/kept"]
-        );
-        // Under any spelling the filesystem resolves to the root: a `..`
-        // detour, a symlinked directory outside, `..` back in from above.
-        assert_eq!(
-            r("d", &format!("{root_s}/../repo/n/../.."), &none),
-            vec!["n"]
-        );
+        // Under any spelling the filesystem resolves to the root: an
+        // absolute path, a `..` detour, a symlinked directory outside, `..`
+        // back in from above.
         #[cfg(unix)]
         {
+            let root_s = root.display().to_string();
+            assert_eq!(
+                r("s/d", &format!("{root_s}/Y/kept"), &none),
+                vec!["y", "y/kept"]
+            );
+            assert_eq!(
+                r("d", &format!("{root_s}/../repo/n/../.."), &none),
+                vec!["n"]
+            );
             let alias = dir.path().join("alias");
             std::os::unix::fs::symlink(&root, &alias).unwrap();
             assert_eq!(
@@ -2332,6 +2333,10 @@ mod tests {
             );
         }
         assert_eq!(r("d", "../repo/n/../..", &none), vec!["n"]);
+        // A link whose target depends on the process following it fails
+        // closed.
+        #[cfg(target_os = "linux")]
+        assert!(super::redirectable("d", "/proc/self/cwd/n/../..", &none, &root).is_none());
         // A path that leaves and never returns visits nothing more.
         assert!(r("d", "../elsewhere/x", &none).is_empty());
         assert!(
