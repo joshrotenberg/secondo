@@ -15,6 +15,6 @@ pub use envelope::{
 pub use host::{alive, ancestors, kill_group, parent_pid, quick_start_time, start_time};
 pub use process::ProcessSpec;
 pub use supervisor::{
-    AfterRun, Exit, JobRequest, OnFinish, OutputParser, Parsed, StopReason, Supervisor,
+    AfterRun, Cleanup, Exit, JobRequest, OnFinish, OutputParser, Parsed, StopReason, Supervisor,
     SupervisorConfig, check_job_id, default_state_dir, home_dir, job_dir,
 };

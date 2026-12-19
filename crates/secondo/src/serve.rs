@@ -649,6 +649,14 @@ pub async fn run() -> Result<(), tower_mcp::BoxError> {
     let app = Arc::new(App::from_env());
     if let Ok(sup) = &app.supervisor {
         sup.spawn_heartbeat();
+        // Leftover worktrees and expired delegate branches, off the request
+        // path. Only the user file decides the branch TTL, and a user file
+        // that does not load prunes no branches.
+        let ttl = crate::config::load(app.user_config.as_deref(), None)
+            .ok()
+            .and_then(|c| c.branch_ttl());
+        let sup = Arc::clone(sup);
+        tokio::task::spawn_blocking(move || sup.cleanup(ttl));
     }
     let mut transport = StdioTransport::new(router(Arc::clone(&app)));
     let transport = transport.run();

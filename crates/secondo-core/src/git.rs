@@ -1050,6 +1050,45 @@ pub fn collect_delegate(
     })
 }
 
+/// What happened to a delegate branch at cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchPrune {
+    /// Deleted.
+    Deleted,
+    /// Gone already.
+    Missing,
+    /// Kept: it moved past the commit secondo made, or it is checked out,
+    /// rebased or bisected somewhere.
+    Kept,
+    /// The repository could not be read now (an unmounted volume, say);
+    /// try again later.
+    Unavailable,
+}
+
+/// Delete `branch` in the repository at `workspace` if it still points at
+/// `commit`. `git branch -D` refuses a branch that a worktree has checked
+/// out or is rebasing or bisecting.
+pub fn prune_branch(workspace: &Path, branch: &str, commit: &str) -> BranchPrune {
+    if !workspace.is_dir() || git(workspace, &["rev-parse", "--git-dir"], &[]).is_err() {
+        return BranchPrune::Unavailable;
+    }
+    let reference = format!("refs/heads/{branch}");
+    let Ok(tip) = git(
+        workspace,
+        &["rev-parse", "--verify", "--quiet", &reference],
+        &[],
+    ) else {
+        return BranchPrune::Missing;
+    };
+    if tip.trim() != commit {
+        return BranchPrune::Kept;
+    }
+    match git(workspace, &["branch", "-D", "--", branch], &[]) {
+        Ok(_) => BranchPrune::Deleted,
+        Err(_) => BranchPrune::Kept,
+    }
+}
+
 /// Remove a worktree made by [`prepare`]. Errors are ignored: a leftover
 /// directory is pruned on the next removal.
 pub fn remove_worktree(root: &Path, worktree: &Path) {
@@ -1078,6 +1117,75 @@ mod tests {
         run(dir.path(), &["add", "a.txt"]);
         run(dir.path(), &["commit", "-q", "-m", "first"]);
         dir
+    }
+
+    #[test]
+    fn a_branch_is_pruned_only_where_secondo_left_it() {
+        let repo = repo();
+        let head = git(repo.path(), &["rev-parse", "HEAD"], &[]).unwrap();
+        let head = head.trim();
+        run(repo.path(), &["branch", "secondo/j-1"]);
+        assert_eq!(
+            prune_branch(repo.path(), "secondo/j-1", head),
+            BranchPrune::Deleted
+        );
+        assert_eq!(
+            prune_branch(repo.path(), "secondo/j-1", head),
+            BranchPrune::Missing
+        );
+
+        // Moved past secondo's commit: kept.
+        run(repo.path(), &["branch", "secondo/j-2"]);
+        let other = repo.path().join("b.txt");
+        std::fs::write(&other, "two\n").unwrap();
+        run(repo.path(), &["checkout", "-q", "secondo/j-2"]);
+        run(repo.path(), &["add", "b.txt"]);
+        run(repo.path(), &["commit", "-q", "-m", "mine"]);
+        run(repo.path(), &["checkout", "-q", "main"]);
+        assert_eq!(
+            prune_branch(repo.path(), "secondo/j-2", head),
+            BranchPrune::Kept
+        );
+
+        // Checked out in a worktree: kept.
+        run(repo.path(), &["branch", "secondo/j-3"]);
+        let wt = tempfile::tempdir().unwrap();
+        let wt_path = wt.path().join("wt");
+        run(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                wt_path.to_str().unwrap(),
+                "secondo/j-3",
+            ],
+        );
+        assert_eq!(
+            prune_branch(repo.path(), "secondo/j-3", head),
+            BranchPrune::Kept
+        );
+
+        // Being rebased, so HEAD is detached: kept.
+        run(repo.path(), &["branch", "secondo/j-4"]);
+        run(repo.path(), &["checkout", "-q", "--detach"]);
+        let rebase = repo.path().join(".git").join("rebase-merge");
+        std::fs::create_dir_all(&rebase).unwrap();
+        std::fs::write(rebase.join("head-name"), "refs/heads/secondo/j-4\n").unwrap();
+        assert_eq!(
+            prune_branch(repo.path(), "secondo/j-4", head),
+            BranchPrune::Kept
+        );
+        std::fs::remove_dir_all(&rebase).unwrap();
+        assert_eq!(
+            prune_branch(repo.path(), "secondo/j-4", head),
+            BranchPrune::Deleted
+        );
+
+        assert_eq!(
+            prune_branch(&repo.path().join("gone"), "secondo/j-1", head),
+            BranchPrune::Unavailable
+        );
     }
 
     #[test]

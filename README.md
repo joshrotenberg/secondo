@@ -197,7 +197,7 @@ secondo never silently starts over.
 | `secondo_ask` | Read-only question or second opinion. Works today |
 | `secondo_review` | Reviews the working tree, staged changes, a branch or a commit. Returns findings and coverage. Works today |
 | `secondo_challenge` | Argues against a plan, a decision, files or a diff. Returns a verdict, findings and the assumptions tested. Works today |
-| `secondo_delegate` | Does a task in a temporary worktree and returns the change as a branch and a diff, never applied to your tree. Works today, without cleanup TTLs or `worktree_copy` yet |
+| `secondo_delegate` | Does a task in a temporary worktree and returns the change as a branch and a diff, never applied to your tree. Works today, without `worktree_copy` yet |
 | `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free. Work today |
 
 ### Resources and prompts
@@ -233,10 +233,17 @@ leaves it to the CLI's own config, and `sandbox: "full"` needs
 
 When the job ends, secondo commits what is left in the worktree to the branch
 `secondo/<job-id>`, removes the worktree and keeps the branch. The result adds
-`branch`, `base`, `changed_files`, `diff_stat`, `diff` (the resource URI) and
+`branch`, `commit` (the branch tip), `base`, `changed_files`, `diff_stat`,
+`diff` (the resource URI) and
 `take`, the commands to bring the change in: `git cherry-pick` or
 `git diff ... | git apply`. A job that changed nothing makes no branch. Work
 from a job that failed or timed out is collected the same way.
+
+When a server starts, it removes worktree directories that jobs left behind
+(a killed server, say) an hour after the job ended, and deletes the `secondo/<job-id>` branches of
+delegate jobs that finished more than `[delegate] branch_ttl_days` ago
+(default 7, user config only, 0 keeps them). A branch that moved past the
+commit secondo made, or that is checked out, rebased or bisected, is kept. A user config that fails to load deletes no branches.
 
 Resources are read on demand; secondo does not offer resource subscriptions.
 

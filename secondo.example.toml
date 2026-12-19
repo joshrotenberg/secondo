@@ -89,6 +89,9 @@ native = false         # review only: Codex's built-in reviewer (codex exec revi
 # model = "gpt-5.6-sol"
 
 [delegate]
+# User file only: days to keep the secondo/<job> branch of a finished
+# delegate job. A branch you moved or checked out is kept. 0 keeps all.
+branch_ttl_days = 7
 # backend = "codex"
 # wait_seconds = 600
 # timeout_seconds = 3600

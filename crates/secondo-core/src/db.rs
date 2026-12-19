@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS stop_gates (
 ";
 
 /// Columns added after the first release, as (table, column, type).
-const ADDED_COLUMNS: [(&str, &str, &str); 7] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 8] = [
     ("servers", "host_pid", "INTEGER"),
     ("jobs", "announced_at", "INTEGER"),
     ("jobs", "pid_started", "TEXT"),
@@ -64,6 +64,7 @@ const ADDED_COLUMNS: [(&str, &str, &str); 7] = [
     ("servers", "host_started", "TEXT"),
     ("servers", "stopped_at", "INTEGER"),
     ("stop_gates", "note_pending", "INTEGER NOT NULL DEFAULT 0"),
+    ("jobs", "branch_pruned", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// How long the record of a server that shut down cleanly is kept, so its
@@ -658,6 +659,56 @@ impl Db {
             .optional()
             .map_err(err)
             .map(Option::flatten)
+        })
+    }
+
+    /// Delegate jobs that finished before `before` and whose branch has not
+    /// been looked at for pruning yet.
+    pub fn delegates_to_prune(&self, before: i64) -> DbResult<Vec<JobRecord>> {
+        self.with(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT info, server_id, pid, envelope FROM jobs
+                     WHERE finished_at IS NOT NULL AND finished_at < ?1 AND branch_pruned = 0
+                       AND json_extract(info, '$.kind') = 'delegate'",
+                )
+                .map_err(err)?;
+            let rows = stmt
+                .query_map(params![before], row_to_record)
+                .map_err(err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                if let Some(record) = row.map_err(err)? {
+                    out.push(record);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// When a job finished, in milliseconds since the epoch.
+    pub fn finished_at(&self, id: &str) -> DbResult<Option<i64>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT finished_at FROM jobs WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(err)
+        })
+    }
+
+    /// Record that a job's branch was pruned, or did not need to be.
+    pub fn mark_branch_pruned(&self, id: &str) -> DbResult<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE jobs SET branch_pruned = 1 WHERE id = ?1",
+                params![id],
+            )
+            .map(|_| ())
+            .map_err(err)
         })
     }
 

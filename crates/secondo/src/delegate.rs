@@ -334,6 +334,7 @@ fn collect(
             let take = changes.branch.as_ref().map(|b| take_steps(start, b));
             json!({
                 "branch": changes.branch,
+                "commit": changes.head,
                 "base": start.base,
                 "includes_uncommitted": start.includes_uncommitted,
                 "changed_files": changes.changed_files,
