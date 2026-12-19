@@ -329,10 +329,15 @@ impl Supervisor {
             let result = record.envelope.as_ref().and_then(|e| e.result.as_ref());
             let branch = result.and_then(|r| r["branch"].as_str());
             let commit = result.and_then(|r| r["commit"].as_str());
+            // The repository's git directory, recorded since jobs started
+            // from a linked worktree outlive it; else the workspace.
+            let repo = result
+                .and_then(|r| r["repository"].as_str())
+                .map(Path::new)
+                .filter(|p| p.is_dir())
+                .unwrap_or(Path::new(&record.info.workspace));
             let outcome = match (branch, commit) {
-                (Some(branch), Some(commit)) => {
-                    crate::git::prune_branch(Path::new(&record.info.workspace), branch, commit)
-                }
+                (Some(branch), Some(commit)) => crate::git::prune_branch(repo, branch, commit),
                 // No branch was made, or the job predates `commit`.
                 _ => crate::git::BranchPrune::Missing,
             };

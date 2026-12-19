@@ -1669,6 +1669,49 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_from_a_removed_linked_worktree_is_pruned_from_the_git_dir() {
+        let repo = repo();
+        let linked = tempfile::tempdir().unwrap();
+        let linked = linked.path().join("linked");
+        run(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat",
+                linked.to_str().unwrap(),
+            ],
+        );
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(&linked, None, false, &job, &wt).unwrap();
+        std::fs::write(wt.join("n.txt"), "n\n").unwrap();
+        let changes =
+            collect_delegate(&start, "secondo/j-linked", "m", &job.join("diff.patch")).unwrap();
+        let head = changes.head.unwrap();
+        // What the delegate result records as `repository`.
+        let common = start.git_dir.parent().and_then(Path::parent).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(common).unwrap(),
+            std::fs::canonicalize(repo.path().join(".git")).unwrap()
+        );
+        remove_worktree(repo.path(), &wt);
+        run(
+            repo.path(),
+            &["worktree", "remove", "-f", linked.to_str().unwrap()],
+        );
+        assert_eq!(
+            prune_branch(&linked, "secondo/j-linked", &head),
+            BranchPrune::Unavailable
+        );
+        assert_eq!(
+            prune_branch(common, "secondo/j-linked", &head),
+            BranchPrune::Deleted
+        );
+    }
+
+    #[test]
     fn a_branch_is_pruned_only_where_secondo_left_it() {
         let repo = repo();
         let head = git(repo.path(), &["rev-parse", "HEAD"], &[]).unwrap();

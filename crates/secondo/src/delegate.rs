@@ -408,6 +408,13 @@ fn collect(
                 "branch": changes.branch,
                 "commit": changes.head,
                 "base": start.base,
+                // The git directory that holds the branch, for cleanup: the
+                // workspace can be a linked worktree that is removed later.
+                "repository": start
+                    .git_dir
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|common| common.display().to_string()),
                 "includes_uncommitted": start.includes_uncommitted,
                 "changed_files": changes.changed_files,
                 "diff_stat": changes.stat,
