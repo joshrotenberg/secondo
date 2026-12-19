@@ -339,13 +339,22 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .extractor_handler(
             Arc::clone(&app),
             |State(app): State<Arc<App>>, Json(input): Json<JobCancelInput>| async move {
-                let envelope = match app.supervisor() {
+                let mut envelope = match app.supervisor() {
                     Ok(sup) => match sup.cancel(&input.job_id).await {
                         Ok(envelope) => envelope,
                         Err(e) => Envelope::error(e),
                     },
                     Err(e) => Envelope::error(e),
                 };
+                // The cancel worked: that is not a failed call.
+                if envelope
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| e.code == ErrorCode::JobCancelled)
+                {
+                    envelope.ok = true;
+                    envelope.error = None;
+                }
                 envelope_result(&envelope)
             },
         )

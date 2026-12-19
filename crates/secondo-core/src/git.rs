@@ -53,6 +53,17 @@ pub enum Target {
 
 impl Target {
     /// A short description for prompts and results.
+    /// The `nothing_to_review` message.
+    pub fn nothing_message(&self) -> String {
+        match self {
+            Target::WorkingTree => "there are no uncommitted changes".to_string(),
+            Target::Staged => "there are no staged changes".to_string(),
+            Target::Branch { base } => format!("the current branch has no changes against {base}"),
+            Target::Commit { rev } => format!("commit {rev} has no changes"),
+        }
+    }
+
+    /// The target in words.
     pub fn describe(&self) -> String {
         match self {
             Target::WorkingTree => "uncommitted changes, including untracked files".to_string(),
@@ -281,7 +292,7 @@ pub fn prepare(
     if coverage.files_reviewed.is_empty() && coverage.files_skipped.is_empty() {
         return Err(ErrorInfo::new(
             ErrorCode::NothingToReview,
-            format!("there are no changes in {}", target.describe()),
+            target.nothing_message(),
         ));
     }
 

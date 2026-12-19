@@ -68,6 +68,23 @@ pub fn render_config(user: Option<&std::path::Path>, cwd: &std::path::Path) -> (
             }
         }
     }
+    let mut problems = Vec::new();
+    for (path, repository) in [
+        (user.map(std::path::Path::to_path_buf), false),
+        (Some(crate::config::repo_path(cwd)), true),
+    ] {
+        if let Some(path) = path {
+            for p in crate::config::problems(&path, repository) {
+                problems.push(format!("{}: {p}", path.display()));
+            }
+        }
+    }
+    if !problems.is_empty() {
+        for p in &problems {
+            let _ = writeln!(out, "  problem: {p}");
+        }
+        return (out, false);
+    }
     match crate::config::load(user, Some(cwd)) {
         Ok(c) => {
             let on = |b: bool| if b { "on" } else { "off" };

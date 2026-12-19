@@ -345,7 +345,8 @@ async fn idle_watchdog_stops_a_silent_job() {
         dir.path(),
         script,
         &codex_script(),
-        &[("SECONDO_IDLE_TIMEOUT_SECONDS", "1")],
+        // Long enough for a freshly copied fake to start under load.
+        &[("SECONDO_IDLE_TIMEOUT_SECONDS", "3")],
     )
     .await;
     let (envelope, _, _) = server
@@ -387,9 +388,17 @@ async fn cancel_kills_the_process_tree() {
     let (envelope, is_error, _) = server
         .call("secondo_job_cancel", json!({"job_id": id}))
         .await;
-    assert!(is_error);
+    assert!(
+        !is_error,
+        "a cancel that worked is not an error: {envelope}"
+    );
+    assert_eq!(envelope["ok"], true);
     assert_eq!(envelope["job"]["state"], "cancelled");
-    assert_eq!(envelope["error"]["code"], "job_cancelled");
+    assert!(envelope["error"].is_null(), "{envelope}");
+    assert!(
+        envelope["job"]["session"].is_null(),
+        "Claude Code never reported a session: {envelope}"
+    );
     #[cfg(unix)]
     {
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -544,6 +553,10 @@ async fn review_with_no_changes_is_nothing_to_review() {
     let (envelope, is_error, _) = server.call("secondo_review", json!({})).await;
     assert!(is_error);
     assert_eq!(envelope["error"]["code"], "nothing_to_review");
+    assert_eq!(
+        envelope["error"]["message"],
+        "there are no uncommitted changes"
+    );
     assert!(
         server.file("secondo-fake-codex.args").is_none(),
         "no backend ran"
@@ -770,7 +783,10 @@ async fn unknown_sessions_are_session_not_found() {
     work_repo(dir.path());
     let mut server = Server::start(
         dir.path(),
-        "#stderr No conversation found with session ID: abc\n#exit 1\n",
+        concat!(
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"new-id","result":""}"#,
+            "\n#stderr No conversation found with session ID: abc\n#exit 1\n"
+        ),
         &claude_script(),
         &[],
     )
@@ -783,6 +799,15 @@ async fn unknown_sessions_are_session_not_found() {
         .await;
     assert!(is_error);
     assert_eq!(envelope["error"]["code"], "session_not_found");
+    let message = envelope["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("no session with the ID given in continue_from"),
+        "{message}"
+    );
+    assert!(
+        envelope["job"]["session"].is_null(),
+        "no resume for a session that does not exist: {envelope}"
+    );
 
     let (envelope, _, _) = server
         .call(
