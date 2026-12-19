@@ -1476,16 +1476,31 @@ impl CopyBudget {
             return Err(format!("stopped after {} seconds", COPY_MAX_TIME.as_secs()));
         }
         self.files += 1;
-        std::fs::copy(src, dst)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        copy_new_file(src, dst).map_err(|e| e.to_string())
     }
 }
 
-/// Copy a directory into a new one. Our own fresh directories, so no
-/// destination checks are needed below the top.
+/// Copy a file to `dst`, which must not exist: an existing entry there,
+/// such as a symlink made by an earlier name that differs only in case on a
+/// case-insensitive filesystem, is an error rather than written through.
+/// Nothing else writes the new worktree while it is copied, so checking
+/// first is enough, and `std::fs::copy` keeps cloning where it can.
+fn copy_new_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(dst).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} already exists", dst.display()),
+        ));
+    }
+    std::fs::copy(src, dst).map(|_| ())
+}
+
+/// Copy a directory into a new one. Every directory and file is created
+/// new, so an entry already at the destination fails instead of being
+/// followed: two source names that differ only in case land on the same
+/// path on a case-insensitive filesystem, and the first may be a symlink.
 fn copy_dir(src: &Path, dst: &Path, budget: &mut CopyBudget) -> Result<(), String> {
-    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    std::fs::create_dir(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
     let entries = std::fs::read_dir(src).map_err(|e| e.to_string())?;
     let mut first_error = None;
     for entry in entries.flatten() {
@@ -1599,6 +1614,39 @@ mod tests {
         run(dir.path(), &["add", "a.txt"]);
         run(dir.path(), &["commit", "-q", "-m", "first"]);
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copying_never_writes_through_an_existing_entry() {
+        // Two source names that differ only in case reach the same path on a
+        // case-insensitive filesystem; the first may be a symlink.
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("victim"), "original\n").unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("zd")).unwrap();
+        std::fs::write(src.join("b"), "OVERWRITTEN\n").unwrap();
+        std::fs::write(src.join("zd/pwn"), "x\n").unwrap();
+        let dst = dir.path().join("dst");
+        std::fs::create_dir(&dst).unwrap();
+        symlink(outside.join("victim"), dst.join("b")).unwrap();
+        symlink(&outside, dst.join("zd")).unwrap();
+
+        assert!(super::copy_new_file(&src.join("b"), &dst.join("b")).is_err());
+        let mut budget = super::CopyBudget {
+            files: 0,
+            deadline: std::time::Instant::now() + super::COPY_MAX_TIME,
+            skipped: 0,
+        };
+        assert!(super::copy_dir(&src.join("zd"), &dst.join("zd"), &mut budget).is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("victim")).unwrap(),
+            "original\n"
+        );
+        assert!(!outside.join("pwn").exists());
     }
 
     #[cfg(unix)]
