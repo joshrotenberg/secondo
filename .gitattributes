@@ -1,0 +1,3 @@
+plugins/** text eol=lf
+.claude-plugin/** text eol=lf
+.agents/** text eol=lf

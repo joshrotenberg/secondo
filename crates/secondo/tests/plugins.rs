@@ -9,6 +9,14 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+/// A text file with line endings normalized, for checkouts that turn LF
+/// into CRLF.
+fn text(path: &Path) -> String {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .replace("\r\n", "\n")
+}
+
 fn json(path: &str) -> Value {
     let p = root().join(path);
     let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
@@ -109,8 +117,8 @@ fn hooks_name_their_host_and_handled_events() {
 
 #[test]
 fn both_plugins_ship_the_same_skill() {
-    let a = std::fs::read_to_string(root().join("plugins/claude/skills/secondo/SKILL.md")).unwrap();
-    let b = std::fs::read_to_string(root().join("plugins/codex/skills/secondo/SKILL.md")).unwrap();
+    let a = text(&root().join("plugins/claude/skills/secondo/SKILL.md"));
+    let b = text(&root().join("plugins/codex/skills/secondo/SKILL.md"));
     assert_eq!(a, b, "plugins/*/skills/secondo/SKILL.md differ");
     assert!(a.starts_with("---\nname: secondo\ndescription: "));
     let tools = tools();
@@ -131,7 +139,7 @@ fn slash_commands_call_real_tools_and_stay_visible_to_the_agent() {
     let mut n = 0;
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = text(&path);
         assert!(text.starts_with("---\ndescription: "), "{}", path.display());
         assert!(
             !text.contains("disable-model-invocation"),

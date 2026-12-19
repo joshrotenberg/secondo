@@ -192,7 +192,17 @@ fn alive(pid: u32) -> bool {
 #[tokio::test]
 async fn ask_claude_completes() {
     let dir = tempfile::tempdir().unwrap();
-    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    // Progress keeps only the latest message, so pause after the tool call
+    // long enough for the server to forward "using Read".
+    let script: String = claude_script()
+        .lines()
+        .flat_map(|l| {
+            let pause = l.contains("\"Read\"").then_some("#sleep 300");
+            std::iter::once(l).chain(pause)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut server = Server::start(dir.path(), &script, &codex_script(), &[]).await;
     let (envelope, is_error, progress) = server
         .call(
             "secondo_ask",
