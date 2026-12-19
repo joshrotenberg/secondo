@@ -41,6 +41,8 @@ pub struct App {
     pub supervisor: Result<Arc<Supervisor>, String>,
     /// `SECONDO_DEPTH` of this server's environment.
     pub depth: u32,
+    /// This server's ancestor PIDs, read once at start.
+    pub ancestors: Vec<u32>,
     /// Workspace when a call names none.
     pub default_workspace: PathBuf,
     /// The user config file, read on every call.
@@ -66,6 +68,7 @@ impl App {
         App {
             probe: ProbeConfig::from_env(),
             supervisor,
+            ancestors: secondo_core::ancestors(),
             depth: std::env::var("SECONDO_DEPTH")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
@@ -638,6 +641,18 @@ pub(crate) fn refuse_inside_job(app: &App) -> Result<(), ErrorInfo> {
             "this secondo server runs inside a secondo job (SECONDO_DEPTH is set), so it does not start jobs",
         ));
     }
+    // A backend CLI may drop SECONDO_DEPTH from its children's environment;
+    // the process tree still shows where this server runs.
+    if let Ok(sup) = app.supervisor()
+        && let Some(job) = sup.running_job_among(&app.ancestors)
+    {
+        return Err(ErrorInfo::new(
+            ErrorCode::RecursionRefused,
+            format!(
+                "this secondo server runs inside secondo job {job} (its backend is an ancestor process), so it does not start jobs"
+            ),
+        ));
+    }
     Ok(())
 }
 
@@ -1083,6 +1098,7 @@ mod tests {
             },
             supervisor: Supervisor::open(SupervisorConfig::new(dir.join("state"))),
             depth: 0,
+            ancestors: Vec::new(),
             default_workspace: dir.to_path_buf(),
             user_config: None,
             setup_paths: crate::hosts::SetupPaths {
@@ -1385,6 +1401,61 @@ mod tests {
             result.structured_content.unwrap()["error"]["code"],
             "recursion_refused"
         );
+    }
+
+    #[tokio::test]
+    async fn ask_refuses_when_an_ancestor_is_a_running_job() {
+        use secondo_core::db::Db;
+        use secondo_core::{JobInfo, JobState, Resolved};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        // Pretend this test's parent process is a job's backend that
+        // dropped SECONDO_DEPTH.
+        let parent = secondo_core::parent_pid().unwrap();
+        app.ancestors = vec![parent];
+        let db = Db::open(&dir.path().join("state").join("state.db")).unwrap();
+        db.register_server("s-other", 1, None, None, i64::MAX / 2)
+            .unwrap();
+        let info = JobInfo {
+            id: "j-outer".into(),
+            kind: "ask".into(),
+            state: JobState::Running,
+            backend: "codex".into(),
+            workspace: "/tmp".into(),
+            resolved: Resolved::default(),
+            session: None,
+            host_session: None,
+            created_at: "2026-12-19T00:00:00Z".into(),
+            duration_ms: None,
+        };
+        assert!(db.insert_job_within_limit(&info, "s-other", 99, 0).unwrap());
+        let started = secondo_core::start_time(parent);
+        db.set_pid("j-outer", parent, started.as_deref()).unwrap();
+
+        let mut client = TestClient::from_router(router(Arc::new(app)));
+        client.initialize().await;
+        let result = client
+            .call_tool("secondo_ask", json!({"question": "why?"}))
+            .await;
+        assert!(result.is_error);
+        let content = result.structured_content.unwrap();
+        assert_eq!(content["error"]["code"], "recursion_refused", "{content}");
+        assert!(
+            content["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("j-outer"),
+            "{content}"
+        );
+
+        // A reused PID (another start time) is not that job.
+        db.set_pid("j-outer", parent, Some("not-this-process"))
+            .unwrap();
+        let result = client
+            .call_tool("secondo_ask", json!({"question": "why?"}))
+            .await;
+        let content = result.structured_content.unwrap();
+        assert_ne!(content["error"]["code"], "recursion_refused", "{content}");
     }
 
     #[tokio::test]
