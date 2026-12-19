@@ -16,6 +16,7 @@ include.workspace = true
 workspace = true
 
 [dependencies]
+clap.workspace = true
 secondo-core.workspace = true
 secondo-backends.workspace = true
 secondo-hooks.workspace = true

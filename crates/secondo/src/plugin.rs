@@ -43,60 +43,52 @@ pub fn commands(host: &str) -> Option<(String, Vec<Vec<&'static str>>)> {
     }
 }
 
-const USAGE: &str = "Usage: secondo plugin install --host claude|codex|other [--dry-run]";
+/// The hosts `secondo plugin install` knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum PluginHost {
+    /// Claude Code
+    Claude,
+    /// Codex
+    Codex,
+    /// Any other MCP client: print a config snippet
+    Other,
+}
 
-/// Run `secondo plugin ...`.
-pub fn run(args: &[String]) -> ExitCode {
-    if args.first().map(String::as_str) != Some("install") {
-        eprintln!("{USAGE}");
-        return ExitCode::FAILURE;
-    }
-    let host = args
-        .iter()
-        .position(|a| a == "--host")
-        .and_then(|i| args.get(i + 1))
-        .map(String::as_str);
-    let dry_run = args.iter().any(|a| a == "--dry-run");
-    match host {
-        Some("other") => {
+/// Run `secondo plugin install`.
+pub fn install(host: PluginHost, dry_run: bool) -> ExitCode {
+    let h = match host {
+        PluginHost::Other => {
             println!("Add this to your MCP client's config:\n\n{OTHER_SNIPPET}");
-            ExitCode::SUCCESS
+            return ExitCode::SUCCESS;
         }
-        Some(h) => {
-            let Some((program, steps)) = commands(h) else {
-                eprintln!("secondo plugin install: unknown host {h}\n{USAGE}");
+        PluginHost::Claude => "claude",
+        PluginHost::Codex => "codex",
+    };
+    let Some((program, steps)) = commands(h) else {
+        return ExitCode::FAILURE;
+    };
+    for step in &steps {
+        println!("$ {program} {}", step.join(" "));
+        if dry_run {
+            continue;
+        }
+        match Command::new(&program).args(step).status() {
+            Ok(s) if s.success() => {}
+            Ok(s) => {
+                eprintln!("secondo plugin install: {program} exited with {s}");
                 return ExitCode::FAILURE;
-            };
-            for step in &steps {
-                println!("$ {program} {}", step.join(" "));
-                if dry_run {
-                    continue;
-                }
-                match Command::new(&program).args(step).status() {
-                    Ok(s) if s.success() => {}
-                    Ok(s) => {
-                        eprintln!("secondo plugin install: {program} exited with {s}");
-                        return ExitCode::FAILURE;
-                    }
-                    Err(e) => {
-                        eprintln!("secondo plugin install: could not run {program}: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                }
             }
-            if h == "codex" {
-                println!(
-                    "Codex runs plugin hooks only after you trust them: open /hooks in Codex and trust secondo's."
-                );
+            Err(e) => {
+                eprintln!("secondo plugin install: could not run {program}: {e}");
+                return ExitCode::FAILURE;
             }
-            println!(
-                "secondo needs the secondo binary on PATH; `secondo doctor` checks the setup."
-            );
-            ExitCode::SUCCESS
-        }
-        None => {
-            eprintln!("{USAGE}");
-            ExitCode::FAILURE
         }
     }
+    if host == PluginHost::Codex {
+        println!(
+            "Codex runs plugin hooks only after you trust them: open /hooks in Codex and trust secondo's."
+        );
+    }
+    println!("secondo needs the secondo binary on PATH; `secondo doctor` checks the setup.");
+    ExitCode::SUCCESS
 }
