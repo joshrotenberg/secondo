@@ -52,30 +52,13 @@ pub struct App {
 impl App {
     /// Build from the process environment.
     pub fn from_env() -> App {
-        let env_u64 = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-        };
         let user_config = crate::config::user_path();
-        // Limits come from the user file at start; the environment wins. A
-        // broken file is reported by every paid call, not here.
+        // A broken file is reported by every paid call, not here.
         let file = crate::config::load(user_config.as_deref(), None).unwrap_or_default();
         let supervisor = match default_state_dir() {
             Ok(dir) => {
                 let mut config = SupervisorConfig::new(dir);
-                if let Some(n) = file.max_jobs() {
-                    config.max_jobs = n;
-                }
-                if let Some(s) = file.idle_timeout_seconds() {
-                    config.idle_timeout = Duration::from_secs(s.max(1));
-                }
-                if let Some(n) = env_u64("SECONDO_MAX_JOBS") {
-                    config.max_jobs = usize::try_from(n).unwrap_or(usize::MAX);
-                }
-                if let Some(s) = env_u64("SECONDO_IDLE_TIMEOUT_SECONDS") {
-                    config.idle_timeout = Duration::from_secs(s.max(1));
-                }
+                (config.max_jobs, config.idle_timeout) = limits(&file);
                 Supervisor::open(config)
             }
             Err(e) => Err(e),
@@ -93,9 +76,15 @@ impl App {
         }
     }
 
-    /// The merged config for a call in `workspace`.
+    /// The merged config for a call in `workspace`. Loading it also applies
+    /// the user file's job limits, so changes need no restart.
     pub(crate) fn config(&self, workspace: &Path) -> Result<crate::config::Config, ErrorInfo> {
-        crate::config::load(self.user_config.as_deref(), Some(workspace))
+        let config = crate::config::load(self.user_config.as_deref(), Some(workspace))?;
+        if let Ok(sup) = &self.supervisor {
+            let (max_jobs, idle) = limits(&config);
+            sup.set_limits(max_jobs, idle);
+        }
+        Ok(config)
     }
 
     pub(crate) fn supervisor(&self) -> Result<&Arc<Supervisor>, ErrorInfo> {
@@ -104,6 +93,27 @@ impl App {
                 .next_step(NextStep::tool("secondo_backends", serde_json::json!({})))
         })
     }
+}
+
+/// `max_jobs` and the idle timeout from a config: the user file's values,
+/// else the defaults; `SECONDO_MAX_JOBS` and `SECONDO_IDLE_TIMEOUT_SECONDS`
+/// win over both.
+fn limits(config: &crate::config::Config) -> (usize, Duration) {
+    let env_u64 = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    };
+    let defaults = SupervisorConfig::new(PathBuf::new());
+    let max_jobs = env_u64("SECONDO_MAX_JOBS")
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+        .or(config.max_jobs())
+        .unwrap_or(defaults.max_jobs);
+    let idle = env_u64("SECONDO_IDLE_TIMEOUT_SECONDS")
+        .or(config.idle_timeout_seconds())
+        .map(|s| Duration::from_secs(s.max(1)))
+        .unwrap_or(defaults.idle_timeout);
+    (max_jobs, idle)
 }
 
 /// Output of `secondo_backends`.
@@ -483,10 +493,57 @@ pub fn router(app: Arc<App>) -> McpRouter {
         )
         .build();
 
+    let config_tool =
+        ToolBuilder::new("secondo_config")
+            .title("Show or change config")
+            .description(
+                "Free, never starts a model. Shows secondo's config files (user and repository), \
+             each setting they set with the file it comes from, and any problems. With `set` \
+             it changes one setting in one file, keeping the file's comments, and refuses a \
+             change that would make the file invalid. Changes apply to the next call; no \
+             restart. Use it when the user asks to change how secondo behaves, for example \
+             `{\"set\": {\"key\": \"hooks.stop_review\", \"value\": true}}`.",
+            )
+            .idempotent()
+            .output_schema_for::<crate::config_tool::ConfigOutput>()
+            .extractor_handler(
+                Arc::clone(&app),
+                |State(app): State<Arc<App>>,
+                 Args(input): Args<crate::config_tool::ConfigInput>| async move {
+                    let workspace = refuse_unknown(&input.unknown, "", "").and_then(|()| {
+                        resolve_workspace(input.workspace.as_deref(), &app.default_workspace)
+                    });
+                    let output = match workspace {
+                        Ok(ws) => crate::config_tool::run(
+                            app.user_config.as_deref(),
+                            &ws,
+                            input.set.as_ref(),
+                        ),
+                        Err(e) => crate::config_tool::ConfigOutput {
+                            ok: false,
+                            error: Some(e),
+                            files: Vec::new(),
+                            settings: Vec::new(),
+                            changed: None,
+                            user_only_keys: Vec::new(),
+                        },
+                    };
+                    if output.changed.is_some() {
+                        // Apply new job limits now rather than at the next paid call.
+                        let _ = app.config(&app.default_workspace);
+                    }
+                    let mut result = CallToolResult::from_serialize(&output)?;
+                    result.is_error = !output.ok;
+                    Ok(result)
+                },
+            )
+            .build();
+
     let mut router = McpRouter::new()
         .server_info("secondo", env!("CARGO_PKG_VERSION"))
         .instructions(INSTRUCTIONS)
         .tool(backends)
+        .tool(config_tool)
         .tool(ask)
         .tool(review)
         .tool(challenge)
@@ -1059,6 +1116,7 @@ mod tests {
                 "secondo_ask",
                 "secondo_backends",
                 "secondo_challenge",
+                "secondo_config",
                 "secondo_job_cancel",
                 "secondo_job_result",
                 "secondo_job_status",
@@ -1145,6 +1203,13 @@ mod tests {
         assert_eq!(response["isError"], serde_json::Value::Null, "{response}");
         assert!(
             response["structuredContent"]["jobs"].is_array(),
+            "{response}"
+        );
+        let response = client
+            .send_request("tools/call", Some(call("secondo_config")))
+            .await;
+        assert!(
+            response["structuredContent"]["files"].is_array(),
             "{response}"
         );
 

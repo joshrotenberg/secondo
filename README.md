@@ -4,7 +4,7 @@ Ask another coding agent to review your changes, challenge a plan, or take on
 a task, from Claude Code, Codex or any MCP client.
 
 > Status: in development. `secondo serve`, `secondo doctor`, `secondo_backends`,
-> `secondo_ask`, `secondo_review`, `secondo_challenge` and the job tools work;
+> `secondo_config`, `secondo_ask`, `secondo_review`, `secondo_challenge` and the job tools work;
 > delegate does not exist yet. This README
 > describes the v0.1 target and is written first, so the code can be built to
 > it. The tool table says what works today.
@@ -154,6 +154,7 @@ secondo never silently starts over.
 | Tool | Does |
 |---|---|
 | `secondo_backends` | Lists installed backends, versions and sign-in state, and the `secondo doctor` setup report (config files, state directory, host plugins). Free. Works today |
+| `secondo_config` | Shows the config files, each setting with the file it comes from, and problems. With `set`, changes one setting, keeping the file's comments and refusing a change that would make it invalid. Free. Works today |
 | `secondo_ask` | Read-only question or second opinion. Works today |
 | `secondo_review` | Reviews the working tree, staged changes, a branch or a commit. Returns findings and coverage. Works today |
 | `secondo_challenge` | Argues against a plan, a decision, files or a diff. Returns a verdict, findings and the assumptions tested. Works today |
@@ -220,7 +221,9 @@ config with `[hooks] session = false` or `inbox = false`.
 Two optional TOML files hold defaults. The user file is `$SECONDO_CONFIG`, else
 `$XDG_CONFIG_HOME/secondo/config.toml` or `~/.config/secondo/config.toml`
 (`%APPDATA%\secondo\config.toml` on Windows). A repository can add
-`.secondo.toml` at its root. Both are read on every call. A call argument wins
+`.secondo.toml` at its root. Both are read on every call, so a change needs no
+restart, `max_jobs` and `idle_timeout_seconds` included. The agent can show and
+change settings with `secondo_config`. A call argument wins
 over the repository file, which wins over the user file.
 
 ```toml

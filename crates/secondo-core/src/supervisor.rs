@@ -141,8 +141,9 @@ pub struct Supervisor {
     db: Arc<Db>,
     server_id: String,
     jobs_dir: PathBuf,
-    max_jobs: usize,
-    idle_timeout: Duration,
+    // Atomics, so a config change applies without a restart.
+    max_jobs: std::sync::atomic::AtomicUsize,
+    idle_timeout_ms: std::sync::atomic::AtomicU64,
     running: Mutex<HashMap<String, Handle>>,
 }
 
@@ -171,10 +172,33 @@ impl Supervisor {
             db,
             server_id,
             jobs_dir,
-            max_jobs: config.max_jobs.max(1),
-            idle_timeout: config.idle_timeout,
+            max_jobs: std::sync::atomic::AtomicUsize::new(config.max_jobs.max(1)),
+            idle_timeout_ms: std::sync::atomic::AtomicU64::new(duration_ms(config.idle_timeout)),
             running: Mutex::new(HashMap::new()),
         }))
+    }
+
+    /// Running jobs allowed across every server.
+    pub fn max_jobs(&self) -> usize {
+        self.max_jobs.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The inactivity limit.
+    pub fn idle_timeout(&self) -> Duration {
+        Duration::from_millis(
+            self.idle_timeout_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Change the limits while running, after a config change. A lower
+    /// `max_jobs` refuses new jobs only; running jobs pick up a new idle
+    /// timeout when they next wait for output.
+    pub fn set_limits(&self, max_jobs: usize, idle_timeout: Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.max_jobs.store(max_jobs.max(1), Relaxed);
+        self.idle_timeout_ms
+            .store(duration_ms(idle_timeout), Relaxed);
     }
 
     /// A fresh job ID, for a caller that prepares files before starting.
@@ -258,7 +282,7 @@ impl Supervisor {
         };
         let inserted = self
             .db
-            .insert_job_within_limit(&info, &self.server_id, self.max_jobs, now_ms())
+            .insert_job_within_limit(&info, &self.server_id, self.max_jobs(), now_ms())
             .map_err(|e| ErrorInfo::new(ErrorCode::Internal, e));
         let inserted = match inserted {
             Ok(inserted) => inserted,
@@ -273,7 +297,7 @@ impl Supervisor {
                 ErrorCode::ConcurrencyLimit,
                 format!(
                     "{} jobs are already running, the most allowed at once",
-                    self.max_jobs
+                    self.max_jobs()
                 ),
             )
             .next_step(NextStep::tool("secondo_job_status", serde_json::json!({}))));
@@ -580,7 +604,7 @@ impl Supervisor {
                         stopped = Some(StopReason::Timeout);
                         break;
                     }
-                    next = tokio::time::timeout(self.idle_timeout, lines.next_line()) => {
+                    next = tokio::time::timeout(self.idle_timeout(), lines.next_line()) => {
                         match next {
                             Err(_) => {
                                 stopped = Some(StopReason::Idle);
@@ -667,7 +691,7 @@ impl Supervisor {
                     ErrorCode::JobTimeout,
                     format!(
                         "the backend printed nothing for {} seconds; any partial output is included",
-                        self.idle_timeout.as_secs()
+                        self.idle_timeout().as_secs()
                     ),
                 ));
                 JobState::TimedOut
@@ -859,6 +883,10 @@ fn rfc3339_now() -> String {
         .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default()
+}
+
+fn duration_ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1)
 }
 
 #[cfg(test)]
