@@ -82,7 +82,8 @@ fn merge_backend(
     }
 }
 
-/// Which hooks run. Both default to on.
+/// Which hooks run. Session and Inbox default to on, the stop review gate
+/// to off.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HooksConfig {
@@ -90,7 +91,15 @@ pub struct HooksConfig {
     pub session: Option<bool>,
     /// Inbox hook: announces finished background jobs.
     pub inbox: Option<bool>,
+    /// Stop gate: when Claude Code stops with uncommitted changes, ask it
+    /// to run secondo_review first.
+    pub stop_review: Option<bool>,
+    /// The least time between two stop gates in one session.
+    pub stop_review_interval_seconds: Option<u64>,
 }
+
+/// Default `stop_review_interval_seconds`.
+pub const DEFAULT_STOP_REVIEW_INTERVAL_SECONDS: u64 = 600;
 
 /// One config file as written.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -165,6 +174,10 @@ impl File {
                 (Some(t), Some(b)) => Some(HooksConfig {
                     session: t.session.or(b.session),
                     inbox: t.inbox.or(b.inbox),
+                    stop_review: t.stop_review.or(b.stop_review),
+                    stop_review_interval_seconds: t
+                        .stop_review_interval_seconds
+                        .or(b.stop_review_interval_seconds),
                 }),
                 (t, b) => t.or(b),
             },
@@ -267,6 +280,19 @@ impl Config {
     /// Whether the Inbox hook runs.
     pub fn inbox_hook(&self) -> bool {
         self.file.hooks.and_then(|h| h.inbox).unwrap_or(true)
+    }
+
+    /// Whether the stop review gate is on. Off unless a file turns it on.
+    pub fn stop_review(&self) -> bool {
+        self.file.hooks.and_then(|h| h.stop_review).unwrap_or(false)
+    }
+
+    /// The least time between two stop gates in one session.
+    pub fn stop_review_interval_seconds(&self) -> u64 {
+        self.file
+            .hooks
+            .and_then(|h| h.stop_review_interval_seconds)
+            .unwrap_or(DEFAULT_STOP_REVIEW_INTERVAL_SECONDS)
     }
 
     /// `max_jobs` from the user file.

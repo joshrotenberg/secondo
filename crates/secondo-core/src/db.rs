@@ -45,6 +45,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     ended_at INTEGER,
     PRIMARY KEY (host, session_id)
 );
+CREATE TABLE IF NOT EXISTS stop_gates (
+    host TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (host, session_id)
+);
 ";
 
 /// Columns added after the first release, as (table, column, type).
@@ -369,6 +375,29 @@ impl Db {
             )
             .map_err(err)?;
             Ok(())
+        })
+    }
+
+    /// Take the stop gate for a host session: true, and the time recorded,
+    /// when it has not fired within `interval_ms`. One statement, so two
+    /// hooks cannot both take it.
+    pub fn take_stop_gate(
+        &self,
+        host: &str,
+        session_id: &str,
+        now: i64,
+        interval_ms: i64,
+    ) -> DbResult<bool> {
+        self.with(|c| {
+            let changed = c
+                .execute(
+                    "INSERT INTO stop_gates (host, session_id, at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (host, session_id) DO UPDATE SET at = excluded.at
+                     WHERE stop_gates.at <= ?3 - ?4",
+                    params![host, session_id, now, interval_ms],
+                )
+                .map_err(err)?;
+            Ok(changed == 1)
         })
     }
 
