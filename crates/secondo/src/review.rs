@@ -266,8 +266,20 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
         persist_session,
         resume,
     } = run;
-    let inherit_sandbox =
-        check_sandbox(&app.config(&workspace)?, common.sandbox, cleanup.is_some())?;
+    let checked = app
+        .config(&workspace)
+        .and_then(|config| check_sandbox(&config, common.sandbox, cleanup.is_some()));
+    let inherit_sandbox = match checked {
+        Ok(inherit) => inherit,
+        Err(e) => {
+            // Refused before any job was recorded: drop what was prepared.
+            if let Some((root, wt)) = &cleanup {
+                git::remove_worktree(root, wt);
+            }
+            let _ = std::fs::remove_dir_all(&slot.dir);
+            return Err(e);
+        }
+    };
     let on_finish = cleanup.map(|(root, wt)| {
         Box::new(move || git::remove_worktree(&root, &wt)) as secondo_core::OnFinish
     });
@@ -328,7 +340,18 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
         timeout,
         parser: job.parser,
         on_finish,
-    })?;
+    });
+    let info = match info {
+        Ok(info) => info,
+        Err(e) => {
+            // The supervisor removed the worktree; a refused job has no row,
+            // so nothing refers to its directory either.
+            if sup.record(&slot.id).is_err() {
+                let _ = std::fs::remove_dir_all(&slot.dir);
+            }
+            return Err(e);
+        }
+    };
     sup.wait(
         &info.id,
         wait_duration(common.wait_seconds),

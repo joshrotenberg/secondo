@@ -1357,6 +1357,10 @@ async fn sandbox_inherit_only_in_a_snapshot_and_no_write_sandboxes() {
         0,
         "refused reviews leave no worktree"
     );
+    let job_dirs = std::fs::read_dir(dir.path().join("state").join("jobs"))
+        .unwrap()
+        .count();
+    assert_eq!(job_dirs, 1, "only the review that ran has a job directory");
 
     let (envelope, _, _) = server
         .call("secondo_ask", json!({"question": "q", "backend": "claude"}))
