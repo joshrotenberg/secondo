@@ -753,7 +753,6 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
     let resume = input
         .continue_from
         .as_deref()
-        .filter(|c| !c.trim().is_empty())
         .map(|c| crate::context::resolve_continue(sup, c, input.backend, "secondo_ask"))
         .transpose()?;
     let requested_workspace = input.workspace.clone().or_else(|| {

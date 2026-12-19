@@ -259,7 +259,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     };
     sup.wait(
         &info.id,
-        wait_duration(input.wait_seconds),
+        wait_duration(input.wait_seconds.or(config.wait_seconds(Verb::Delegate))),
         progress_reporter(ctx),
     )
     .await

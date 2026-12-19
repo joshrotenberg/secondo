@@ -87,6 +87,7 @@ pub fn render_setup(
                 crate::config::Verb::Ask,
                 crate::config::Verb::Review,
                 crate::config::Verb::Challenge,
+                crate::config::Verb::Delegate,
             ]
             .into_iter()
             // Clamped the way the server clamps a call's wait.
@@ -471,6 +472,29 @@ trusted_hash = "sha256:z"
         );
         let out = render_codex(Some(home), 600);
         assert!(out.contains("tool timeout: 660.5 s"), "{out}");
+    }
+
+    #[test]
+    fn setup_counts_the_delegate_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("codex");
+        write(
+            &home.join("config.toml"),
+            "[plugins.\"secondo@secondo\"]\nenabled = true\n",
+        );
+        write(
+            &home.join("plugins/cache/secondo/secondo/local/.mcp.json"),
+            r#"{"mcpServers":{"secondo":{"tool_timeout_sec":300}}}"#,
+        );
+        let user = dir.path().join("config.toml");
+        std::fs::write(&user, "[delegate]\nwait_seconds = 600\n").unwrap();
+        let paths = SetupPaths {
+            state_dir: Ok(dir.path().join("state")),
+            claude_dir: None,
+            codex_home: Some(home),
+        };
+        let (out, _) = render_setup(&paths, dir.path(), Some(&user));
+        assert!(out.contains("calls may wait 600 s"), "{out}");
     }
 
     #[test]

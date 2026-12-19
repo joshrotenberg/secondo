@@ -3,8 +3,9 @@
 # release-pr opens or updates the release PR from the Conventional Commits.
 # release publishes to crates.io and pushes the v<version> tag when a release
 # PR is merged (release_always = false in release-plz.toml). A tag pushed
-# with GITHUB_TOKEN starts no workflow, so the binaries and the GitHub release
-# (cargo-dist, #139) will be started from this job with workflow_dispatch.
+# with GITHUB_TOKEN starts no workflow, so this job then starts cargo-dist's
+# release.yml with workflow_dispatch (dispatch-releases in
+# dist-workspace.toml), which builds the binaries and the GitHub release.
 name: Release-plz
 
 on:
@@ -21,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
     concurrency:
       group: release-plz-release
       cancel-in-progress: false
@@ -30,12 +32,23 @@ jobs:
           fetch-depth: 0
           persist-credentials: true
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: release-plz/action@c9b2af555d8665af2c6ade3b71b996702975ee79 # v0.5.149
+      - id: release
+        uses: release-plz/action@c9b2af555d8665af2c6ade3b71b996702975ee79 # v0.5.149
         with:
           command: release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - name: Start the binary release
+        if: steps.release.outputs.releases_created == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASES: ${{ steps.release.outputs.releases }}
+        run: |
+          tag=$(jq -r '.[] | select(.package_name == "secondo") | .tag' <<<"$RELEASES")
+          if [ -n "$tag" ]; then
+            gh workflow run release.yml --ref "$tag" -f tag="$tag"
+          fi
 
   release-pr:
     name: Release PR

@@ -1916,3 +1916,61 @@ async fn stop_review_note_is_dropped_when_the_changes_are_gone() {
     );
     server.close().await;
 }
+
+#[tokio::test]
+async fn delegate_holds_for_the_configured_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[delegate]\nwait_seconds = 0\n",
+    )
+    .unwrap();
+    let codex = format!("#version codex-cli 0.177.4\n#hang\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "t", "workspace": work, "timeout_seconds": 30}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["state"], "running", "{envelope}");
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    server
+        .call("secondo_job_cancel", json!({"job_id": id}))
+        .await;
+    server.close().await;
+}
+
+#[tokio::test]
+async fn an_empty_continue_from_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    for (tool, args) in [
+        (
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "continue_from": ""}),
+        ),
+        (
+            "secondo_challenge",
+            json!({"subject": {"text": "a plan"}, "backend": "claude", "continue_from": " "}),
+        ),
+        ("secondo_review", json!({"continue_from": ""})),
+    ] {
+        let (envelope, is_error, _) = server.call(tool, args).await;
+        assert!(is_error, "{tool}: {envelope}");
+        assert_eq!(
+            envelope["error"]["code"], "invalid_argument",
+            "{tool}: {envelope}"
+        );
+        assert!(
+            envelope["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("continue_from"),
+            "{tool}: {envelope}"
+        );
+    }
+    server.close().await;
+}
