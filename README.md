@@ -27,13 +27,33 @@ either can review itself in a fresh context.
 
 ## Install
 
-secondo must be on your `PATH`. Release binaries are not published yet. To
-build from source:
+secondo must be on your `PATH`. Each release has binaries for macOS (Apple
+silicon and Intel), Linux (x86_64 and arm64) and Windows (x86_64) on the
+[releases page](https://github.com/joshrotenberg/secondo/releases), with
+installers that put `secondo` in `$CARGO_HOME/bin` (`~/.cargo/bin`):
 
 ```bash
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/joshrotenberg/secondo/releases/latest/download/secondo-installer.sh | sh
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/joshrotenberg/secondo/releases/latest/download/secondo-installer.ps1 | iex"
+```
+
+Or from crates.io, or from source:
+
+```bash
+cargo install secondo
 cargo install --git https://github.com/joshrotenberg/secondo secondo
+```
+
+Then check the setup:
+
+```bash
 secondo doctor
 ```
+
+Until 0.1.0 is released, only the source install works.
 
 `secondo doctor` reports which backend CLIs are installed, their versions and
 whether they are signed in. It runs only each CLI's `--version` and status
