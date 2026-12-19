@@ -136,12 +136,24 @@ pub fn quick_start_time(pid: u32) -> Option<String> {
 /// The PIDs above this process, nearest first, at most 64. Empty when the
 /// platform does not say.
 pub fn ancestors() -> Vec<u32> {
-    let parents = parent_map();
+    walk(std::process::id(), parent_map(), started_after)
+}
+
+/// Follow `parents` up from `me`. The walk stops at PID 0, at a PID seen
+/// before or at `me` itself, and at a parent that `newer` says started after
+/// its child: on Windows the recorded parent PID is not tied to the
+/// parent's lifetime, so after the parent exits its PID can belong to an
+/// unrelated, later process.
+fn walk(
+    me: u32,
+    parents: impl Fn(u32) -> Option<u32>,
+    newer: impl Fn(u32, u32) -> bool,
+) -> Vec<u32> {
     let mut out = Vec::new();
-    let mut pid = std::process::id();
+    let mut pid = me;
     while out.len() < 64 {
         match parents(pid) {
-            Some(p) if p != 0 && p != pid && !out.contains(&p) => {
+            Some(p) if p != 0 && p != pid && p != me && !out.contains(&p) && !newer(p, pid) => {
                 out.push(p);
                 pid = p;
             }
@@ -149,6 +161,24 @@ pub fn ancestors() -> Vec<u32> {
         }
     }
     out
+}
+
+/// Whether `parent` started after `child`, so it cannot be its parent.
+/// False when either start time is unknown. Creation times are wall-clock,
+/// so a parent must be more than a second newer, which a small clock step
+/// back does not reach.
+#[cfg(windows)]
+fn started_after(parent: u32, child: u32) -> bool {
+    // FILETIME counts 100 ns intervals.
+    const SLACK: u64 = 10_000_000;
+    let time = |pid| start_time(pid).and_then(|t| t.parse::<u64>().ok());
+    matches!((time(parent), time(child)), (Some(p), Some(c)) if p > c.saturating_add(SLACK))
+}
+
+/// Elsewhere a parent PID is the live parent (Unix reparents orphans).
+#[cfg(not(windows))]
+fn started_after(_parent: u32, _child: u32) -> bool {
+    false
 }
 
 /// A lookup from PID to parent PID.
@@ -271,6 +301,17 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(super::start_time(pid), None);
+    }
+
+    #[test]
+    fn the_walk_stops_at_a_reused_pid() {
+        let table = std::collections::HashMap::from([(10, 20), (20, 30), (30, 10), (40, 50)]);
+        let parents = |pid| table.get(&pid).copied();
+        // A cycle back to this process stops before it.
+        assert_eq!(super::walk(10, parents, |_, _| false), vec![20, 30]);
+        // A parent that started after its child is not followed.
+        assert_eq!(super::walk(10, parents, |p, _| p == 30), vec![20]);
+        assert_eq!(super::walk(40, parents, |_, _| false), vec![50]);
     }
 
     #[test]
