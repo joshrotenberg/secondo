@@ -1,0 +1,693 @@
+//! The job supervisor: one backend process per job, with a hard timeout, an
+//! inactivity watchdog, cancel, and a limit on running jobs shared by every
+//! secondo server on the machine.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Notify, watch};
+
+use crate::db::{self, Db, JobRecord};
+use crate::envelope::{
+    Envelope, ErrorCode, ErrorInfo, JobInfo, JobState, NextStep, Resolved, SessionInfo, Usage,
+};
+use crate::process::{ProcessSpec, Tree};
+
+/// How much of stderr is kept for an error message.
+const STDERR_TAIL_BYTES: usize = 4096;
+/// How long a stopped process gets between SIGTERM and SIGKILL.
+const KILL_GRACE: Duration = Duration::from_secs(2);
+/// How long to wait for the process to exit after it closes stdout.
+const EXIT_GRACE: Duration = Duration::from_secs(10);
+
+/// Turns a backend's output into a result. One per job.
+pub trait OutputParser: Send + 'static {
+    /// Called for each line of stdout. Returns a short progress message to
+    /// show the caller, if the line is worth one.
+    fn line(&mut self, line: &str) -> Option<String>;
+
+    /// The backend session, once the output has named it.
+    fn session(&self) -> Option<SessionInfo>;
+
+    /// Called once, after the process has exited or been stopped.
+    fn finish(self: Box<Self>, exit: &Exit) -> Parsed;
+}
+
+/// How the process ended.
+#[derive(Debug, Clone)]
+pub struct Exit {
+    /// The exit code, when the process exited by itself.
+    pub code: Option<i32>,
+    /// The last 4 KiB of stderr.
+    pub stderr_tail: String,
+    /// Set when secondo stopped the process.
+    pub stopped: Option<StopReason>,
+}
+
+/// Why secondo stopped a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// `timeout_seconds` passed.
+    Timeout,
+    /// No output for the inactivity limit.
+    Idle,
+    /// Cancelled by a caller or by server shutdown.
+    Cancelled,
+}
+
+/// What a parser made of the output.
+#[derive(Debug, Clone, Default)]
+pub struct Parsed {
+    /// The verb's result.
+    pub result: Option<Value>,
+    /// Output that could not be parsed.
+    pub raw: Option<String>,
+    /// Token counts.
+    pub usage: Option<Usage>,
+    /// The backend session.
+    pub session: Option<SessionInfo>,
+    /// The model the backend reported.
+    pub model: Option<String>,
+    /// Warnings for the envelope.
+    pub warnings: Vec<String>,
+    /// Set when the backend reported a failure.
+    pub error: Option<ErrorInfo>,
+}
+
+/// A job to start.
+pub struct JobRequest {
+    /// The verb.
+    pub kind: String,
+    /// The backend name.
+    pub backend: String,
+    /// The workspace, absolute.
+    pub workspace: PathBuf,
+    /// What is used, as far as known before the run.
+    pub resolved: Resolved,
+    /// The process.
+    pub spec: ProcessSpec,
+    /// Hard limit on the whole job.
+    pub timeout: Duration,
+    /// The parser for its output.
+    pub parser: Box<dyn OutputParser>,
+}
+
+/// Supervisor settings.
+#[derive(Debug, Clone)]
+pub struct SupervisorConfig {
+    /// The state directory.
+    pub state_dir: PathBuf,
+    /// Running jobs allowed across every server.
+    pub max_jobs: usize,
+    /// Inactivity limit: a job with no output for this long is stopped.
+    pub idle_timeout: Duration,
+}
+
+impl SupervisorConfig {
+    /// Defaults: `max_jobs` 4, `idle_timeout` 300 seconds.
+    pub fn new(state_dir: PathBuf) -> Self {
+        SupervisorConfig {
+            state_dir,
+            max_jobs: 4,
+            idle_timeout: Duration::from_secs(300),
+        }
+    }
+}
+
+struct Handle {
+    cancel: Arc<Notify>,
+    done: watch::Receiver<Option<Envelope>>,
+    progress: watch::Receiver<Option<String>>,
+    session: Arc<Mutex<Option<SessionInfo>>>,
+}
+
+/// Owns this server's jobs.
+pub struct Supervisor {
+    db: Arc<Db>,
+    server_id: String,
+    jobs_dir: PathBuf,
+    max_jobs: usize,
+    idle_timeout: Duration,
+    running: Mutex<HashMap<String, Handle>>,
+}
+
+impl Supervisor {
+    /// Open the state directory, register this server, and mark jobs left
+    /// running by servers that went away as failed.
+    pub fn open(config: SupervisorConfig) -> Result<Arc<Self>, String> {
+        let jobs_dir = config.state_dir.join("jobs");
+        std::fs::create_dir_all(&jobs_dir)
+            .map_err(|e| format!("could not create {}: {e}", jobs_dir.display()))?;
+        let db = Arc::new(Db::open(&config.state_dir.join("state.db"))?);
+        let server_id = format!("s-{}", short_id());
+        let now = now_ms();
+        db.register_server(&server_id, std::process::id(), now)?;
+        db.fail_orphans(now, orphan_envelope)?;
+        Ok(Arc::new(Supervisor {
+            db,
+            server_id,
+            jobs_dir,
+            max_jobs: config.max_jobs.max(1),
+            idle_timeout: config.idle_timeout,
+            running: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    /// Send heartbeats until the supervisor is dropped.
+    pub fn spawn_heartbeat(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(db::HEARTBEAT_INTERVAL);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let Some(sup) = weak.upgrade() else { break };
+                let _ = sup.db.heartbeat(&sup.server_id, now_ms());
+            }
+        });
+    }
+
+    /// Start a job. Fails with `concurrency_limit` when `max_jobs` jobs are
+    /// already running across every server.
+    pub fn start(self: &Arc<Self>, req: JobRequest) -> Result<JobInfo, ErrorInfo> {
+        let id = format!("j-{}", short_id());
+        let info = JobInfo {
+            id: id.clone(),
+            kind: req.kind.clone(),
+            state: JobState::Running,
+            backend: req.backend.clone(),
+            workspace: req.workspace.display().to_string(),
+            resolved: req.resolved.clone(),
+            session: None,
+            created_at: rfc3339_now(),
+            duration_ms: None,
+        };
+        let inserted = self
+            .db
+            .insert_job_within_limit(&info, &self.server_id, self.max_jobs, now_ms())
+            .map_err(|e| ErrorInfo::new(ErrorCode::Internal, e))?;
+        if !inserted {
+            return Err(ErrorInfo::new(
+                ErrorCode::ConcurrencyLimit,
+                format!(
+                    "{} jobs are already running, the most allowed at once",
+                    self.max_jobs
+                ),
+            )
+            .next_step(NextStep::tool("secondo_job_status", serde_json::json!({}))));
+        }
+
+        let job_dir = self.jobs_dir.join(&id);
+        if let Err(e) = std::fs::create_dir_all(&job_dir) {
+            let envelope = finished(
+                &info,
+                Instant::now(),
+                JobState::Failed,
+                Parsed {
+                    error: Some(ErrorInfo::new(
+                        ErrorCode::Internal,
+                        format!("could not create {}: {e}", job_dir.display()),
+                    )),
+                    ..Parsed::default()
+                },
+            );
+            let _ = self.db.finish(&envelope, now_ms());
+            return Err(envelope.error.unwrap_or_else(|| {
+                ErrorInfo::new(ErrorCode::Internal, "could not create the job directory")
+            }));
+        }
+
+        let cancel = Arc::new(Notify::new());
+        let (done_tx, done_rx) = watch::channel(None);
+        let (progress_tx, progress_rx) = watch::channel(None);
+        let session = Arc::new(Mutex::new(None));
+        self.lock_running().insert(
+            id.clone(),
+            Handle {
+                cancel: Arc::clone(&cancel),
+                done: done_rx,
+                progress: progress_rx,
+                session: Arc::clone(&session),
+            },
+        );
+
+        let sup = Arc::clone(self);
+        let job = info.clone();
+        tokio::spawn(async move {
+            let envelope = sup
+                .run(job, req, job_dir.clone(), cancel, progress_tx, session)
+                .await;
+            let _ = std::fs::write(
+                job_dir.join("result.json"),
+                serde_json::to_vec_pretty(&envelope).unwrap_or_default(),
+            );
+            let _ = sup.db.finish(&envelope, now_ms());
+            sup.lock_running().remove(&envelope_id(&envelope));
+            let _ = done_tx.send(Some(envelope));
+        });
+        Ok(info)
+    }
+
+    /// Wait up to `wait` for a job. Returns its final envelope, or a running
+    /// envelope when it is still going. `on_progress` gets each new progress
+    /// message while waiting.
+    pub async fn wait(
+        &self,
+        id: &str,
+        wait: Duration,
+        mut on_progress: impl FnMut(String),
+    ) -> Result<Envelope, ErrorInfo> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let handle = self
+            .lock_running()
+            .get(id)
+            .map(|h| (h.done.clone(), h.progress.clone(), Arc::clone(&h.session)));
+        if let Some((mut done, mut progress, session)) = handle {
+            loop {
+                if let Some(envelope) = done.borrow_and_update().clone() {
+                    return Ok(envelope);
+                }
+                tokio::select! {
+                    changed = done.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    changed = progress.changed() => {
+                        if changed.is_ok()
+                            && let Some(message) = progress.borrow_and_update().clone()
+                        {
+                            on_progress(message);
+                        }
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        let mut info = self.record(id)?.info;
+                        info.session = session.lock().ok().and_then(|s| s.clone());
+                        return Ok(Envelope::running(info));
+                    }
+                }
+            }
+        }
+        // Not this server's job, or it just finished: read the database,
+        // polling while another server's job runs.
+        loop {
+            let record = self.record(id)?;
+            if record.info.state.is_terminal() {
+                return Ok(final_envelope(record));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(Envelope::running(record.info));
+            }
+            tokio::time::sleep(
+                Duration::from_millis(500)
+                    .min(deadline.saturating_duration_since(tokio::time::Instant::now())),
+            )
+            .await;
+        }
+    }
+
+    /// Cancel a job this server owns and wait for its process tree to die.
+    pub async fn cancel(&self, id: &str) -> Result<Envelope, ErrorInfo> {
+        let handle = self
+            .lock_running()
+            .get(id)
+            .map(|h| (Arc::clone(&h.cancel), h.done.clone()));
+        match handle {
+            Some((cancel, mut done)) => {
+                cancel.notify_one();
+                loop {
+                    if let Some(envelope) = done.borrow_and_update().clone() {
+                        return Ok(envelope);
+                    }
+                    if done.changed().await.is_err() {
+                        break;
+                    }
+                }
+                Ok(self.record(id)?.envelope.unwrap_or_else(|| {
+                    Envelope::error(ErrorInfo::new(
+                        ErrorCode::Internal,
+                        "job ended without a result",
+                    ))
+                }))
+            }
+            None => {
+                let record = self.record(id)?;
+                if record.info.state.is_terminal() {
+                    Ok(final_envelope(record))
+                } else {
+                    Err(ErrorInfo::new(
+                        ErrorCode::JobNotOwned,
+                        format!(
+                            "job {id} belongs to another session's secondo server; cancel it from that session"
+                        ),
+                    ))
+                }
+            }
+        }
+    }
+
+    /// One job's record.
+    pub fn record(&self, id: &str) -> Result<JobRecord, ErrorInfo> {
+        match self.db.get(id) {
+            Ok(Some(record)) => Ok(record),
+            Ok(None) => Err(
+                ErrorInfo::new(ErrorCode::JobNotFound, format!("no job with ID {id}"))
+                    .next_step(NextStep::tool("secondo_job_status", serde_json::json!({}))),
+            ),
+            Err(e) => Err(ErrorInfo::new(ErrorCode::Internal, e)),
+        }
+    }
+
+    /// Recent jobs, newest first.
+    pub fn list(&self, running_only: bool, limit: usize) -> Result<Vec<JobInfo>, ErrorInfo> {
+        self.db
+            .list(running_only, limit)
+            .map(|records| records.into_iter().map(|r| r.info).collect())
+            .map_err(|e| ErrorInfo::new(ErrorCode::Internal, e))
+    }
+
+    /// The latest progress message of a running job.
+    pub fn progress(&self, id: &str) -> Option<String> {
+        self.lock_running()
+            .get(id)
+            .and_then(|h| h.progress.borrow().clone())
+    }
+
+    /// Cancel every job this server owns, wait for them to end, and remove
+    /// the server record.
+    pub async fn shutdown(&self) {
+        let ids: Vec<String> = self.lock_running().keys().cloned().collect();
+        for id in ids {
+            let _ = tokio::time::timeout(Duration::from_secs(10), self.cancel(&id)).await;
+        }
+        let _ = self.db.unregister_server(&self.server_id);
+    }
+
+    fn lock_running(&self) -> std::sync::MutexGuard<'_, HashMap<String, Handle>> {
+        self.running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn run(
+        &self,
+        info: JobInfo,
+        req: JobRequest,
+        job_dir: PathBuf,
+        cancel: Arc<Notify>,
+        progress: watch::Sender<Option<String>>,
+        session: Arc<Mutex<Option<SessionInfo>>>,
+    ) -> Envelope {
+        let started = Instant::now();
+        let mut parser = req.parser;
+        let mut tree = match Tree::spawn(&req.spec) {
+            Ok(tree) => tree,
+            Err(e) => {
+                return finished(
+                    &info,
+                    started,
+                    JobState::Failed,
+                    Parsed {
+                        error: Some(ErrorInfo::new(
+                            ErrorCode::BackendFailed,
+                            format!("could not start {}: {e}", req.spec.program.display()),
+                        )),
+                        ..Parsed::default()
+                    },
+                );
+            }
+        };
+        if let Some(pid) = tree.pid() {
+            let _ = self.db.set_pid(&info.id, pid);
+        }
+
+        if let (Some(input), Some(mut stdin)) = (req.spec.stdin.as_ref(), tree.child.stdin.take()) {
+            let input = input.clone();
+            tokio::spawn(async move {
+                let _ = stdin.write_all(input.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            });
+        }
+        let stderr_task = tree.child.stderr.take().map(|mut stderr| {
+            tokio::spawn(async move {
+                let mut tail: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stderr.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    tail.extend_from_slice(&buf[..n]);
+                    if tail.len() > STDERR_TAIL_BYTES * 2 {
+                        tail.drain(..tail.len() - STDERR_TAIL_BYTES);
+                    }
+                }
+                let start = tail.len().saturating_sub(STDERR_TAIL_BYTES);
+                String::from_utf8_lossy(&tail[start..]).into_owned()
+            })
+        });
+
+        let mut log = tokio::fs::File::create(job_dir.join("log.jsonl"))
+            .await
+            .ok();
+        let deadline = tokio::time::Instant::now() + req.timeout;
+        let mut stopped = None;
+        if let Some(stdout) = tree.child.stdout.take() {
+            let mut lines = BufReader::new(stdout).lines();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.notified() => {
+                        stopped = Some(StopReason::Cancelled);
+                        break;
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        stopped = Some(StopReason::Timeout);
+                        break;
+                    }
+                    next = tokio::time::timeout(self.idle_timeout, lines.next_line()) => {
+                        match next {
+                            Err(_) => {
+                                stopped = Some(StopReason::Idle);
+                                break;
+                            }
+                            Ok(Ok(Some(line))) => {
+                                if let Some(file) = log.as_mut() {
+                                    let _ = file.write_all(line.as_bytes()).await;
+                                    let _ = file.write_all(b"\n").await;
+                                }
+                                if let Some(message) = parser.line(&line) {
+                                    let _ = progress.send(Some(message));
+                                }
+                                if let Ok(mut s) = session.lock()
+                                    && s.is_none()
+                                {
+                                    *s = parser.session();
+                                }
+                            }
+                            Ok(Ok(None)) | Ok(Err(_)) => break,
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut code = None;
+        if stopped.is_none() {
+            let remaining = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(EXIT_GRACE);
+            tokio::select! {
+                biased;
+                _ = cancel.notified() => stopped = Some(StopReason::Cancelled),
+                status = tokio::time::timeout(remaining, tree.child.wait()) => match status {
+                    Ok(Ok(status)) => code = status.code(),
+                    Ok(Err(_)) => {}
+                    Err(_) => stopped = Some(StopReason::Timeout),
+                }
+            }
+        }
+        if stopped.is_some() {
+            tree.kill(KILL_GRACE).await;
+        }
+        tree.reap();
+        if let Some(file) = log.as_mut() {
+            let _ = file.flush().await;
+        }
+
+        let stderr_tail = match stderr_task {
+            Some(task) => tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        let exit = Exit {
+            code,
+            stderr_tail,
+            stopped,
+        };
+        let mut parsed = parser.finish(&exit);
+        let state = match stopped {
+            Some(StopReason::Cancelled) => {
+                parsed.error = Some(ErrorInfo::new(
+                    ErrorCode::JobCancelled,
+                    "the job was cancelled",
+                ));
+                JobState::Cancelled
+            }
+            Some(StopReason::Timeout) => {
+                parsed.error = Some(ErrorInfo::new(
+                    ErrorCode::JobTimeout,
+                    format!(
+                        "the job hit its {} second timeout; any partial output is included",
+                        req.timeout.as_secs()
+                    ),
+                ));
+                JobState::TimedOut
+            }
+            Some(StopReason::Idle) => {
+                parsed.error = Some(ErrorInfo::new(
+                    ErrorCode::JobTimeout,
+                    format!(
+                        "the backend printed nothing for {} seconds; any partial output is included",
+                        self.idle_timeout.as_secs()
+                    ),
+                ));
+                JobState::TimedOut
+            }
+            None if parsed.error.is_some() => JobState::Failed,
+            None => JobState::Completed,
+        };
+        finished(&info, started, state, parsed)
+    }
+}
+
+fn envelope_id(envelope: &Envelope) -> String {
+    envelope
+        .job
+        .as_ref()
+        .map(|j| j.id.clone())
+        .unwrap_or_default()
+}
+
+fn finished(info: &JobInfo, started: Instant, state: JobState, parsed: Parsed) -> Envelope {
+    let mut job = info.clone();
+    job.state = state;
+    job.duration_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+    if parsed.session.is_some() {
+        job.session = parsed.session;
+    }
+    if job.resolved.model.is_none() {
+        job.resolved.model = parsed.model;
+    }
+    Envelope {
+        ok: state == JobState::Completed,
+        job: Some(job),
+        result: parsed.result,
+        raw: parsed.raw,
+        usage: parsed.usage,
+        warnings: parsed.warnings,
+        error: parsed.error,
+        next_step: None,
+    }
+}
+
+/// A finished job's stored envelope, or one built for it.
+fn final_envelope(record: JobRecord) -> Envelope {
+    match record.envelope {
+        Some(envelope) => envelope,
+        None => orphan_envelope(&record),
+    }
+}
+
+/// The envelope for a job whose server went away while it ran.
+fn orphan_envelope(record: &JobRecord) -> Envelope {
+    let mut info = record.info.clone();
+    info.state = JobState::Failed;
+    let mut warnings = Vec::new();
+    if let Some(pid) = record.pid {
+        warnings.push(format!(
+            "the backend process (PID {pid}) may still be running"
+        ));
+    }
+    Envelope {
+        ok: false,
+        job: Some(info),
+        result: None,
+        raw: None,
+        usage: None,
+        warnings,
+        error: Some(ErrorInfo::new(
+            ErrorCode::BackendFailed,
+            "the secondo server that ran this job exited before it finished",
+        )),
+        next_step: None,
+    }
+}
+
+/// The default state directory: `$XDG_STATE_HOME/secondo` on Linux,
+/// `~/Library/Application Support/secondo` on macOS, `%LOCALAPPDATA%\secondo`
+/// on Windows. `SECONDO_STATE_DIR` overrides it.
+pub fn default_state_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("SECONDO_STATE_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    platform_state_dir().map(|d| d.join("secondo"))
+}
+
+fn env_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+/// The user's home directory, from `HOME` or, on Windows, `USERPROFILE`.
+pub fn home_dir() -> Option<PathBuf> {
+    env_dir("HOME").or_else(|| {
+        if cfg!(windows) {
+            env_dir("USERPROFILE")
+        } else {
+            None
+        }
+    })
+}
+
+fn platform_state_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        env_dir("LOCALAPPDATA")
+    } else if cfg!(target_os = "macos") {
+        home_dir().map(|h| h.join("Library").join("Application Support"))
+    } else {
+        env_dir("XDG_STATE_HOME").or_else(|| home_dir().map(|h| h.join(".local").join("state")))
+    }
+}
+
+/// The job directory for a job ID.
+pub fn job_dir(state_dir: &Path, id: &str) -> PathBuf {
+    state_dir.join("jobs").join(id)
+}
+
+fn short_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..8].to_string()
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn rfc3339_now() -> String {
+    time::OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}

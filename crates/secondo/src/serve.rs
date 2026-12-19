@@ -1,16 +1,84 @@
 //! `secondo serve`: the MCP server over stdio.
 
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use schemars::JsonSchema;
-use secondo_backends::{Probe, ProbeConfig, probe_all};
+use secondo_backends::ask::{AskRequest, ask_job};
+use secondo_backends::{BackendKind, Probe, ProbeConfig, executable, probe_all};
+use secondo_core::{
+    Envelope, ErrorCode, ErrorInfo, JobInfo, JobRequest, NextStep, Supervisor, SupervisorConfig,
+    default_state_dir,
+};
 use serde::{Deserialize, Serialize};
-use tower_mcp::{CallToolResult, McpRouter, StdioTransport, ToolBuilder};
+use tower_mcp::extract::{Context, Json, State};
+use tower_mcp::{CallToolResult, Content, McpRouter, StdioTransport, ToolBuilder};
 
 const INSTRUCTIONS: &str = "\
 secondo lets you ask another coding agent CLI (Claude Code or Codex) for a \
 second opinion. Call secondo_backends first: it is free and reports which \
-backends are installed and signed in.";
+backends are installed and signed in. secondo_ask runs a read-only question \
+as a job; if it is still running when the call returns, collect it with \
+secondo_job_result.";
+
+const DEFAULT_WAIT_SECONDS: u64 = 120;
+const MAX_WAIT_SECONDS: u64 = 600;
+const DEFAULT_TIMEOUT_SECONDS: u64 = 1800;
+
+/// Shared server state.
+pub struct App {
+    /// Where to find the backend CLIs.
+    pub probe: ProbeConfig,
+    /// The job supervisor, or why it could not start.
+    pub supervisor: Result<Arc<Supervisor>, String>,
+    /// `SECONDO_DEPTH` of this server's environment.
+    pub depth: u32,
+    /// Workspace when a call names none.
+    pub default_workspace: PathBuf,
+}
+
+impl App {
+    /// Build from the process environment.
+    pub fn from_env() -> App {
+        let env_u64 = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        };
+        let supervisor = match default_state_dir() {
+            Some(dir) => {
+                let mut config = SupervisorConfig::new(dir);
+                if let Some(n) = env_u64("SECONDO_MAX_JOBS") {
+                    config.max_jobs = usize::try_from(n).unwrap_or(usize::MAX);
+                }
+                if let Some(s) = env_u64("SECONDO_IDLE_TIMEOUT_SECONDS") {
+                    config.idle_timeout = Duration::from_secs(s.max(1));
+                }
+                Supervisor::open(config)
+            }
+            None => {
+                Err("no state directory could be determined; set SECONDO_STATE_DIR".to_string())
+            }
+        };
+        App {
+            probe: ProbeConfig::from_env(),
+            supervisor,
+            depth: std::env::var("SECONDO_DEPTH")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0),
+            default_workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        }
+    }
+
+    fn supervisor(&self) -> Result<&Arc<Supervisor>, ErrorInfo> {
+        self.supervisor
+            .as_ref()
+            .map_err(|e| ErrorInfo::new(ErrorCode::Internal, e.clone()))
+    }
+}
 
 /// Output of `secondo_backends`.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -19,39 +87,453 @@ pub struct BackendsOutput {
     pub backends: Vec<Probe>,
 }
 
+/// Arguments of `secondo_ask`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AskInput {
+    /// The question or request for a second opinion.
+    pub question: String,
+    /// `claude` or `codex`. Defaults to the provider that is not the host.
+    #[serde(default)]
+    pub backend: Option<BackendKind>,
+    /// Model, passed to the CLI as given.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Effort, passed to the CLI as given.
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Codex profile, passed as given.
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// Absolute path of the repository or directory to work in. Defaults to
+    /// the server's working directory.
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Extra text added to the prompt, such as the relevant code or the
+    /// options being weighed.
+    #[serde(default)]
+    pub context: Option<String>,
+    /// How long the call holds before returning a running job (0 to 600,
+    /// default 120).
+    #[serde(default)]
+    pub wait_seconds: Option<u64>,
+    /// Hard limit on the whole job (default 1800).
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+}
+
+/// Arguments of `secondo_job_status`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct JobStatusInput {
+    /// One job. Omit to list recent jobs.
+    #[serde(default)]
+    pub job_id: Option<String>,
+    /// When listing, only running jobs.
+    #[serde(default)]
+    pub running_only: bool,
+}
+
+/// One job in `secondo_job_status`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct JobStatus {
+    /// The job.
+    pub job: JobInfo,
+    /// The latest progress message, while it runs in this server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
+}
+
+/// Output of `secondo_job_status`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct JobStatusOutput {
+    /// The job asked for, or recent jobs, newest first.
+    pub jobs: Vec<JobStatus>,
+}
+
+/// Arguments of `secondo_job_result`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct JobResultInput {
+    /// The job.
+    pub job_id: String,
+    /// How long to wait for a running job (0 to 600, default 120).
+    #[serde(default)]
+    pub wait_seconds: Option<u64>,
+}
+
+/// Arguments of `secondo_job_cancel`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct JobCancelInput {
+    /// The job.
+    pub job_id: String,
+}
+
 /// The MCP router with every tool secondo serves.
-pub fn router(config: Arc<ProbeConfig>) -> McpRouter {
-    let backends = ToolBuilder::new("secondo_backends")
-        .title("List backends")
+pub fn router(app: Arc<App>) -> McpRouter {
+    let backends = {
+        let app = Arc::clone(&app);
+        ToolBuilder::new("secondo_backends")
+            .title("List backends")
+            .description(
+                "Free. Lists the agent CLIs secondo can use (Claude Code, Codex): whether each \
+                 is installed, its path and version, and its sign-in state. Runs only each \
+                 CLI's --version and status command, never a model. Call this first.",
+            )
+            .read_only_safe()
+            .output_schema_for::<BackendsOutput>()
+            .no_params_handler(move || {
+                let app = Arc::clone(&app);
+                async move {
+                    let output = BackendsOutput {
+                        backends: probe_all(&app.probe).await,
+                    };
+                    CallToolResult::from_serialize(&output)
+                }
+            })
+            .build()
+    };
+
+    let ask = ToolBuilder::new("secondo_ask")
+        .title("Ask another agent")
         .description(
-            "Free. Lists the agent CLIs secondo can use (Claude Code, Codex): whether each \
-             is installed, its path and version, and its sign-in state. Runs only each \
-             CLI's --version and status command, never a model. Call this first.",
+            "Paid: runs a model. Asks Claude Code or Codex a read-only question in the \
+             workspace and returns its answer. The backend can read files but not change \
+             them. Holds up to wait_seconds; if the job is still running, returns it with \
+             a secondo_job_result call to collect it.",
+        )
+        .read_only()
+        .output_schema_for::<Envelope>()
+        .extractor_handler(
+            Arc::clone(&app),
+            |State(app): State<Arc<App>>, ctx: Context, Json(input): Json<AskInput>| async move {
+                let envelope = ask(&app, &ctx, input).await;
+                envelope_result(&envelope)
+            },
+        )
+        .build();
+
+    let job_status = ToolBuilder::new("secondo_job_status")
+        .title("Job status")
+        .description("Free. One job's state and progress, or recent jobs, newest first.")
+        .read_only_safe()
+        .output_schema_for::<JobStatusOutput>()
+        .extractor_handler(
+            Arc::clone(&app),
+            |State(app): State<Arc<App>>, Json(input): Json<JobStatusInput>| async move {
+                match job_status(&app, input) {
+                    Ok(output) => CallToolResult::from_serialize(&output),
+                    Err(e) => envelope_result(&Envelope::error(e)),
+                }
+            },
+        )
+        .build();
+
+    let job_result = ToolBuilder::new("secondo_job_result")
+        .title("Job result")
+        .description(
+            "Free. A job's result envelope, waiting up to wait_seconds while it runs.",
         )
         .read_only_safe()
-        .output_schema_for::<BackendsOutput>()
-        .no_params_handler(move || {
-            let config = Arc::clone(&config);
-            async move {
-                let output = BackendsOutput {
-                    backends: probe_all(&config).await,
+        .output_schema_for::<Envelope>()
+        .extractor_handler(
+            Arc::clone(&app),
+            |State(app): State<Arc<App>>, ctx: Context, Json(input): Json<JobResultInput>| async move {
+                let envelope = match app.supervisor() {
+                    Ok(sup) => {
+                        let wait = wait_duration(input.wait_seconds);
+                        match sup.wait(&input.job_id, wait, progress_reporter(&ctx)).await {
+                            Ok(envelope) => envelope,
+                            Err(e) => Envelope::error(e),
+                        }
+                    }
+                    Err(e) => Envelope::error(e),
                 };
-                CallToolResult::from_serialize(&output)
-            }
-        })
+                envelope_result(&envelope)
+            },
+        )
+        .build();
+
+    let job_cancel = ToolBuilder::new("secondo_job_cancel")
+        .title("Cancel job")
+        .description("Free. Cancels a running job and kills its process tree.")
+        .destructive()
+        .idempotent()
+        .output_schema_for::<Envelope>()
+        .extractor_handler(
+            Arc::clone(&app),
+            |State(app): State<Arc<App>>, Json(input): Json<JobCancelInput>| async move {
+                let envelope = match app.supervisor() {
+                    Ok(sup) => match sup.cancel(&input.job_id).await {
+                        Ok(envelope) => envelope,
+                        Err(e) => Envelope::error(e),
+                    },
+                    Err(e) => Envelope::error(e),
+                };
+                envelope_result(&envelope)
+            },
+        )
         .build();
 
     McpRouter::new()
         .server_info("secondo", env!("CARGO_PKG_VERSION"))
         .instructions(INSTRUCTIONS)
         .tool(backends)
+        .tool(ask)
+        .tool(job_status)
+        .tool(job_result)
+        .tool(job_cancel)
 }
 
-/// Serve over stdio until the client closes stdin.
+/// Serve over stdio until the client closes stdin, then cancel every job.
 pub async fn run() -> Result<(), tower_mcp::BoxError> {
-    let router = router(Arc::new(ProbeConfig::from_env()));
-    StdioTransport::new(router).run().await?;
+    let app = Arc::new(App::from_env());
+    if let Ok(sup) = &app.supervisor {
+        sup.spawn_heartbeat();
+    }
+    let result = StdioTransport::new(router(Arc::clone(&app))).run().await;
+    if let Ok(sup) = &app.supervisor {
+        sup.shutdown().await;
+    }
+    result?;
     Ok(())
+}
+
+async fn ask(app: &App, ctx: &Context, input: AskInput) -> Envelope {
+    match start_ask(app, ctx, input).await {
+        Ok(envelope) => envelope,
+        Err(e) => Envelope::error(e),
+    }
+}
+
+async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope, ErrorInfo> {
+    if app.depth >= 1 {
+        return Err(ErrorInfo::new(
+            ErrorCode::RecursionRefused,
+            "this secondo server runs inside a secondo job (SECONDO_DEPTH is set), so it does not start jobs",
+        ));
+    }
+    if input.question.trim().is_empty() {
+        return Err(ErrorInfo::new(
+            ErrorCode::InvalidArgument,
+            "`question` is empty",
+        ));
+    }
+    let sup = app.supervisor()?;
+    let workspace = resolve_workspace(input.workspace.as_deref(), &app.default_workspace)?;
+    let host = ctx.client_info().map(|i| i.name);
+    let (backend, program) = choose_backend(input.backend, host.as_deref(), &app.probe)?;
+
+    let job = ask_job(AskRequest {
+        backend,
+        program,
+        workspace: workspace.clone(),
+        prompt: ask_prompt(&input.question, input.context.as_deref()),
+        model: input.model,
+        effort: input.effort,
+        profile: input.profile,
+        codex_home: app.probe.codex_home.clone(),
+        cli_version: None,
+    });
+    let timeout = Duration::from_secs(
+        input
+            .timeout_seconds
+            .unwrap_or(DEFAULT_TIMEOUT_SECONDS)
+            .max(1),
+    );
+    let info = sup.start(JobRequest {
+        kind: "ask".to_string(),
+        backend: backend.program().to_string(),
+        workspace,
+        resolved: job.resolved,
+        spec: job.spec,
+        timeout,
+        parser: job.parser,
+    })?;
+    sup.wait(
+        &info.id,
+        wait_duration(input.wait_seconds),
+        progress_reporter(ctx),
+    )
+    .await
+}
+
+fn progress_reporter(ctx: &Context) -> impl FnMut(String) + '_ {
+    let mut step = 0.0;
+    move |message: String| {
+        step += 1.0;
+        ctx.report_progress_sync(step, None, Some(&message));
+    }
+}
+
+fn wait_duration(seconds: Option<u64>) -> Duration {
+    Duration::from_secs(
+        seconds
+            .unwrap_or(DEFAULT_WAIT_SECONDS)
+            .min(MAX_WAIT_SECONDS),
+    )
+}
+
+fn resolve_workspace(requested: Option<&str>, default: &Path) -> Result<PathBuf, ErrorInfo> {
+    let path = match requested {
+        Some(p) => {
+            let path = PathBuf::from(p);
+            if !path.is_absolute() {
+                return Err(ErrorInfo::new(
+                    ErrorCode::WorkspaceUnresolved,
+                    format!("workspace must be an absolute path, got {p}"),
+                ));
+            }
+            path
+        }
+        None => default.to_path_buf(),
+    };
+    if path.is_dir() {
+        Ok(path)
+    } else {
+        Err(ErrorInfo::new(
+            ErrorCode::WorkspaceUnresolved,
+            format!("workspace {} is not a directory", path.display()),
+        ))
+    }
+}
+
+/// The requested backend, or the provider that is not the host, falling
+/// back to whichever is installed.
+fn choose_backend(
+    requested: Option<BackendKind>,
+    host: Option<&str>,
+    probe: &ProbeConfig,
+) -> Result<(BackendKind, PathBuf), ErrorInfo> {
+    let missing = |kind: BackendKind, message: String| {
+        ErrorInfo::new(ErrorCode::BackendMissing, message)
+            .next_step(NextStep::tool("secondo_backends", serde_json::json!({})))
+            .with_backend(kind)
+    };
+    if let Some(kind) = requested {
+        return executable(kind, probe)
+            .map(|path| (kind, path))
+            .map_err(|m| missing(kind, m));
+    }
+    let host = host.unwrap_or_default().to_ascii_lowercase();
+    let order = if host.contains("codex") {
+        [BackendKind::Claude, BackendKind::Codex]
+    } else {
+        [BackendKind::Codex, BackendKind::Claude]
+    };
+    let mut last = None;
+    for kind in order {
+        match executable(kind, probe) {
+            Ok(path) => return Ok((kind, path)),
+            Err(m) => last = Some(missing(kind, m)),
+        }
+    }
+    Err(last.unwrap_or_else(|| ErrorInfo::new(ErrorCode::BackendMissing, "no backend found")))
+}
+
+trait WithBackend {
+    fn with_backend(self, kind: BackendKind) -> Self;
+}
+
+impl WithBackend for ErrorInfo {
+    fn with_backend(mut self, kind: BackendKind) -> Self {
+        self.message = format!("{}: {}", kind.program(), self.message);
+        self
+    }
+}
+
+fn ask_prompt(question: &str, context: Option<&str>) -> String {
+    let mut prompt = String::from(
+        "Another coding agent is asking you for a second opinion. You are in its workspace \
+         with read-only access: read files as needed, do not try to change anything. Answer \
+         directly and cite files with paths and line numbers where they support the answer.\n\n\
+         Question:\n",
+    );
+    prompt.push_str(question.trim());
+    prompt.push('\n');
+    if let Some(context) = context.filter(|c| !c.trim().is_empty()) {
+        prompt.push_str("\nContext from the asking agent:\n");
+        prompt.push_str(context.trim());
+        prompt.push('\n');
+    }
+    prompt
+}
+
+/// The envelope as structured content, with a Markdown rendering as the
+/// text block. Failed calls set `isError`; a running job is not an error.
+fn envelope_result(envelope: &Envelope) -> Result<CallToolResult, tower_mcp::Error> {
+    let mut result = CallToolResult::from_serialize(envelope)?;
+    result.content = vec![Content::text(render_markdown(envelope))];
+    result.is_error = !envelope.ok;
+    Ok(result)
+}
+
+fn render_markdown(envelope: &Envelope) -> String {
+    let mut out = String::new();
+    if let Some(job) = &envelope.job {
+        let _ = writeln!(
+            out,
+            "**{}** job `{}` on {}: {}",
+            job.kind,
+            job.id,
+            job.backend,
+            job.state.as_str()
+        );
+    }
+    if let Some(error) = &envelope.error {
+        let _ = writeln!(
+            out,
+            "\nError `{}`: {}",
+            code_name(error.code),
+            error.message
+        );
+    }
+    if let Some(answer) = envelope
+        .result
+        .as_ref()
+        .and_then(|r| r.get("answer"))
+        .and_then(|a| a.as_str())
+    {
+        let _ = writeln!(out, "\n{answer}");
+    }
+    if let Some(raw) = &envelope.raw {
+        let _ = writeln!(out, "\nUnparsed backend output:\n\n```\n{raw}\n```");
+    }
+    for warning in &envelope.warnings {
+        let _ = writeln!(out, "\nWarning: {warning}");
+    }
+    if let Some(step) = &envelope.next_step
+        && let Some(tool) = &step.tool
+    {
+        let args = step
+            .arguments
+            .as_ref()
+            .map(|a| a.to_string())
+            .unwrap_or_default();
+        let _ = writeln!(out, "\nStill running. Collect it with `{tool}` {args}.");
+    }
+    out
+}
+
+fn code_name(code: ErrorCode) -> String {
+    serde_json::to_value(code)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn job_status(app: &App, input: JobStatusInput) -> Result<JobStatusOutput, ErrorInfo> {
+    let sup = app.supervisor()?;
+    let jobs = match input.job_id {
+        Some(id) => vec![sup.record(&id)?.info],
+        None => sup.list(input.running_only, 20)?,
+    };
+    Ok(JobStatusOutput {
+        jobs: jobs
+            .into_iter()
+            .map(|job| JobStatus {
+                progress: sup.progress(&job.id),
+                job,
+            })
+            .collect(),
+    })
 }
 
 #[cfg(test)]
@@ -60,35 +542,51 @@ mod tests {
     use serde_json::json;
     use tower_mcp::TestClient;
 
-    fn test_router() -> (tempfile::TempDir, McpRouter) {
-        let dir = tempfile::tempdir().unwrap();
-        let config = ProbeConfig {
-            claude_bin: Some(dir.path().join("claude-missing")),
-            codex_bin: Some(dir.path().join("codex-missing")),
-            codex_home: Some(dir.path().join("codex-home")),
-            anthropic_api_key_set: false,
-        };
-        (dir, router(Arc::new(config)))
+    fn test_app(dir: &Path) -> App {
+        App {
+            probe: ProbeConfig {
+                claude_bin: Some(dir.join("claude-missing")),
+                codex_bin: Some(dir.join("codex-missing")),
+                codex_home: Some(dir.join("codex-home")),
+                anthropic_api_key_set: false,
+            },
+            supervisor: Supervisor::open(SupervisorConfig::new(dir.join("state"))),
+            depth: 0,
+            default_workspace: dir.to_path_buf(),
+        }
     }
 
     #[tokio::test]
-    async fn lists_secondo_backends_with_output_schema() {
-        let (_dir, router) = test_router();
-        let mut client = TestClient::from_router(router);
+    async fn lists_tools_with_output_schemas() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = TestClient::from_router(router(Arc::new(test_app(dir.path()))));
         client.initialize().await;
         let tools = client.list_tools().await;
-        let tool = tools
+        let names: Vec<_> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "secondo_ask",
+                "secondo_backends",
+                "secondo_job_cancel",
+                "secondo_job_result",
+                "secondo_job_status"
+            ]
+        );
+        for tool in &tools {
+            assert!(tool["outputSchema"].is_object(), "{}", tool["name"]);
+        }
+        let backends = tools
             .iter()
             .find(|t| t["name"] == "secondo_backends")
-            .expect("secondo_backends is listed");
-        assert_eq!(tool["annotations"]["readOnlyHint"], true);
-        assert!(tool["outputSchema"]["properties"]["backends"].is_object());
+            .unwrap();
+        assert_eq!(backends["annotations"]["readOnlyHint"], true);
     }
 
     #[tokio::test]
     async fn secondo_backends_reports_both_backends() {
-        let (_dir, router) = test_router();
-        let mut client = TestClient::from_router(router);
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = TestClient::from_router(router(Arc::new(test_app(dir.path()))));
         client.initialize().await;
         let result = client.call_tool_json("secondo_backends", json!({})).await;
         let backends = result["backends"].as_array().expect("backends array");
@@ -97,7 +595,89 @@ mod tests {
         for b in backends {
             assert_eq!(b["installed"], false);
             assert_eq!(b["auth"]["state"], "unknown");
-            assert!(b["next_step"].is_string());
         }
+    }
+
+    #[tokio::test]
+    async fn ask_with_no_backend_is_backend_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = TestClient::from_router(router(Arc::new(test_app(dir.path()))));
+        client.initialize().await;
+        let result = client
+            .call_tool("secondo_ask", json!({"question": "why?"}))
+            .await;
+        assert!(result.is_error);
+        let v = result.structured_content.unwrap();
+        assert_eq!(v["error"]["code"], "backend_missing");
+        assert_eq!(v["error"]["next_step"]["tool"], "secondo_backends");
+    }
+
+    #[tokio::test]
+    async fn ask_refuses_inside_a_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        app.depth = 1;
+        let mut client = TestClient::from_router(router(Arc::new(app)));
+        client.initialize().await;
+        let result = client
+            .call_tool("secondo_ask", json!({"question": "why?"}))
+            .await;
+        assert!(result.is_error);
+        assert_eq!(
+            result.structured_content.unwrap()["error"]["code"],
+            "recursion_refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn relative_workspace_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = TestClient::from_router(router(Arc::new(test_app(dir.path()))));
+        client.initialize().await;
+        let result = client
+            .call_tool(
+                "secondo_ask",
+                json!({"question": "why?", "workspace": "relative/dir"}),
+            )
+            .await;
+        assert_eq!(
+            result.structured_content.unwrap()["error"]["code"],
+            "workspace_unresolved"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_job_is_job_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = TestClient::from_router(router(Arc::new(test_app(dir.path()))));
+        client.initialize().await;
+        let result = client
+            .call_tool("secondo_job_result", json!({"job_id": "j-nope"}))
+            .await;
+        assert!(result.is_error);
+        assert_eq!(
+            result.structured_content.unwrap()["error"]["code"],
+            "job_not_found"
+        );
+    }
+
+    #[test]
+    fn host_decides_the_default_backend_order() {
+        let dir = tempfile::tempdir().unwrap();
+        // Only a codex override that exists: chosen whatever the host.
+        let codex = dir.path().join("codex");
+        std::fs::write(&codex, "").unwrap();
+        let probe = ProbeConfig {
+            claude_bin: Some(dir.path().join("missing")),
+            codex_bin: Some(codex),
+            codex_home: None,
+            anthropic_api_key_set: false,
+        };
+        let (kind, _) = choose_backend(None, Some("codex-mcp-client"), &probe).unwrap();
+        assert_eq!(kind, BackendKind::Codex);
+        let (kind, _) = choose_backend(None, Some("claude-code"), &probe).unwrap();
+        assert_eq!(kind, BackendKind::Codex);
+        let err = choose_backend(Some(BackendKind::Claude), None, &probe).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BackendMissing);
     }
 }

@@ -1,0 +1,103 @@
+//! A fake backend CLI for tests.
+//!
+//! When the binary's file name starts with `secondo-fake-`, it acts as a
+//! backend: tests copy the built `secondo` binary to such a name and put a
+//! script next to it, `<file stem>.script`. It never runs from a normal
+//! install, whose binary is named `secondo`.
+//!
+//! - `--version` prints the script's `#version` line, or `0.0.0`.
+//! - `auth status ...` and `login status` print a signed-in status.
+//! - Anything else reads stdin to the end, saves it to `<file stem>.stdin`,
+//!   then plays the script: plain lines go to stdout, and directives are
+//!   `#sleep <ms>`, `#stderr <text>`, `#exit <code>`, `#hang` (sleep a long
+//!   time), and `#child` (start a grandchild that sleeps a long time and
+//!   write its PID to `<file stem>.child`).
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+const PREFIX: &str = "secondo-fake-";
+
+/// The script path when this binary is a fake backend.
+pub fn script() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let stem = exe.file_stem()?.to_str()?;
+    if !stem.starts_with(PREFIX) {
+        return None;
+    }
+    Some(exe.with_file_name(format!("{stem}.script")))
+}
+
+/// Act as the fake backend.
+pub fn run(script: &Path) -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let text = std::fs::read_to_string(script).unwrap_or_default();
+    let mut out = std::io::stdout().lock();
+
+    if args.first().map(String::as_str) == Some("--fake-sleep") {
+        std::thread::sleep(Duration::from_secs(600));
+        return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|a| a == "--version") {
+        let version = text
+            .lines()
+            .find_map(|l| l.strip_prefix("#version "))
+            .unwrap_or("0.0.0");
+        let _ = writeln!(out, "{version}");
+        return ExitCode::SUCCESS;
+    }
+    match args.first().map(String::as_str) {
+        Some("auth") => {
+            let _ = writeln!(
+                out,
+                r#"{{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}}"#
+            );
+            return ExitCode::SUCCESS;
+        }
+        Some("login") => {
+            let _ = writeln!(out, "Logged in using ChatGPT");
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
+
+    let mut stdin = String::new();
+    let _ = std::io::stdin().read_to_string(&mut stdin);
+    let _ = std::fs::write(script.with_extension("stdin"), &stdin);
+    let _ = std::fs::write(script.with_extension("args"), args.join("\n"));
+
+    for line in text.lines() {
+        if line.starts_with("#version ") {
+            continue;
+        }
+        if let Some(ms) = line.strip_prefix("#sleep ") {
+            let _ = out.flush();
+            std::thread::sleep(Duration::from_millis(ms.trim().parse().unwrap_or(0)));
+        } else if let Some(msg) = line.strip_prefix("#stderr ") {
+            eprintln!("{msg}");
+        } else if let Some(code) = line.strip_prefix("#exit ") {
+            let _ = out.flush();
+            return ExitCode::from(code.trim().parse::<u8>().unwrap_or(1));
+        } else if line == "#hang" {
+            let _ = out.flush();
+            std::thread::sleep(Duration::from_secs(600));
+        } else if line == "#child" {
+            if let Ok(exe) = std::env::current_exe()
+                && let Ok(child) = std::process::Command::new(exe)
+                    .arg("--fake-sleep")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+            {
+                let _ = std::fs::write(script.with_extension("child"), child.id().to_string());
+            }
+        } else {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    let _ = out.flush();
+    ExitCode::SUCCESS
+}

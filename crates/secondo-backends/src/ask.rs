@@ -1,0 +1,646 @@
+//! Read-only ask jobs: the process to run and the parser for its output.
+
+use std::path::{Path, PathBuf};
+
+use secondo_core::{
+    ErrorCode, ErrorInfo, Exit, OutputParser, Parsed, ProcessSpec, Resolved, SessionInfo, Usage,
+};
+use serde_json::{Value, json};
+
+use crate::BackendKind;
+
+/// The sandbox ask jobs run under.
+pub const ASK_SANDBOX: &str = "read_only";
+
+/// An ask job to build.
+#[derive(Debug, Clone)]
+pub struct AskRequest {
+    /// Which backend.
+    pub backend: BackendKind,
+    /// The resolved executable.
+    pub program: PathBuf,
+    /// The workspace, absolute.
+    pub workspace: PathBuf,
+    /// The whole prompt, sent on stdin.
+    pub prompt: String,
+    /// Passed to the CLI as given.
+    pub model: Option<String>,
+    /// Passed to the CLI as given.
+    pub effort: Option<String>,
+    /// Codex profile, passed as given. Claude Code has no profiles.
+    pub profile: Option<String>,
+    /// `CODEX_HOME` to read Codex's config from; `None` uses the process
+    /// environment.
+    pub codex_home: Option<PathBuf>,
+    /// The CLI version, when probed.
+    pub cli_version: Option<String>,
+}
+
+/// The process, its parser, and what the job will use.
+pub struct AskJob {
+    /// The process to run.
+    pub spec: ProcessSpec,
+    /// The parser for its stdout.
+    pub parser: Box<dyn OutputParser>,
+    /// Model, effort, profile and sandbox as requested.
+    pub resolved: Resolved,
+}
+
+/// Build an ask job.
+pub fn ask_job(req: AskRequest) -> AskJob {
+    let resolved = Resolved {
+        model: req.model.clone(),
+        effort: req.effort.clone(),
+        profile: req.profile.clone(),
+        sandbox: ASK_SANDBOX.to_string(),
+        cli_version: req.cli_version.clone(),
+    };
+    match req.backend {
+        BackendKind::Claude => {
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let mut warnings = Vec::new();
+            if req.profile.is_some() {
+                warnings.push("Claude Code has no profiles; `profile` was ignored".to_string());
+            }
+            AskJob {
+                spec: ProcessSpec {
+                    program: req.program.clone(),
+                    args: claude_ask_args(&session_id, req.model.as_deref(), req.effort.as_deref()),
+                    env: Vec::new(),
+                    cwd: req.workspace.clone(),
+                    stdin: Some(req.prompt),
+                },
+                parser: Box::new(ClaudeParser::new(Some(session_id), warnings)),
+                resolved,
+            }
+        }
+        BackendKind::Codex => {
+            let secondo_entries = codex_secondo_entries(req.codex_home.as_deref());
+            AskJob {
+                spec: ProcessSpec {
+                    program: req.program.clone(),
+                    args: codex_ask_args(
+                        &req.workspace,
+                        req.model.as_deref(),
+                        req.effort.as_deref(),
+                        req.profile.as_deref(),
+                        &secondo_entries,
+                    ),
+                    env: req
+                        .codex_home
+                        .iter()
+                        .map(|h| ("CODEX_HOME".to_string(), h.display().to_string()))
+                        .collect(),
+                    cwd: req.workspace.clone(),
+                    stdin: Some(req.prompt),
+                },
+                parser: Box::new(CodexParser::default()),
+                resolved,
+            }
+        }
+    }
+}
+
+/// Claude Code in print mode, read-only: Read, Grep and Glob plus Claude
+/// Code's built-in read-only command set, no MCP servers, so no secondo
+/// inside the child. Not `--bare`: it ignores subscription logins.
+pub(crate) fn claude_ask_args(
+    session_id: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--session-id",
+        session_id,
+        "--permission-mode",
+        "dontAsk",
+        "--allowedTools",
+        "Read,Grep,Glob",
+        "--mcp-config",
+        r#"{"mcpServers":{}}"#,
+        "--strict-mcp-config",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    if let Some(model) = model {
+        args.extend(["--model".to_string(), model.to_string()]);
+    }
+    if let Some(effort) = effort {
+        args.extend(["--effort".to_string(), effort.to_string()]);
+    }
+    args
+}
+
+/// `codex exec` reading the prompt from stdin, in the read-only sandbox.
+pub(crate) fn codex_ask_args(
+    workspace: &Path,
+    model: Option<&str>,
+    effort: Option<&str>,
+    profile: Option<&str>,
+    secondo_entries: &[String],
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "exec".into(),
+        "--json".into(),
+        "-C".into(),
+        workspace.display().to_string(),
+        "-s".into(),
+        "read-only".into(),
+        "--skip-git-repo-check".into(),
+    ];
+    if let Some(model) = model {
+        args.extend(["-m".into(), model.into()]);
+    }
+    if let Some(profile) = profile {
+        args.extend(["-p".into(), profile.into()]);
+    }
+    if let Some(effort) = effort {
+        args.extend(["-c".into(), format!("model_reasoning_effort={effort}")]);
+    }
+    for name in secondo_entries {
+        args.extend(["-c".into(), format!("mcp_servers.{name}.enabled=false")]);
+    }
+    args.push("-".into());
+    args
+}
+
+/// Names of MCP entries in Codex's `config.toml` that run secondo. Codex
+/// rejects `-c mcp_servers.<name>.enabled=false` for a name that is not
+/// configured, so only entries that exist are turned off.
+pub(crate) fn codex_secondo_entries(codex_home: Option<&Path>) -> Vec<String> {
+    let home = codex_home.map(Path::to_path_buf).or_else(|| {
+        std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| secondo_core::home_dir().map(|h| h.join(".codex")))
+    });
+    let Some(home) = home else {
+        return Vec::new();
+    };
+    match std::fs::read_to_string(home.join("config.toml")) {
+        Ok(text) => secondo_entries_in(&text),
+        Err(_) => Vec::new(),
+    }
+}
+
+pub(crate) fn secondo_entries_in(config: &str) -> Vec<String> {
+    let Ok(value) = config.parse::<toml::Table>() else {
+        return Vec::new();
+    };
+    let Some(servers) = value.get("mcp_servers").and_then(|v| v.as_table()) else {
+        return Vec::new();
+    };
+    servers
+        .iter()
+        .filter(|(_, entry)| {
+            entry
+                .get("command")
+                .and_then(|c| c.as_str())
+                .is_some_and(runs_secondo)
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// Whether a command names the secondo executable, with Unix or Windows
+/// separators, on any platform.
+fn runs_secondo(command: &str) -> bool {
+    let name = command.rsplit(['/', '\\']).next().unwrap_or(command);
+    let name = name.to_ascii_lowercase();
+    name == "secondo" || name == "secondo.exe"
+}
+
+fn ask_result(answer: String) -> Value {
+    json!({ "answer": answer, "references": [] })
+}
+
+fn backend_failed(exit: &Exit, what: &str) -> ErrorInfo {
+    let mut message = match exit.code {
+        Some(code) => format!("{what} exited with code {code}"),
+        None => format!("{what} ended without an exit code"),
+    };
+    let tail = exit.stderr_tail.trim();
+    if !tail.is_empty() {
+        message.push_str(": ");
+        message.push_str(tail);
+    }
+    ErrorInfo::new(ErrorCode::BackendFailed, message)
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Parser for `claude -p --output-format stream-json --verbose`.
+pub(crate) struct ClaudeParser {
+    session_id: Option<String>,
+    model: Option<String>,
+    result: Option<(bool, String, Option<String>)>,
+    last_text: Option<String>,
+    usage: Option<Usage>,
+    unparsed: Vec<String>,
+    warnings: Vec<String>,
+}
+
+impl ClaudeParser {
+    pub(crate) fn new(session_id: Option<String>, warnings: Vec<String>) -> Self {
+        ClaudeParser {
+            session_id,
+            model: None,
+            result: None,
+            last_text: None,
+            usage: None,
+            unparsed: Vec::new(),
+            warnings,
+        }
+    }
+}
+
+impl OutputParser for ClaudeParser {
+    fn line(&mut self, line: &str) -> Option<String> {
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
+            if !line.trim().is_empty() {
+                self.unparsed.push(line.to_string());
+            }
+            return None;
+        };
+        if let Some(id) = event.get("session_id").and_then(Value::as_str) {
+            self.session_id = Some(id.to_string());
+        }
+        match event.get("type").and_then(Value::as_str) {
+            Some("system") if event.get("subtype").and_then(Value::as_str) == Some("init") => {
+                self.model = event
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                Some("Claude Code started".to_string())
+            }
+            Some("assistant") => {
+                let content = event
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)?;
+                let mut progress = None;
+                for block in content {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                self.last_text = Some(text.to_string());
+                                progress = Some(truncate(text, 80));
+                            }
+                        }
+                        Some("tool_use") => {
+                            let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                            progress = Some(format!("using {name}"));
+                        }
+                        _ => {}
+                    }
+                }
+                progress
+            }
+            Some("result") => {
+                let is_error = event
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let text = event
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let subtype = event
+                    .get("subtype")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                self.result = Some((is_error, text, subtype));
+                if let Some(u) = event.get("usage") {
+                    let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+                    self.usage = Some(Usage {
+                        input_tokens: n("input_tokens")
+                            + n("cache_creation_input_tokens")
+                            + n("cache_read_input_tokens"),
+                        output_tokens: n("output_tokens"),
+                    });
+                }
+                Some("Claude Code finished".to_string())
+            }
+            _ => None,
+        }
+    }
+
+    fn session(&self) -> Option<SessionInfo> {
+        self.session_id.as_ref().map(|id| SessionInfo {
+            provider_id: id.clone(),
+            resume: format!("claude --resume {id}"),
+        })
+    }
+
+    fn finish(self: Box<Self>, exit: &Exit) -> Parsed {
+        let session = self.session();
+        let mut parsed = Parsed {
+            usage: self.usage,
+            session,
+            model: self.model,
+            warnings: self.warnings,
+            ..Parsed::default()
+        };
+        match self.result {
+            Some((false, text, _)) => parsed.result = Some(ask_result(text)),
+            Some((true, text, subtype)) => {
+                let what = subtype.unwrap_or_else(|| "error".to_string());
+                let message = if text.is_empty() {
+                    format!("Claude Code reported {what}")
+                } else {
+                    format!("Claude Code reported {what}: {text}")
+                };
+                parsed.error = Some(ErrorInfo::new(ErrorCode::BackendFailed, message));
+            }
+            None => {
+                if let Some(text) = self.last_text {
+                    parsed.result = Some(ask_result(text));
+                    parsed.warnings.push(
+                        "Claude Code ended without a result event; the last message is returned"
+                            .to_string(),
+                    );
+                }
+                if !self.unparsed.is_empty() {
+                    parsed.raw = Some(self.unparsed.join("\n"));
+                    parsed.warnings.push("output_unparseable".to_string());
+                }
+                if exit.stopped.is_none() && parsed.result.is_none() {
+                    parsed.error = Some(backend_failed(exit, "claude"));
+                }
+            }
+        }
+        if parsed.error.is_none() && exit.stopped.is_none() && exit.code.is_some_and(|c| c != 0) {
+            parsed.error = Some(backend_failed(exit, "claude"));
+        }
+        parsed
+    }
+}
+
+/// Parser for `codex exec --json`.
+#[derive(Default)]
+pub(crate) struct CodexParser {
+    thread_id: Option<String>,
+    final_answer: Option<String>,
+    last_message: Option<String>,
+    usage: Option<Usage>,
+    failure: Option<String>,
+    unparsed: Vec<String>,
+}
+
+impl OutputParser for CodexParser {
+    fn line(&mut self, line: &str) -> Option<String> {
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
+            if !line.trim().is_empty() {
+                self.unparsed.push(line.to_string());
+            }
+            return None;
+        };
+        match event.get("type").and_then(Value::as_str) {
+            Some("thread.started") => {
+                self.thread_id = event
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                Some("Codex started".to_string())
+            }
+            Some("item.started") => {
+                let item = event.get("item")?;
+                match item.get("type").and_then(Value::as_str) {
+                    Some("command_execution") => Some(format!(
+                        "running {}",
+                        truncate(
+                            item.get("command")
+                                .and_then(Value::as_str)
+                                .unwrap_or("a command"),
+                            80
+                        )
+                    )),
+                    _ => None,
+                }
+            }
+            Some("item.completed") => {
+                let item = event.get("item")?;
+                if item.get("type").and_then(Value::as_str) != Some("agent_message") {
+                    return None;
+                }
+                let text = item.get("text").and_then(Value::as_str)?.to_string();
+                if item.get("phase").and_then(Value::as_str) == Some("final_answer") {
+                    self.final_answer = Some(text.clone());
+                }
+                self.last_message = Some(text.clone());
+                Some(truncate(&text, 80))
+            }
+            Some("turn.completed") => {
+                if let Some(u) = event.get("usage") {
+                    let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+                    self.usage = Some(Usage {
+                        input_tokens: n("input_tokens"),
+                        output_tokens: n("output_tokens"),
+                    });
+                }
+                Some("Codex finished".to_string())
+            }
+            Some("turn.failed") => {
+                self.failure = event
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| Some("turn failed".to_string()));
+                None
+            }
+            Some("error") => {
+                self.failure = event
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn session(&self) -> Option<SessionInfo> {
+        self.thread_id.as_ref().map(|id| SessionInfo {
+            provider_id: id.clone(),
+            resume: format!("codex resume {id}"),
+        })
+    }
+
+    fn finish(self: Box<Self>, exit: &Exit) -> Parsed {
+        let session = self.session();
+        let mut parsed = Parsed {
+            usage: self.usage,
+            session,
+            ..Parsed::default()
+        };
+        let answer = self.final_answer.or(self.last_message);
+        if let Some(answer) = answer {
+            parsed.result = Some(ask_result(answer));
+        }
+        if !self.unparsed.is_empty() {
+            parsed.raw = Some(self.unparsed.join("\n"));
+            parsed.warnings.push("output_unparseable".to_string());
+        }
+        if exit.stopped.is_none() {
+            if let Some(failure) = self.failure {
+                parsed.error = Some(ErrorInfo::new(
+                    ErrorCode::BackendFailed,
+                    format!("Codex reported an error: {failure}"),
+                ));
+            } else if exit.code.is_some_and(|c| c != 0) || parsed.result.is_none() {
+                parsed.error = Some(backend_failed(exit, "codex"));
+            }
+        }
+        parsed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLAUDE: &str = include_str!("../fixtures/claude-2.1.353-ask.jsonl");
+    const CODEX: &str = include_str!("../fixtures/codex-0.177.4-ask.jsonl");
+
+    fn ok_exit() -> Exit {
+        Exit {
+            code: Some(0),
+            stderr_tail: String::new(),
+            stopped: None,
+        }
+    }
+
+    fn feed(parser: &mut dyn OutputParser, text: &str) -> Vec<String> {
+        text.lines().filter_map(|l| parser.line(l)).collect()
+    }
+
+    #[test]
+    fn claude_fixture_parses() {
+        let mut p = ClaudeParser::new(None, vec![]);
+        let progress = feed(&mut p, CLAUDE);
+        assert!(progress.iter().any(|m| m == "using Read"));
+        let parsed = Box::new(p).finish(&ok_exit());
+        assert!(parsed.error.is_none(), "{:?}", parsed.error);
+        assert_eq!(
+            parsed.result.unwrap()["answer"],
+            "The number in notes.txt is 42."
+        );
+        assert_eq!(parsed.model.as_deref(), Some("claude-opus-5-5"));
+        let session = parsed.session.unwrap();
+        assert_eq!(session.provider_id, "11111111-2222-4333-8444-555555555555");
+        assert!(session.resume.starts_with("claude --resume "));
+        assert!(parsed.usage.unwrap().input_tokens > 0);
+    }
+
+    #[test]
+    fn claude_error_result_fails_the_job() {
+        let mut p = ClaudeParser::new(None, vec![]);
+        p.line(r#"{"type":"result","subtype":"error_max_turns","is_error":true,"result":""}"#);
+        let parsed = Box::new(p).finish(&ok_exit());
+        let e = parsed.error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendFailed);
+        assert!(e.message.contains("error_max_turns"));
+    }
+
+    #[test]
+    fn claude_garbage_is_returned_raw() {
+        let mut p = ClaudeParser::new(None, vec![]);
+        p.line("not json at all");
+        let parsed = Box::new(p).finish(&Exit {
+            code: Some(1),
+            stderr_tail: "boom".into(),
+            stopped: None,
+        });
+        assert_eq!(parsed.raw.as_deref(), Some("not json at all"));
+        assert!(parsed.warnings.iter().any(|w| w == "output_unparseable"));
+        assert!(parsed.error.unwrap().message.contains("boom"));
+    }
+
+    #[test]
+    fn codex_fixture_parses_final_answer() {
+        let mut p = CodexParser::default();
+        let progress = feed(&mut p, CODEX);
+        assert!(progress.iter().any(|m| m.starts_with("running ")));
+        let parsed = Box::new(p).finish(&ok_exit());
+        assert!(parsed.error.is_none(), "{:?}", parsed.error);
+        assert_eq!(
+            parsed.result.unwrap()["answer"],
+            "The number in `notes.txt` is 42."
+        );
+        assert!(parsed.session.unwrap().resume.starts_with("codex resume "));
+        assert_eq!(parsed.usage.unwrap().output_tokens, 142);
+    }
+
+    #[test]
+    fn codex_turn_failed_is_an_error() {
+        let mut p = CodexParser::default();
+        p.line(r#"{"type":"turn.failed","error":{"message":"usage limit reached"}}"#);
+        let parsed = Box::new(p).finish(&Exit {
+            code: Some(1),
+            stderr_tail: String::new(),
+            stopped: None,
+        });
+        assert!(
+            parsed
+                .error
+                .unwrap()
+                .message
+                .contains("usage limit reached")
+        );
+    }
+
+    #[test]
+    fn claude_args_are_read_only_and_keep_secondo_out() {
+        let args = claude_ask_args("sid", Some("opus"), Some("high"));
+        let joined = args.join(" ");
+        assert!(joined.contains("--permission-mode dontAsk"));
+        assert!(joined.contains("--allowedTools Read,Grep,Glob"));
+        assert!(joined.contains("--strict-mcp-config"));
+        assert!(!joined.contains("--bare"));
+        assert!(joined.ends_with("--model opus --effort high"));
+    }
+
+    #[test]
+    fn codex_args_disable_only_existing_secondo_entries() {
+        let entries = secondo_entries_in(
+            r#"
+[mcp_servers.secondo]
+command = "secondo"
+args = ["serve"]
+
+[mcp_servers.other]
+command = "/usr/bin/other"
+
+[mcp_servers.second-opinion]
+command = 'C:\tools\secondo.exe'
+"#,
+        );
+        assert_eq!(
+            entries,
+            vec!["second-opinion".to_string(), "secondo".to_string()]
+        );
+        let args = codex_ask_args(Path::new("/w"), None, Some("high"), Some("fast"), &entries);
+        let joined = args.join(" ");
+        assert!(joined.starts_with("exec --json -C /w -s read-only"));
+        assert!(joined.contains("-p fast"));
+        assert!(joined.contains("-c model_reasoning_effort=high"));
+        assert!(joined.contains("-c mcp_servers.secondo.enabled=false"));
+        assert!(joined.contains("-c mcp_servers.second-opinion.enabled=false"));
+        assert!(!joined.contains("mcp_servers.other"));
+        assert_eq!(args.last().map(String::as_str), Some("-"));
+        assert!(secondo_entries_in("not toml [").is_empty());
+    }
+}

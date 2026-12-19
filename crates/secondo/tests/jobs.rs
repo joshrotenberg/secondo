@@ -1,0 +1,444 @@
+//! End to end: the real `secondo serve` over stdio, driving a fake backend
+//! (the secondo binary copied as `secondo-fake-*`, replaying a script).
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout};
+
+const CLAUDE_FIXTURE: &str =
+    include_str!("../../secondo-backends/fixtures/claude-2.1.353-ask.jsonl");
+const CODEX_FIXTURE: &str = include_str!("../../secondo-backends/fixtures/codex-0.177.4-ask.jsonl");
+
+struct Server {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Lines<BufReader<ChildStdout>>,
+    next_id: u64,
+    dir: PathBuf,
+}
+
+fn exe_name(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// Copy the secondo binary as a fake backend with the given script.
+fn fake(dir: &Path, name: &str, script: &str) -> PathBuf {
+    let path = dir.join(exe_name(&format!("secondo-fake-{name}")));
+    std::fs::copy(env!("CARGO_BIN_EXE_secondo"), &path).unwrap();
+    std::fs::write(dir.join(format!("secondo-fake-{name}.script")), script).unwrap();
+    path
+}
+
+impl Server {
+    async fn start(dir: &Path, claude: &str, codex: &str, extra_env: &[(&str, &str)]) -> Server {
+        let claude = fake(dir, "claude", claude);
+        let codex = fake(dir, "codex", codex);
+        let workspace = dir.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_secondo"));
+        command
+            .arg("serve")
+            .current_dir(&workspace)
+            .env("SECONDO_STATE_DIR", dir.join("state"))
+            .env("SECONDO_CLAUDE_BIN", &claude)
+            .env("SECONDO_CODEX_BIN", &codex)
+            .env("CODEX_HOME", dir.join("codex-home"))
+            .env_remove("SECONDO_DEPTH")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        for (k, v) in extra_env {
+            command.env(k, v);
+        }
+        let mut child = command.spawn().unwrap();
+        let stdin = child.stdin.take();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut server = Server {
+            child,
+            stdin,
+            lines,
+            next_id: 1,
+            dir: dir.to_path_buf(),
+        };
+        server
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test-client", "version": "0"}
+                }),
+            )
+            .await;
+        server
+            .send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .await;
+        server
+    }
+
+    async fn send(&mut self, message: Value) {
+        let stdin = self.stdin.as_mut().unwrap();
+        let mut line = message.to_string();
+        line.push('\n');
+        stdin.write_all(line.as_bytes()).await.unwrap();
+        stdin.flush().await.unwrap();
+    }
+
+    /// Send a request; return its result and the notifications seen first.
+    async fn request(&mut self, method: &str, params: Value) -> (Value, Vec<Value>) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+        let mut notifications = Vec::new();
+        let read = async {
+            loop {
+                let line = self
+                    .lines
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("server closed stdout");
+                let message: Value = serde_json::from_str(&line).unwrap();
+                if message.get("id") == Some(&json!(id)) {
+                    return message;
+                }
+                notifications.push(message);
+            }
+        };
+        let message = tokio::time::timeout(Duration::from_secs(60), read)
+            .await
+            .expect("no response within 60 s");
+        assert!(message.get("error").is_none(), "{message}");
+        (message["result"].clone(), notifications)
+    }
+
+    /// Call a tool with a progress token; return its structured content,
+    /// `isError`, and the progress messages.
+    async fn call(&mut self, tool: &str, arguments: Value) -> (Value, bool, Vec<String>) {
+        let (result, notifications) = self
+            .request(
+                "tools/call",
+                json!({"name": tool, "arguments": arguments, "_meta": {"progressToken": "p"}}),
+            )
+            .await;
+        let progress = notifications
+            .iter()
+            .filter(|n| n["method"] == "notifications/progress")
+            .filter_map(|n| n["params"]["message"].as_str().map(str::to_string))
+            .collect();
+        (
+            result["structuredContent"].clone(),
+            result["isError"].as_bool().unwrap_or(false),
+            progress,
+        )
+    }
+
+    fn file(&self, name: &str) -> Option<String> {
+        std::fs::read_to_string(self.dir.join(name)).ok()
+    }
+
+    async fn wait_for_file(&self, name: &str) -> String {
+        for _ in 0..100 {
+            if let Some(text) = self.file(name).filter(|t| !t.is_empty()) {
+                return text;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{name} never appeared");
+    }
+
+    /// Close stdin and wait for the server to exit.
+    async fn close(mut self) {
+        self.stdin.take();
+        let status = tokio::time::timeout(Duration::from_secs(20), self.child.wait())
+            .await
+            .expect("server did not exit after stdin closed")
+            .unwrap();
+        assert!(status.success(), "{status}");
+    }
+}
+
+fn claude_script() -> String {
+    format!("#version 2.1.353 (Claude Code)\n{CLAUDE_FIXTURE}")
+}
+
+fn codex_script() -> String {
+    format!("#version codex-cli 0.177.4\n{CODEX_FIXTURE}")
+}
+
+#[cfg(unix)]
+fn alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[tokio::test]
+async fn ask_claude_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let (envelope, is_error, progress) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "What number is in notes.txt?", "backend": "claude", "context": "a hint"}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["ok"], true);
+    assert_eq!(envelope["job"]["state"], "completed");
+    assert_eq!(envelope["job"]["backend"], "claude");
+    assert_eq!(envelope["job"]["resolved"]["sandbox"], "read_only");
+    assert_eq!(envelope["job"]["resolved"]["model"], "claude-opus-5-5");
+    assert_eq!(
+        envelope["result"]["answer"],
+        "The number in notes.txt is 42."
+    );
+    assert!(
+        envelope["job"]["session"]["resume"]
+            .as_str()
+            .unwrap()
+            .starts_with("claude --resume ")
+    );
+    assert!(progress.iter().any(|m| m == "using Read"), "{progress:?}");
+
+    let stdin = server.file("secondo-fake-claude.stdin").unwrap();
+    assert!(stdin.contains("What number is in notes.txt?"));
+    assert!(stdin.contains("a hint"));
+    let args = server.file("secondo-fake-claude.args").unwrap();
+    assert!(args.contains("dontAsk"));
+    assert!(args.contains("--strict-mcp-config"));
+    server.close().await;
+}
+
+#[tokio::test]
+async fn ask_defaults_to_codex_for_a_non_codex_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "What number is in notes.txt?"}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["backend"], "codex");
+    assert_eq!(
+        envelope["result"]["answer"],
+        "The number in `notes.txt` is 42."
+    );
+    assert_eq!(envelope["usage"]["output_tokens"], 142);
+    let args = server.file("secondo-fake-codex.args").unwrap();
+    assert!(args.contains("read-only"));
+    server.close().await;
+}
+
+#[tokio::test]
+async fn backend_failure_carries_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(
+        dir.path(),
+        "#stderr Error: something broke\n#exit 3\n",
+        &codex_script(),
+        &[],
+    )
+    .await;
+    let (envelope, is_error, _) = server
+        .call("secondo_ask", json!({"question": "q", "backend": "claude"}))
+        .await;
+    assert!(is_error);
+    assert_eq!(envelope["job"]["state"], "failed");
+    assert_eq!(envelope["error"]["code"], "backend_failed");
+    let message = envelope["error"]["message"].as_str().unwrap();
+    assert!(message.contains("code 3"), "{message}");
+    assert!(message.contains("something broke"), "{message}");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn held_call_returns_running_job_then_result_collects_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = format!("#sleep 1500\n{}", claude_script());
+    let mut server = Server::start(dir.path(), &script, &codex_script(), &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "wait_seconds": 0}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["state"], "running");
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    assert_eq!(envelope["next_step"]["tool"], "secondo_job_result");
+    assert_eq!(envelope["next_step"]["arguments"]["job_id"], id.as_str());
+
+    let (status, _, _) = server
+        .call("secondo_job_status", json!({"job_id": id}))
+        .await;
+    assert_eq!(status["jobs"][0]["job"]["id"], id.as_str());
+
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_job_result",
+            json!({"job_id": id, "wait_seconds": 30}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["state"], "completed");
+    assert_eq!(
+        envelope["result"]["answer"],
+        "The number in notes.txt is 42."
+    );
+
+    let (list, _, _) = server.call("secondo_job_status", json!({})).await;
+    assert_eq!(list["jobs"].as_array().unwrap().len(), 1);
+    server.close().await;
+}
+
+#[tokio::test]
+async fn hard_timeout_stops_the_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), "#hang\n", &codex_script(), &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "timeout_seconds": 1, "wait_seconds": 30}),
+        )
+        .await;
+    assert!(is_error);
+    assert_eq!(envelope["job"]["state"], "timed_out");
+    assert_eq!(envelope["error"]["code"], "job_timeout");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn idle_watchdog_stops_a_silent_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let script =
+        "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\",\"model\":\"m\"}\n#hang\n";
+    let mut server = Server::start(
+        dir.path(),
+        script,
+        &codex_script(),
+        &[("SECONDO_IDLE_TIMEOUT_SECONDS", "1")],
+    )
+    .await;
+    let (envelope, _, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "wait_seconds": 30}),
+        )
+        .await;
+    assert_eq!(envelope["job"]["state"], "timed_out");
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("printed nothing")
+    );
+    // The session was known before the job was stopped.
+    assert_eq!(envelope["job"]["session"]["provider_id"], "s");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn cancel_kills_the_process_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), "#child\n#hang\n", &codex_script(), &[]).await;
+    let (envelope, _, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "wait_seconds": 0}),
+        )
+        .await;
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    let child: u32 = server
+        .wait_for_file("secondo-fake-claude.child")
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+
+    let (envelope, is_error, _) = server
+        .call("secondo_job_cancel", json!({"job_id": id}))
+        .await;
+    assert!(is_error);
+    assert_eq!(envelope["job"]["state"], "cancelled");
+    assert_eq!(envelope["error"]["code"], "job_cancelled");
+    #[cfg(unix)]
+    {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!alive(child), "grandchild {child} survived the cancel");
+    }
+    let _ = child;
+    server.close().await;
+}
+
+#[tokio::test]
+async fn closing_stdin_cancels_running_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), "#child\n#hang\n", &codex_script(), &[]).await;
+    let (envelope, _, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "wait_seconds": 0}),
+        )
+        .await;
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    let child: u32 = server
+        .wait_for_file("secondo-fake-claude.child")
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+    let state_dir = dir.path().join("state");
+    server.close().await;
+    #[cfg(unix)]
+    {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!alive(child), "grandchild {child} survived server exit");
+    }
+    let _ = child;
+    let result: Value = serde_json::from_str(
+        &std::fs::read_to_string(state_dir.join("jobs").join(&id).join("result.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["job"]["state"], "cancelled");
+}
+
+#[tokio::test]
+async fn concurrency_limit_refuses_extra_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(
+        dir.path(),
+        "#hang\n",
+        &codex_script(),
+        &[("SECONDO_MAX_JOBS", "1")],
+    )
+    .await;
+    let (first, _, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "wait_seconds": 0}),
+        )
+        .await;
+    assert_eq!(first["job"]["state"], "running");
+    let (second, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "codex", "wait_seconds": 0}),
+        )
+        .await;
+    assert!(is_error);
+    assert_eq!(second["error"]["code"], "concurrency_limit");
+    assert_eq!(second["error"]["retryable"], true);
+    server.close().await;
+}

@@ -204,6 +204,24 @@ pub enum AuthState {
     Unknown,
 }
 
+/// The executable for a backend, without running it. The error is a short
+/// message with what to do.
+pub fn executable(kind: BackendKind, config: &ProbeConfig) -> Result<PathBuf, String> {
+    match run::locate(kind.program(), config.override_for(kind)) {
+        Located::Found(path) => Ok(path),
+        Located::OverrideMissing(path) => Err(format!(
+            "{} is set to {}, which is not a file",
+            kind.override_var(),
+            path.display()
+        )),
+        Located::NotFound => Err(format!(
+            "`{}` was not found on PATH; {}",
+            kind.program(),
+            kind.install_hint()
+        )),
+    }
+}
+
 /// Probe every backend, concurrently.
 pub async fn probe_all(config: &ProbeConfig) -> Vec<Probe> {
     let (claude, codex) = tokio::join!(

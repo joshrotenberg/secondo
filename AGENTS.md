@@ -23,7 +23,10 @@ cargo test
 - Tests never touch the real user setup: use temp dirs, a temp state
   directory and private sockets.
 - Tests never call a real model. Backend tests replay recorded CLI output
-  through a fake backend binary. Live runs are a separate, opt-in job.
+  (`crates/secondo-backends/fixtures/`, account details removed) through a
+  fake backend: the secondo binary copied as `secondo-fake-<name>`, which
+  plays `secondo-fake-<name>.script` (see `crates/secondo/src/fake.rs`).
+  Live runs are a separate, opt-in job.
 
 ## Architecture
 

@@ -1,4 +1,17 @@
-//! Job supervisor, state database, git targets and worktrees, and the result
-//! envelope shared by every secondo tool.
+//! Job supervisor, state database and result envelope for secondo.
 //!
-//! Empty in the scaffold.
+//! This crate never prints: callers decide what to show.
+
+pub mod db;
+pub mod envelope;
+mod process;
+pub mod supervisor;
+
+pub use envelope::{
+    Envelope, ErrorCode, ErrorInfo, JobInfo, JobState, NextStep, Resolved, SessionInfo, Usage,
+};
+pub use process::ProcessSpec;
+pub use supervisor::{
+    Exit, JobRequest, OutputParser, Parsed, StopReason, Supervisor, SupervisorConfig,
+    default_state_dir, home_dir, job_dir,
+};
