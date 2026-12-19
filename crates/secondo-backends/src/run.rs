@@ -78,7 +78,7 @@ pub(crate) async fn run(
 /// Kills a probe's process group when dropped, so whatever the probe
 /// started does not outlive it (as `Tree::reap` does for jobs). On Windows
 /// only the direct child is killed, by `kill_on_drop`.
-struct GroupGuard(Option<u32>);
+struct GroupGuard(#[cfg_attr(not(unix), allow(dead_code))] Option<u32>);
 
 impl Drop for GroupGuard {
     fn drop(&mut self) {
