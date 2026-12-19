@@ -15,4 +15,5 @@ mod run;
 pub use backend::{Backend, Capabilities, ClaudeBackend, CodexBackend, backend};
 pub use probe::{
     Auth, AuthState, BackendKind, Probe, ProbeConfig, VersionStatus, executable, probe, probe_all,
+    read_version,
 };

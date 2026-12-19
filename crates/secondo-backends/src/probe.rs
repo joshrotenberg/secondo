@@ -51,6 +51,46 @@ impl BackendKind {
         }
     }
 
+    /// The oldest CLI version secondo works with, and why. Claude Code 2.1.83
+    /// added `sandbox.failIfUnavailable`; an older release ignores it and
+    /// runs delegate Bash unsandboxed where the sandbox cannot start.
+    pub fn minimum_version(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            BackendKind::Claude => Some((
+                "2.1.83",
+                "the first release that refuses to run Bash when its sandbox cannot start",
+            )),
+            BackendKind::Codex => None,
+        }
+    }
+
+    /// What the user runs to update the CLI.
+    pub fn update_hint(self) -> &'static str {
+        match self {
+            BackendKind::Claude => "claude update",
+            BackendKind::Codex => "npm install -g @openai/codex",
+        }
+    }
+
+    /// Whether `version` is older than the minimum. `None` when there is no
+    /// minimum or the version cannot be compared.
+    pub fn below_minimum(self, version: &str) -> Option<bool> {
+        let (min, _) = self.minimum_version()?;
+        Some(parse_triple(version)? < parse_triple(min)?)
+    }
+
+    /// The problem to report for a version below the minimum.
+    pub fn too_old_message(self, version: &str) -> Option<String> {
+        let (min, why) = self.minimum_version()?;
+        (self.below_minimum(version) == Some(true)).then(|| {
+            format!(
+                "{} {version} is older than {min}, {why}; run `{}`",
+                self.program(),
+                self.update_hint()
+            )
+        })
+    }
+
     /// What the user runs to install the CLI.
     pub fn install_hint(self) -> &'static str {
         match self {
@@ -152,6 +192,36 @@ pub enum VersionStatus {
     Untested,
     /// No version could be read.
     Unknown,
+    /// Older than the minimum secondo needs (`BackendKind::minimum_version`).
+    TooOld,
+}
+
+/// The leading `major.minor.patch` of a version string.
+fn parse_triple(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version
+        .trim()
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse::<u64>().ok());
+    Some((
+        parts.next()??,
+        parts.next()??,
+        parts.next().flatten().unwrap_or(0),
+    ))
+}
+
+/// Read a backend's version from `--version`.
+pub async fn read_version(kind: BackendKind, path: &std::path::Path) -> Result<String, String> {
+    run::run(path, &["--version"], &[], run::PROBE_TIMEOUT)
+        .await
+        .and_then(|out| {
+            run::parse_version(&out.stdout).ok_or_else(|| {
+                format!(
+                    "could not read a version from `{} --version`",
+                    kind.program()
+                )
+            })
+        })
 }
 
 /// Sign-in state.
@@ -271,18 +341,7 @@ pub async fn probe(kind: BackendKind, config: &ProbeConfig) -> Probe {
     probe.installed = true;
     probe.path = Some(path.display().to_string());
 
-    let version = async {
-        run::run(&path, &["--version"], &[], run::PROBE_TIMEOUT)
-            .await
-            .and_then(|out| {
-                run::parse_version(&out.stdout).ok_or_else(|| {
-                    format!(
-                        "could not read a version from `{} --version`",
-                        kind.program()
-                    )
-                })
-            })
-    };
+    let version = read_version(kind, &path);
     let auth = async {
         match kind {
             BackendKind::Claude => claude::auth(&path, config).await,
@@ -293,7 +352,11 @@ pub async fn probe(kind: BackendKind, config: &ProbeConfig) -> Probe {
 
     match version {
         Ok(version) => {
-            probe.version_status = if version == kind.tested_version() {
+            probe.version_status = if let Some(problem) = kind.too_old_message(&version) {
+                probe.problems.push(problem);
+                probe.next_step = Some(kind.update_hint().to_string());
+                VersionStatus::TooOld
+            } else if version == kind.tested_version() {
                 VersionStatus::Tested
             } else {
                 VersionStatus::Untested
@@ -303,7 +366,7 @@ pub async fn probe(kind: BackendKind, config: &ProbeConfig) -> Probe {
         Err(problem) => probe.problems.push(problem),
     }
     probe.problems.extend(auth_problem);
-    if auth.state == AuthState::SignedOut {
+    if auth.state == AuthState::SignedOut && probe.next_step.is_none() {
         probe.next_step = Some(kind.login_hint().to_string());
     }
     probe.auth = auth;
@@ -313,6 +376,24 @@ pub async fn probe(kind: BackendKind, config: &ProbeConfig) -> Probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versions_below_the_minimum_are_too_old() {
+        let claude = BackendKind::Claude;
+        assert_eq!(claude.below_minimum("2.1.82"), Some(true));
+        assert_eq!(claude.below_minimum("2.0.999"), Some(true));
+        assert_eq!(claude.below_minimum("2.1.83"), Some(false));
+        assert_eq!(claude.below_minimum("2.1.353"), Some(false));
+        assert_eq!(claude.below_minimum("3.0"), Some(false));
+        assert_eq!(claude.below_minimum("unknown"), None);
+        assert_eq!(BackendKind::Codex.below_minimum("0.0.1"), None);
+        let message = claude.too_old_message("2.1.82").unwrap();
+        assert!(
+            message.contains("2.1.83") && message.contains("claude update"),
+            "{message}"
+        );
+        assert!(claude.too_old_message("2.1.83").is_none());
+    }
 
     fn config_with_missing_bins() -> (tempfile::TempDir, ProbeConfig) {
         let dir = tempfile::tempdir().unwrap();

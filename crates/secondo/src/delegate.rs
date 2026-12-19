@@ -125,6 +125,35 @@ fn prompt(task: &str, context: Option<&str>) -> String {
     p
 }
 
+/// Refuse a sandboxed delegate on a backend older than secondo's minimum,
+/// or one whose version cannot be read: an old Claude Code ignores
+/// `failIfUnavailable` and runs Bash unsandboxed where the sandbox cannot
+/// start.
+async fn check_sandbox_version(backend: BackendKind, program: &Path) -> Result<(), ErrorInfo> {
+    if backend.minimum_version().is_none() {
+        return Ok(());
+    }
+    let version = secondo_backends::read_version(backend, program)
+        .await
+        .map_err(|e| {
+            ErrorInfo::new(
+                ErrorCode::SetupError,
+                format!("{e}, so secondo cannot check that it sandboxes delegate work"),
+            )
+        })?;
+    match backend.too_old_message(&version) {
+        Some(problem) => Err(ErrorInfo::new(ErrorCode::SetupError, problem)),
+        None if backend.below_minimum(&version).is_none() => Err(ErrorInfo::new(
+            ErrorCode::SetupError,
+            format!(
+                "could not compare {} version {version:?} with the minimum, so secondo cannot check that it sandboxes delegate work",
+                backend.program()
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelope, ErrorInfo> {
     refuse_unknown(&input.unknown, "", "")?;
     refuse_inside_job(app)?;
@@ -145,6 +174,9 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         host.as_deref(),
         &app.probe,
     )?;
+    if write == Write::Workspace && !inherit_sandbox {
+        check_sandbox_version(backend, &program).await?;
+    }
     let defaults = config.backend_defaults(Verb::Delegate, backend);
     let packed = crate::context::pack(
         &sup,
