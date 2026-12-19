@@ -1620,3 +1620,53 @@ async fn jobs_record_the_host_session_codex_sends() {
     assert!(envelope["job"].get("host_session").is_none(), "{envelope}");
     server.close().await;
 }
+
+#[tokio::test]
+async fn secondo_config_changes_apply_without_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), "#hang\n", &codex_script(), &[]).await;
+    let (first, _, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "wait_seconds": 0}),
+        )
+        .await;
+    assert_eq!(first["job"]["state"], "running");
+
+    // The agent lowers max_jobs through the tool; the running server obeys.
+    let (out, is_error, _) = server
+        .call(
+            "secondo_config",
+            json!({"set": {"key": "max_jobs", "value": 1}}),
+        )
+        .await;
+    assert!(!is_error, "{out}");
+    assert_eq!(out["changed"]["after"], 1);
+    assert_eq!(out["settings"][0]["key"], "max_jobs");
+    assert_eq!(out["settings"][0]["source"], "user");
+    let (second, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "codex", "wait_seconds": 0}),
+        )
+        .await;
+    assert!(is_error);
+    assert_eq!(second["error"]["code"], "concurrency_limit", "{second}");
+
+    // A change that would break the file is refused and reported.
+    let (out, is_error, _) = server
+        .call(
+            "secondo_config",
+            json!({"set": {"key": "max_jobs", "value": 1, "file": "repository"}}),
+        )
+        .await;
+    assert!(is_error);
+    assert!(
+        out["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("user config file"),
+        "{out}"
+    );
+    server.close().await;
+}

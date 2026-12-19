@@ -136,7 +136,7 @@ pub struct File {
 /// Keys a repository file may not set, as `table.key` for a table's keys.
 /// The stop gate is here because each gate asks for a paid review: a cloned
 /// repository must not turn it on.
-const USER_ONLY: [&str; 6] = [
+pub const USER_ONLY: [&str; 6] = [
     "max_jobs",
     "idle_timeout_seconds",
     "allow_extra_args",
@@ -380,12 +380,16 @@ fn read(path: &Path) -> Result<Option<File>, ErrorInfo> {
 /// key, and each key of a table, is checked on its own so one bad key does
 /// not hide the rest. `repository` also flags user-only keys.
 pub fn problems(path: &Path, repository: bool) -> Vec<String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-        Err(e) => return vec![format!("could not read: {e}")],
-    };
-    let table: toml::Table = match toml::from_str(&text) {
+    match std::fs::read_to_string(path) {
+        Ok(text) => problems_in(&text, repository),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => vec![format!("could not read: {e}")],
+    }
+}
+
+/// [`problems`] for config text.
+pub fn problems_in(text: &str, repository: bool) -> Vec<String> {
+    let table: toml::Table = match toml::from_str(text) {
         Ok(t) => t,
         Err(e) => return vec![e.message().to_string()],
     };

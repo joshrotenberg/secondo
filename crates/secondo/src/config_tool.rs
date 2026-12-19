@@ -1,0 +1,420 @@
+//! `secondo_config`: show the config files and settings, and change one.
+//! Free: it never starts a model. Every call reads the files again, so a
+//! change applies to the next call without a restart.
+
+use std::path::{Path, PathBuf};
+
+use schemars::JsonSchema;
+use secondo_core::{ErrorCode, ErrorInfo};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::{USER_ONLY, problems_in, repo_path};
+use crate::serve::Unknown;
+
+/// Which config file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    /// The user file (`$SECONDO_CONFIG` or `~/.config/secondo/config.toml`).
+    #[default]
+    User,
+    /// `.secondo.toml` at the repository root.
+    Repository,
+}
+
+/// A change to one setting.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub struct SetRequest {
+    /// The setting, dotted for a table key: `wait_seconds`,
+    /// `hooks.stop_review`, `review.codex.effort`.
+    pub key: String,
+    /// The new value: a string, number or boolean. `null` removes the key.
+    pub value: Value,
+    /// The file to change. Default `user`. `max_jobs`, `idle_timeout_seconds`,
+    /// `allow_extra_args`, `allow_full_access` and `hooks.stop_review*` can
+    /// only go in the user file.
+    #[serde(default)]
+    pub file: Scope,
+    /// Arguments this field does not have.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub unknown: Unknown,
+}
+
+/// Arguments of `secondo_config`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub struct ConfigInput {
+    /// The workspace whose repository file to read. Absolute. Default: the
+    /// server's working directory.
+    pub workspace: Option<String>,
+    /// Change one setting before reporting.
+    pub set: Option<SetRequest>,
+    /// Arguments this tool does not have; refused before anything runs.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub unknown: Unknown,
+}
+
+/// One config file.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct FileState {
+    /// Which file.
+    pub scope: Scope,
+    /// Its path.
+    pub path: String,
+    /// Whether it exists.
+    pub exists: bool,
+    /// Problems in it; a file with problems fails every paid call.
+    pub problems: Vec<String>,
+}
+
+/// One setting that a file sets.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Setting {
+    /// The dotted key.
+    pub key: String,
+    /// Its value in effect.
+    pub value: Value,
+    /// The file it comes from; the repository file wins over the user file.
+    pub source: Scope,
+}
+
+/// What a `set` changed.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Change {
+    /// The dotted key.
+    pub key: String,
+    /// The file changed.
+    pub path: String,
+    /// The value before, `null` when unset.
+    pub before: Value,
+    /// The value after, `null` when removed.
+    pub after: Value,
+}
+
+/// Output of `secondo_config`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigOutput {
+    /// False when the call failed; `error` says why.
+    pub ok: bool,
+    /// The failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorInfo>,
+    /// The user and repository files.
+    pub files: Vec<FileState>,
+    /// Every setting a file sets. Anything not listed has its default.
+    pub settings: Vec<Setting>,
+    /// What `set` changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed: Option<Change>,
+    /// Keys only the user file may set.
+    pub user_only_keys: Vec<String>,
+}
+
+fn invalid(message: impl Into<String>) -> ErrorInfo {
+    ErrorInfo::new(ErrorCode::InvalidArgument, message)
+}
+
+/// Run the tool.
+pub fn run(user: Option<&Path>, workspace: &Path, set: Option<&SetRequest>) -> ConfigOutput {
+    let repo = repo_path(workspace);
+    let mut changed = None;
+    let mut error = None;
+    if let Some(req) = set {
+        let path = match req.file {
+            Scope::User => user.map(Path::to_path_buf),
+            Scope::Repository => Some(repo.clone()),
+        };
+        match path {
+            Some(path) => match apply(&path, req) {
+                Ok(change) => changed = Some(change),
+                Err(e) => error = Some(e),
+            },
+            None => error = Some(invalid("no user config path: set SECONDO_CONFIG or HOME")),
+        }
+    }
+    let mut files = Vec::new();
+    let mut settings: Vec<Setting> = Vec::new();
+    for (scope, path) in [
+        (Scope::User, user.map(Path::to_path_buf)),
+        (Scope::Repository, Some(repo)),
+    ] {
+        let Some(path) = path else { continue };
+        let text = std::fs::read_to_string(&path).ok();
+        if let Some(table) = text
+            .as_deref()
+            .and_then(|t| toml::from_str::<toml::Table>(t).ok())
+        {
+            let mut leaves = Vec::new();
+            flatten("", &table, &mut leaves);
+            for (key, value) in leaves {
+                let value = serde_json::to_value(value).unwrap_or(Value::Null);
+                match settings.iter_mut().find(|s| s.key == key) {
+                    Some(s) => {
+                        s.value = value;
+                        s.source = scope;
+                    }
+                    None => settings.push(Setting {
+                        key,
+                        value,
+                        source: scope,
+                    }),
+                }
+            }
+        }
+        files.push(FileState {
+            scope,
+            exists: text.is_some(),
+            problems: text
+                .as_deref()
+                .map(|t| problems_in(t, scope == Scope::Repository))
+                .unwrap_or_default(),
+            path: path.display().to_string(),
+        });
+    }
+    settings.sort_by(|a, b| a.key.cmp(&b.key));
+    ConfigOutput {
+        ok: error.is_none(),
+        error,
+        files,
+        settings,
+        changed,
+        user_only_keys: USER_ONLY.iter().map(|k| (*k).to_string()).collect(),
+    }
+}
+
+fn flatten(prefix: &str, table: &toml::Table, out: &mut Vec<(String, toml::Value)>) {
+    for (k, v) in table {
+        let key = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
+        match v {
+            toml::Value::Table(inner) => flatten(&key, inner, out),
+            other => out.push((key, other.clone())),
+        }
+    }
+}
+
+fn to_item(value: &Value) -> Result<Option<toml_edit::Item>, ErrorInfo> {
+    let v: toml_edit::Value = match value {
+        Value::Null => return Ok(None),
+        Value::Bool(b) => (*b).into(),
+        Value::String(s) => s.as_str().into(),
+        Value::Number(n) => match (n.as_i64(), n.as_f64()) {
+            (Some(i), _) => i.into(),
+            (None, Some(f)) => f.into(),
+            _ => return Err(invalid(format!("value {n} is out of range"))),
+        },
+        Value::Array(_) | Value::Object(_) => {
+            return Err(invalid("value must be a string, number, boolean or null"));
+        }
+    };
+    Ok(Some(toml_edit::Item::Value(v)))
+}
+
+fn apply(path: &Path, req: &SetRequest) -> Result<Change, ErrorInfo> {
+    crate::serve::refuse_unknown(&req.unknown, "set.", "")?;
+    let parts: Vec<&str> = req.key.split('.').collect();
+    if parts.len() > 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    {
+        return Err(invalid(format!(
+            "key `{}` is not a setting: use a dotted name such as hooks.stop_review",
+            req.key
+        )));
+    }
+    let repository = req.file == Scope::Repository;
+    if repository && USER_ONLY.contains(&req.key.as_str()) {
+        return Err(invalid(format!(
+            "{} can only be set in the user config file",
+            req.key
+        )));
+    }
+    let old_text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(invalid(format!("could not read {}: {e}", path.display()))),
+    };
+    let mut doc: toml_edit::DocumentMut = old_text
+        .parse()
+        .map_err(|e| invalid(format!("{} is not valid TOML: {e}", path.display())))?;
+    let item = to_item(&req.value)?;
+
+    // Walk to the table that holds the key, creating tables when setting.
+    let (last, tables) = parts.split_last().expect("at least one part");
+    let mut table = doc.as_table_mut();
+    for name in tables {
+        if item.is_none() && !table.contains_key(name) {
+            break;
+        }
+        let entry = table
+            .entry(name)
+            .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+        table = entry
+            .as_table_mut()
+            .ok_or_else(|| invalid(format!("`{name}` in {} is not a table", path.display())))?;
+    }
+    let before = table
+        .get(last)
+        .and_then(|i| i.as_value())
+        .map(|v| toml_value_json(&v.to_string()))
+        .unwrap_or(Value::Null);
+    match item {
+        Some(item) => {
+            table.insert(last, item);
+        }
+        None => {
+            table.remove(last);
+        }
+    }
+    let new_text = doc.to_string();
+
+    let known: Vec<String> = problems_in(&old_text, repository);
+    let added: Vec<String> = problems_in(&new_text, repository)
+        .into_iter()
+        .filter(|p| !known.contains(p))
+        .collect();
+    if !added.is_empty() {
+        return Err(invalid(format!(
+            "not changed: {} would have {}",
+            path.display(),
+            added.join("; ")
+        )));
+    }
+    write_atomic(path, &new_text)?;
+    Ok(Change {
+        key: req.key.clone(),
+        path: path.display().to_string(),
+        before,
+        after: req.value.clone(),
+    })
+}
+
+/// A TOML value's text as JSON, for `before`.
+fn toml_value_json(text: &str) -> Value {
+    toml::from_str::<toml::Table>(&format!("v = {text}"))
+        .ok()
+        .and_then(|t| t.get("v").cloned())
+        .and_then(|v| serde_json::to_value(v).ok())
+        .unwrap_or(Value::Null)
+}
+
+fn write_atomic(path: &Path, text: &str) -> Result<(), ErrorInfo> {
+    let fail = |e: std::io::Error| invalid(format!("could not write {}: {e}", path.display()));
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(fail)?;
+    }
+    let tmp: PathBuf = path.with_extension(format!("toml.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, text).map_err(fail)?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        fail(e)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(key: &str, value: Value, file: Scope) -> SetRequest {
+        SetRequest {
+            key: key.into(),
+            value,
+            file,
+            unknown: Unknown::default(),
+        }
+    }
+
+    #[test]
+    fn set_keeps_comments_and_reports_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("cfg").join("config.toml");
+        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+        std::fs::write(&user, "# my defaults\nwait_seconds = 60 # short\n").unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::write(ws.join(".secondo.toml"), "wait_seconds = 30\n").unwrap();
+
+        let out = run(
+            Some(&user),
+            &ws,
+            Some(&set("hooks.stop_review", Value::Bool(true), Scope::User)),
+        );
+        assert!(out.ok, "{:?}", out.error);
+        let text = std::fs::read_to_string(&user).unwrap();
+        assert!(
+            text.contains("# my defaults") && text.contains("# short"),
+            "{text}"
+        );
+        assert!(text.contains("[hooks]\nstop_review = true"), "{text}");
+        let wait = out
+            .settings
+            .iter()
+            .find(|s| s.key == "wait_seconds")
+            .unwrap();
+        assert_eq!(
+            (wait.value.clone(), wait.source),
+            (Value::from(30), Scope::Repository)
+        );
+        let change = out.changed.unwrap();
+        assert_eq!(
+            (change.before, change.after),
+            (Value::Null, Value::Bool(true))
+        );
+
+        let out = run(
+            Some(&user),
+            &ws,
+            Some(&set("wait_seconds", Value::Null, Scope::User)),
+        );
+        assert_eq!(out.changed.unwrap().before, Value::from(60));
+        assert!(
+            !std::fs::read_to_string(&user)
+                .unwrap()
+                .contains("wait_seconds")
+        );
+    }
+
+    #[test]
+    fn bad_and_user_only_changes_are_refused_and_nothing_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        let ws = dir.path();
+        for (req, needle) in [
+            (
+                set("no_such_key", Value::Bool(true), Scope::User),
+                "no_such_key",
+            ),
+            (
+                set("wait_seconds", Value::from("soon"), Scope::User),
+                "wait_seconds",
+            ),
+            (
+                set("max_jobs", Value::from(2), Scope::Repository),
+                "user config file",
+            ),
+            (
+                set("hooks..x", Value::from(1), Scope::User),
+                "not a setting",
+            ),
+            (
+                set("wait_seconds", serde_json::json!([1]), Scope::User),
+                "string, number",
+            ),
+        ] {
+            let out = run(Some(&user), ws, Some(&req));
+            assert!(!out.ok);
+            let message = out.error.unwrap().message;
+            assert!(message.contains(needle), "{message}");
+        }
+        assert!(!user.exists());
+        assert!(!ws.join(".secondo.toml").exists());
+    }
+}
