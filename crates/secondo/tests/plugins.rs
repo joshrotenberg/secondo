@@ -114,6 +114,11 @@ fn hooks_name_their_host_and_handled_events() {
                     // is how it finds its server.
                     assert_eq!(hook["command"], format!("exec secondo hook --host {host}"));
                     assert!(hook["timeout"].as_u64().unwrap() <= 5);
+                    // Codex clamps a SessionEnd hook to 3 seconds and warns
+                    // on every start when asked for more.
+                    if host == "codex" && event == "SessionEnd" {
+                        assert!(hook["timeout"].as_u64().unwrap() <= 3);
+                    }
                 }
             }
         }
