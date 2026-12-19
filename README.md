@@ -9,7 +9,7 @@ a task, from Claude Code, Codex or any MCP client.
 > describes the v0.1 target and is written first, so the code can be built to
 > it. The tool table says what works today.
 
-secondo is one static binary that runs as an MCP server. It drives the Claude
+secondo runs as an MCP server. It drives the Claude
 Code and Codex CLIs you already have installed and signed in to, in either
 direction: Codex can review Claude's work, Claude can review Codex's, or
 either can review itself in a fresh context.

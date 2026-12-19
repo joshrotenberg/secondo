@@ -3,7 +3,7 @@
 The operating manual for coding agents working on secondo. People can use it
 as a quick reference.
 
-secondo is one static Rust binary. `secondo serve` is an MCP server that lets
+secondo is written in Rust. `secondo serve` is an MCP server that lets
 Claude Code, Codex or any MCP client ask another agent CLI (Claude Code or
 Codex, either direction) to review changes, challenge a plan, or do a task in a
 temporary git worktree. `secondo hook` handles host hook events.
