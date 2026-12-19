@@ -61,7 +61,7 @@ claude plugin install secondo@secondo
 
 Or in a session: `/plugin install secondo --marketplace joshrotenberg/secondo`.
 Slash commands: `/secondo:review`, `/secondo:challenge`, `/secondo:ask`,
-`/secondo:jobs`, `/secondo:setup`.
+`/secondo:jobs`, `/secondo:setup`, `/secondo:feedback`.
 
 Codex:
 
@@ -333,6 +333,25 @@ cargo test
 the Claude-to-Codex half of this as a Claude Code plugin.
 [amicus](https://github.com/briandconnelly/amicus) is a Python MCP server
 with several backends.
+
+## Feedback
+
+In Claude Code, `/secondo:feedback` drafts a bug report, feature request or
+comment, shows it to you, and opens the issue only after you say so. In
+Codex, ask for secondo feedback and the `secondo-feedback` skill does the
+same. Without a host, open an
+[issue](https://github.com/joshrotenberg/secondo/issues/new/choose) and paste
+the output of:
+
+```bash
+secondo feedback
+```
+
+It prints the secondo and backend versions, the OS, the `secondo doctor`
+report and the last 10 jobs (ID, kind, backend, state, duration, error code,
+sandbox), with your home directory shown as `~`. It holds no prompts,
+results or error messages. Read it before you post it: the doctor report
+names your config and repository paths.
 
 ## License
 

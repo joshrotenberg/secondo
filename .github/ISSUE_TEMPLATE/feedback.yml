@@ -1,0 +1,17 @@
+name: Feedback
+description: Anything else about using secondo
+labels: [feedback]
+body:
+  - type: textarea
+    id: feedback
+    attributes:
+      label: Feedback
+      description: What worked, what did not, what was confusing.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Optional. The output of `secondo feedback`.
+      render: markdown

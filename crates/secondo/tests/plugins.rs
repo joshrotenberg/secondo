@@ -155,7 +155,12 @@ fn slash_commands_call_real_tools_and_stay_visible_to_the_agent() {
             .split(|c: char| !(c.is_alphanumeric() || c == '_'))
             .filter(|w| w.starts_with("secondo_"))
             .collect();
-        assert!(!named.is_empty(), "{} names no tool", path.display());
+        // A command either calls a tool or runs a secondo CLI command.
+        assert!(
+            !named.is_empty() || text.contains("`secondo feedback`"),
+            "{} names no tool",
+            path.display()
+        );
         for w in named {
             assert!(
                 tools.iter().any(|t| t == w),

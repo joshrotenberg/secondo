@@ -6,6 +6,7 @@ mod context;
 mod delegate;
 mod doctor;
 mod fake;
+mod feedback;
 mod hook;
 mod hosts;
 mod plugin;
@@ -43,6 +44,9 @@ enum Cmd {
     },
     /// Check backend CLIs, sign-in and config files
     Doctor,
+    /// Print a report to paste into an issue: versions, the doctor report
+    /// and recent job metadata, with no prompts, results or home paths
+    Feedback,
     /// Print the version
     Version,
 }
@@ -133,6 +137,28 @@ async fn real_main(command: Cmd) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Cmd::Feedback => {
+            let probes = probe_all(&ProbeConfig::from_env()).await;
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let (setup, _) = hosts::render_setup(
+                &hosts::SetupPaths::from_env(),
+                &cwd,
+                config::user_path().as_deref(),
+            );
+            let doctor = format!("{}{setup}", doctor::render(&probes));
+            let state_dir = secondo_core::default_state_dir().ok();
+            let jobs = feedback::recent_jobs(state_dir.as_deref());
+            print!(
+                "{}",
+                feedback::render(
+                    &probes,
+                    &doctor,
+                    jobs.as_deref(),
+                    secondo_core::home_dir().as_deref()
+                )
+            );
+            ExitCode::SUCCESS
+        }
         Cmd::Doctor => {
             let probes = probe_all(&ProbeConfig::from_env()).await;
             print!("{}", doctor::render(&probes));
