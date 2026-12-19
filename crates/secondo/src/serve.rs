@@ -624,7 +624,8 @@ fn render_findings(out: &mut String, result: &serde_json::Value) {
             .get("files_reviewed")
             .and_then(|f| f.as_array())
             .map_or(0, Vec::len);
-        let _ = write!(out, "\nCoverage: {reviewed} files reviewed");
+        let noun = if reviewed == 1 { "file" } else { "files" };
+        let _ = write!(out, "\nCoverage: {reviewed} {noun} reviewed");
         if let Some(skipped) = coverage.get("files_skipped").and_then(|f| f.as_array())
             && !skipped.is_empty()
         {

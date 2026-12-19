@@ -65,6 +65,12 @@ pub(crate) enum Shape {
         max_findings: Option<usize>,
         extra: Map<String, Value>,
     },
+    /// `codex exec review` prose, with paths relative to `root`.
+    NativeReview {
+        roots: Vec<String>,
+        max_findings: Option<usize>,
+        extra: Map<String, Value>,
+    },
 }
 
 impl Shape {
@@ -101,8 +107,145 @@ impl Shape {
                     _ => (None, Some(text), vec!["output_unparseable".to_string()]),
                 }
             }
+            Shape::NativeReview {
+                roots,
+                max_findings,
+                extra,
+            } => match findings::parse_native_review(&text, roots) {
+                Some(value) => {
+                    let (value, warnings) = findings::normalize(value, *max_findings, extra);
+                    (Some(value), None, warnings)
+                }
+                None => (None, Some(text), vec!["output_unparseable".to_string()]),
+            },
         }
     }
+}
+
+/// Where `codex exec review` looks.
+#[derive(Debug, Clone)]
+pub enum NativeTarget {
+    /// The changes a commit introduces.
+    Commit(String),
+    /// `HEAD` against a base commit.
+    Base(String),
+}
+
+/// A Codex native review to build.
+#[derive(Debug, Clone)]
+pub struct NativeReviewRequest {
+    /// The codex executable.
+    pub program: PathBuf,
+    /// The snapshot worktree, checked out at the reviewed commit.
+    pub worktree: PathBuf,
+    /// What to review.
+    pub target: NativeTarget,
+    /// Passed as given.
+    pub model: Option<String>,
+    /// Passed as `-c model_reasoning_effort=`.
+    pub effort: Option<String>,
+    /// Passed as `-c profile=`; `codex exec review` has no `-p`.
+    pub profile: Option<String>,
+    /// `CODEX_HOME`; `None` uses the process environment.
+    pub codex_home: Option<PathBuf>,
+    /// Keep at most this many findings.
+    pub max_findings: Option<usize>,
+    /// Merged into the result, such as `coverage`.
+    pub extra: Map<String, Value>,
+    /// Warnings to return with the result.
+    pub warnings: Vec<String>,
+}
+
+/// Build a `codex exec review` job. It takes no prompt and no output
+/// schema (codex-cli 0.177.4 rejects `--output-schema` here and a prompt
+/// together with `--commit` or `--base`), so the prose result is parsed.
+pub fn native_review_job(req: NativeReviewRequest) -> AskJob {
+    let mut warnings = req.warnings.clone();
+    warnings
+        .push("native review: Codex reports no confidence and no recommendation field".to_string());
+    let secondo_entries = codex_secondo_entries(req.codex_home.as_deref());
+    let mut args: Vec<String> = vec![
+        "exec".into(),
+        "review".into(),
+        "--json".into(),
+        "--ephemeral".into(),
+        "--skip-git-repo-check".into(),
+        "-c".into(),
+        r#"sandbox_mode="read-only""#.into(),
+    ];
+    if let Some(model) = &req.model {
+        args.extend(["-m".into(), model.clone()]);
+    }
+    if let Some(profile) = &req.profile {
+        args.extend(["-c".into(), format!("profile={}", toml_string(profile))]);
+    }
+    if let Some(effort) = &req.effort {
+        args.extend([
+            "-c".into(),
+            format!("model_reasoning_effort={}", toml_string(effort)),
+        ]);
+    }
+    for name in &secondo_entries {
+        args.extend(["-c".into(), format!("mcp_servers.{name}.enabled=false")]);
+    }
+    match &req.target {
+        NativeTarget::Commit(sha) => args.extend(["--commit".into(), sha.clone()]),
+        NativeTarget::Base(sha) => args.extend(["--base".into(), sha.clone()]),
+    }
+    let resolved = Resolved {
+        model: req.model.clone(),
+        effort: req.effort.clone(),
+        profile: req.profile.clone(),
+        sandbox: ASK_SANDBOX.to_string(),
+        cli_version: None,
+    };
+    // Codex may print the worktree path as given or resolved (on macOS,
+    // /var is /private/var), so both are stripped.
+    let mut roots = vec![req.worktree.display().to_string()];
+    if let Ok(real) = std::fs::canonicalize(&req.worktree) {
+        let real = real.display().to_string();
+        let real = real
+            .strip_prefix(r"\\?\")
+            .map(str::to_string)
+            .unwrap_or(real);
+        if !roots.contains(&real) {
+            roots.push(real);
+        }
+    }
+    let shape = Shape::NativeReview {
+        roots,
+        max_findings: req.max_findings,
+        extra: req.extra,
+    };
+    AskJob {
+        spec: ProcessSpec {
+            program: req.program,
+            args,
+            env: req
+                .codex_home
+                .iter()
+                .map(|h| ("CODEX_HOME".to_string(), h.display().to_string()))
+                .collect(),
+            cwd: req.worktree,
+            stdin: None,
+        },
+        parser: Box::new(CodexParser::new(warnings, shape)),
+        resolved,
+    }
+}
+
+/// A TOML basic string, for `-c key=value` overrides.
+fn toml_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// JSON from a final message, allowing a fenced code block around it.

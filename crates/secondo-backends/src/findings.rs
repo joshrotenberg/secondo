@@ -104,6 +104,108 @@ pub fn fingerprint(finding: &Map<String, Value>) -> String {
     format!("{hash:016x}")
 }
 
+/// Parse the final message of `codex exec review`: a summary, then
+/// `Full review comments:` and one `- [P<n>] Title — <path>:<start>-<end>`
+/// entry per finding, its body indented below. Paths under one of `roots`
+/// are made relative to it. `None` when the comments section has no entry that
+/// parses.
+pub fn parse_native_review<S: AsRef<str>>(text: &str, roots: &[S]) -> Option<Value> {
+    let (summary, comments) = match text.split_once("Full review comments:") {
+        Some((summary, comments)) => (summary.trim(), Some(comments)),
+        None => (text.trim(), None),
+    };
+    let mut findings = Vec::new();
+    if let Some(comments) = comments {
+        let mut current: Option<(Map<String, Value>, Vec<String>)> = None;
+        let flush = |current: &mut Option<(Map<String, Value>, Vec<String>)>,
+                     out: &mut Vec<Value>| {
+            if let Some((mut f, body)) = current.take() {
+                f.insert("body".into(), json!(body.join(" ").trim()));
+                out.push(Value::Object(f));
+            }
+        };
+        for line in comments.lines() {
+            if let Some(finding) = native_entry(line.trim_end(), roots) {
+                flush(&mut current, &mut findings);
+                current = Some((finding, Vec::new()));
+            } else if let Some((_, body)) = current.as_mut() {
+                let t = line.trim();
+                if !t.is_empty() {
+                    body.push(t.to_string());
+                }
+            }
+        }
+        flush(&mut current, &mut findings);
+        if findings.is_empty() {
+            return None;
+        }
+    }
+    let rank = |f: &Value| match f["severity"].as_str() {
+        Some("critical") => 3,
+        Some("high") => 2,
+        Some("medium") => 1,
+        _ => 0,
+    };
+    let verdict = match findings.iter().map(rank).max() {
+        Some(3) => "block",
+        Some(1..=2) => "needs_attention",
+        _ => "approve",
+    };
+    Some(json!({"verdict": verdict, "summary": summary, "findings": findings}))
+}
+
+fn native_entry<S: AsRef<str>>(line: &str, roots: &[S]) -> Option<Map<String, Value>> {
+    let rest = line.trim_start().strip_prefix("- [P")?;
+    let (priority, rest) = rest.split_once(']')?;
+    let severity = match priority.trim() {
+        "0" => "critical",
+        "1" => "high",
+        "2" => "medium",
+        "3" => "low",
+        _ => return None,
+    };
+    let (title, location) = rest
+        .rsplit_once(" — ")
+        .or_else(|| rest.rsplit_once(" -- "))
+        .or_else(|| rest.rsplit_once(" - "))?;
+    let (file, line_start, line_end) = native_location(location.trim(), roots);
+    let mut f = Map::new();
+    f.insert("severity".into(), json!(severity));
+    f.insert("confidence".into(), Value::Null);
+    f.insert("title".into(), json!(title.trim()));
+    f.insert("file".into(), json!(file));
+    f.insert("line_start".into(), json!(line_start));
+    f.insert("line_end".into(), json!(line_end));
+    f.insert("recommendation".into(), json!(""));
+    Some(f)
+}
+
+/// `path:start-end`, `path:line` or `path`, with the first matching root
+/// stripped.
+fn native_location<S: AsRef<str>>(
+    location: &str,
+    roots: &[S],
+) -> (String, Option<u64>, Option<u64>) {
+    let (path, start, end) = match location.rsplit_once(':') {
+        Some((path, lines)) if lines.chars().next().is_some_and(|c| c.is_ascii_digit()) => {
+            let (a, b) = lines.split_once('-').unwrap_or((lines, lines));
+            (path, a.trim().parse().ok(), b.trim().parse().ok())
+        }
+        _ => (location, None, None),
+    };
+    let relative = roots
+        .iter()
+        .find_map(|root| {
+            let root = root.as_ref().trim_end_matches(['/', '\\']);
+            path.strip_prefix(root)
+                .filter(|p| p.starts_with(['/', '\\']))
+                .map(|p| p.trim_start_matches(['/', '\\']))
+                .filter(|p| !p.is_empty())
+        })
+        .unwrap_or(path);
+    (relative.replace('\\', "/"), start, end)
+}
+
 const SEVERITY_GUIDE: &str = "\
 Severity: critical (data loss, security hole, or breaks the main path for everyone), \
 high (a real bug most users will hit), medium (a bug in a less common case), low (a \
@@ -290,5 +392,85 @@ mod tests {
         );
         // Pinned so the algorithm does not change by accident.
         assert_eq!(fingerprint(a.as_object().unwrap()), "ec90772d3d8f010a");
+    }
+
+    const NATIVE: &str = include_str!("../fixtures/codex-0.177.4-native-review.jsonl");
+
+    fn native_text() -> String {
+        NATIVE
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v["item"]["type"] == "agent_message")
+            .and_then(|v| v["item"]["text"].as_str().map(str::to_string))
+            .unwrap()
+    }
+
+    #[test]
+    fn native_review_from_recorded_run() {
+        let v = parse_native_review(&native_text(), &["/home/user/project"]).unwrap();
+        assert_eq!(v["verdict"], "needs_attention");
+        assert!(
+            v["summary"]
+                .as_str()
+                .unwrap()
+                .starts_with("The new loop skips")
+        );
+        let f = v["findings"].as_array().unwrap();
+        assert_eq!(f.len(), 3);
+        assert_eq!(f[0]["severity"], "high");
+        assert_eq!(f[0]["title"], "Include the first element in the average");
+        assert_eq!(f[0]["file"], "stats.py");
+        assert_eq!(f[0]["line_start"], 3);
+        assert_eq!(f[0]["line_end"], 3);
+        assert!(f[0]["body"].as_str().unwrap().contains("range(1, len(xs))"));
+        assert_eq!(f[1]["severity"], "medium");
+        assert!(f[0]["confidence"].is_null());
+    }
+
+    #[test]
+    fn native_review_without_findings_approves() {
+        let v =
+            parse_native_review("The commit only adds a script that prints hi.", &["/r"]).unwrap();
+        assert_eq!(v["verdict"], "approve");
+        assert_eq!(v["findings"], json!([]));
+    }
+
+    #[test]
+    fn native_review_with_unreadable_comments_is_none() {
+        assert!(
+            parse_native_review(
+                "Summary.\n\nFull review comments:\n\nsomething else",
+                &["/r"]
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn native_locations() {
+        assert_eq!(
+            native_location("/r/a/b.rs:3-9", &["/x", "/r"]),
+            ("a/b.rs".into(), Some(3), Some(9))
+        );
+        assert_eq!(
+            native_location("/r/a.rs:4", &["/r/"]),
+            ("a.rs".into(), Some(4), Some(4))
+        );
+        assert_eq!(
+            native_location("C:\\r\\src\\x.rs:2-2", &["C:\\r"]),
+            ("src/x.rs".into(), Some(2), Some(2))
+        );
+        assert_eq!(
+            native_location("other/x.rs", &["/r"]),
+            ("other/x.rs".into(), None, None)
+        );
+        let v = parse_native_review(
+            "S\n\nFull review comments:\n\n- [P0] Drops data — /r/db.rs:10-12\n  Body.",
+            &["/r"],
+        )
+        .unwrap();
+        assert_eq!(v["verdict"], "block");
+        // A root that is only a prefix of a directory name does not match.
+        assert_eq!(native_location("/rx/a.rs:1", &["/r"]).0, "/rx/a.rs");
     }
 }
