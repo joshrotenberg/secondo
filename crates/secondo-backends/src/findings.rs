@@ -220,6 +220,7 @@ pub fn review_prompt(
     files: &[String],
     truncated: bool,
     focus: Option<&str>,
+    context: Option<&str>,
 ) -> String {
     let mut p = format!(
         "You are reviewing changes another coding agent made: {target}. Your working \
@@ -245,6 +246,11 @@ pub fn review_prompt(
     );
     p.push_str(SEVERITY_GUIDE);
     p.push('\n');
+    if let Some(context) = context.filter(|c| !c.trim().is_empty()) {
+        p.push_str("\nContext from the asking agent:\n");
+        p.push_str(context.trim());
+        p.push('\n');
+    }
     if let Some(focus) = focus.filter(|f| !f.trim().is_empty()) {
         p.push_str("\nFocus on: ");
         p.push_str(focus.trim());

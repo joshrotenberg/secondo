@@ -609,7 +609,11 @@ async fn challenge_text_with_claude_returns_a_verdict() {
         args.contains("assumptions"),
         "the challenge schema asks for assumptions"
     );
-    assert!(args.contains("--no-session-persistence"));
+    assert!(
+        !args.contains("--no-session-persistence"),
+        "a text challenge keeps its session for continue_from"
+    );
+    assert!(envelope["job"]["session"]["provider_id"].is_string());
     let stdin = server.file("secondo-fake-claude.stdin").unwrap();
     assert!(stdin.contains("Ship the cache without invalidation."));
 
@@ -697,5 +701,165 @@ async fn native_branch_review_uses_the_merge_base() {
         args.contains(&format!("--base\n{base}")) || args.contains(&format!("--base {base}")),
         "{args}"
     );
+    server.close().await;
+}
+
+#[tokio::test]
+async fn continue_from_a_job_resumes_its_session_on_both_backends() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    for backend in ["claude", "codex"] {
+        let (first, is_error, _) = server
+            .call("secondo_ask", json!({"question": "q1", "backend": backend}))
+            .await;
+        assert!(!is_error, "{first}");
+        let session = first["job"]["session"]["provider_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let id = first["job"]["id"].as_str().unwrap().to_string();
+        let (second, is_error, _) = server
+            .call(
+                "secondo_ask",
+                json!({"question": "q2", "continue_from": id}),
+            )
+            .await;
+        assert!(!is_error, "{second}");
+        assert_eq!(
+            second["job"]["backend"], backend,
+            "the job's backend is kept"
+        );
+        let args = server
+            .file(&format!("secondo-fake-{backend}.args"))
+            .unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        match backend {
+            "claude" => {
+                let at = args
+                    .iter()
+                    .position(|a| *a == "--resume")
+                    .expect("--resume");
+                assert_eq!(args[at + 1], session);
+                assert!(!args.contains(&"--session-id"));
+            }
+            _ => {
+                assert_eq!(&args[..2], &["exec", "resume"]);
+                assert_eq!(args[args.len() - 2], session);
+                assert_eq!(args[args.len() - 1], "-");
+                assert!(!args.contains(&"-C"), "exec resume takes no -C");
+            }
+        }
+    }
+    server.close().await;
+}
+
+#[tokio::test]
+async fn unknown_sessions_are_session_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let mut server = Server::start(
+        dir.path(),
+        "#stderr No conversation found with session ID: abc\n#exit 1\n",
+        &claude_script(),
+        &[],
+    )
+    .await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "continue_from": "abc"}),
+        )
+        .await;
+    assert!(is_error);
+    assert_eq!(envelope["error"]["code"], "session_not_found");
+
+    let (envelope, _, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "continue_from": "abc"}),
+        )
+        .await;
+    assert_eq!(
+        envelope["error"]["code"], "invalid_argument",
+        "a raw ID needs backend"
+    );
+
+    // Reviews keep no session, so neither a review nor its job can be continued.
+    let (envelope, _, _) = server
+        .call("secondo_review", json!({"continue_from": "j-1"}))
+        .await;
+    assert_eq!(envelope["error"]["code"], "invalid_argument");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn review_jobs_offer_no_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n{CODEX_REVIEW}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (review, is_error, _) = server.call("secondo_review", json!({})).await;
+    assert!(!is_error, "{review}");
+    assert!(review["job"]["session"].is_null(), "{review}");
+    let id = review["job"]["id"].as_str().unwrap().to_string();
+    let (envelope, _, _) = server
+        .call(
+            "secondo_challenge",
+            json!({"subject": {"text": "t"}, "continue_from": id}),
+        )
+        .await;
+    assert_eq!(envelope["error"]["code"], "session_not_found");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn from_job_and_context_paths_reach_the_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    std::fs::write(
+        dir.path().join("work").join("plan.md"),
+        "Step one: cache it.\n",
+    )
+    .unwrap();
+    let (first, _, _) = server
+        .call("secondo_ask", json!({"question": "q1", "backend": "codex"}))
+        .await;
+    let id = first["job"]["id"].as_str().unwrap().to_string();
+    let (second, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({
+                "question": "Is the earlier answer right?",
+                "backend": "claude",
+                "from_job": id,
+                "context_paths": ["plan.md"],
+                "context": "a hint"
+            }),
+        )
+        .await;
+    assert!(!is_error, "{second}");
+    let stdin = server.file("secondo-fake-claude.stdin").unwrap();
+    assert!(stdin.contains(&format!(
+        "Result of an earlier secondo job ({id}, ask on codex)"
+    )));
+    assert!(stdin.contains("The number in `notes.txt` is 42."));
+    assert!(stdin.contains("--- plan.md ---\nStep one: cache it.\n--- end of plan.md ---"));
+    assert!(stdin.contains("a hint"));
+
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "context_paths": ["missing.md"]}),
+        )
+        .await;
+    assert!(is_error);
+    assert_eq!(envelope["error"]["code"], "invalid_argument");
+    let (envelope, _, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "from_job": "j-nope"}),
+        )
+        .await;
+    assert_eq!(envelope["error"]["code"], "job_not_found");
     server.close().await;
 }

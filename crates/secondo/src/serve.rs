@@ -115,6 +115,19 @@ pub struct AskInput {
     /// options being weighed.
     #[serde(default)]
     pub context: Option<String>,
+    /// Files packed into the prompt, relative to the workspace or absolute.
+    /// Each is cut at 256 KiB and the total at 1 MiB; binary files and
+    /// directories are skipped with a warning.
+    #[serde(default)]
+    pub context_paths: Option<Vec<String>>,
+    /// A finished job whose result is added to the prompt, such as a review
+    /// to discuss.
+    #[serde(default)]
+    pub from_job: Option<String>,
+    /// Resume a backend session instead of starting fresh: a secondo job ID
+    /// (j-...) or a backend session ID (which needs `backend`).
+    #[serde(default)]
+    pub continue_from: Option<String>,
     /// How long the call holds before returning a running job (0 to 600,
     /// default 120).
     #[serde(default)]
@@ -368,15 +381,42 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
         ));
     }
     let sup = app.supervisor()?;
-    let workspace = resolve_workspace(input.workspace.as_deref(), &app.default_workspace)?;
+    let resume = input
+        .continue_from
+        .as_deref()
+        .filter(|c| !c.trim().is_empty())
+        .map(|c| crate::context::resolve_continue(sup, c, input.backend, "secondo_ask"))
+        .transpose()?;
+    let requested_workspace = input.workspace.clone().or_else(|| {
+        resume
+            .as_ref()
+            .and_then(|r| r.workspace.as_ref())
+            .map(|w| w.display().to_string())
+    });
+    let workspace = resolve_workspace(requested_workspace.as_deref(), &app.default_workspace)?;
     let host = ctx.client_info().map(|i| i.name);
-    let (backend, program) = choose_backend(input.backend, host.as_deref(), &app.probe)?;
+    let (backend, program) = choose_backend(
+        resume.as_ref().map(|r| r.backend).or(input.backend),
+        host.as_deref(),
+        &app.probe,
+    )?;
+    let packed = crate::context::pack(
+        sup,
+        &workspace,
+        input.context_paths.as_deref(),
+        input.from_job.as_deref(),
+    )?;
 
     let job = ask_job(AskRequest {
         backend,
         program,
         workspace: workspace.clone(),
-        prompt: ask_prompt(&input.question, input.context.as_deref()),
+        prompt: ask_prompt(
+            &input.question,
+            packed.with_context(input.context.as_deref()).as_deref(),
+        ),
+        resume: resume.map(|r| r.session),
+        warnings: packed.warnings,
         model: input.model,
         effort: input.effort,
         profile: input.profile,
@@ -523,7 +563,7 @@ fn envelope_result(envelope: &Envelope) -> Result<CallToolResult, tower_mcp::Err
     Ok(result)
 }
 
-fn render_markdown(envelope: &Envelope) -> String {
+pub(crate) fn render_markdown(envelope: &Envelope) -> String {
     let mut out = String::new();
     if let Some(job) = &envelope.job {
         let _ = writeln!(

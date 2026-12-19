@@ -107,6 +107,15 @@ With the Codex backend, `native: true` runs Codex's built-in reviewer
 schema. Codex's reviewer reports no confidence or recommendation field, and it
 takes no `focus` instructions together with a commit or base.
 
+Every paid tool takes `context` (text), `context_paths` (files packed into
+the prompt, each cut at 256 KiB and 1 MiB in all) and `from_job` (a finished
+job whose result is added to the prompt, for example a review to discuss).
+`continue_from` resumes a backend session instead of starting fresh: give a
+secondo job ID, or a Claude Code session ID or Codex thread ID with
+`backend`. Ask and challenges of text or files keep their sessions; reviews do
+not, so they cannot be continued. An unknown session is `session_not_found`;
+secondo never silently starts over.
+
 | Tool | Does |
 |---|---|
 | `secondo_backends` | Lists installed backends, versions and sign-in state. Free. Works today |

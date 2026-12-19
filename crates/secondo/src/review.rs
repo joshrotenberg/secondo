@@ -80,6 +80,21 @@ pub struct Common {
     /// Hard limit on the whole job (default 1800).
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
+    /// Extra text for the backend, such as the goal or the constraints.
+    #[serde(default)]
+    pub context: Option<String>,
+    /// Files packed into the prompt, relative to the workspace or absolute.
+    /// Each is cut at 256 KiB and the total at 1 MiB.
+    #[serde(default)]
+    pub context_paths: Option<Vec<String>>,
+    /// A finished job whose result is added to the prompt.
+    #[serde(default)]
+    pub from_job: Option<String>,
+    /// Resume a backend session: a secondo job ID (j-...) or a backend
+    /// session ID (which needs `backend`). Not for reviews, which are not
+    /// kept.
+    #[serde(default)]
+    pub continue_from: Option<String>,
 }
 
 /// What `secondo_challenge` argues against. Give exactly one of `text`,
@@ -108,9 +123,6 @@ pub struct SubjectInput {
 pub struct ChallengeInput {
     /// What to argue against.
     pub subject: SubjectInput,
-    /// Extra text for the backend, such as the goal or the constraints.
-    #[serde(default)]
-    pub context: Option<String>,
     /// What to press on hardest.
     #[serde(default)]
     pub focus: Option<String>,
@@ -198,8 +210,12 @@ struct Run {
     cleanup: Option<(PathBuf, PathBuf)>,
     /// Run `codex exec review` on this target instead of the prompt.
     native: Option<NativeTarget>,
-    /// Warnings for a native review's result.
-    native_warnings: Vec<String>,
+    /// Warnings to return with the result.
+    warnings: Vec<String>,
+    /// Keep the backend session so `continue_from` can resume it.
+    persist_session: bool,
+    /// The backend session to resume.
+    resume: Option<String>,
 }
 
 async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Envelope, ErrorInfo> {
@@ -217,7 +233,9 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
         extra,
         cleanup,
         native,
-        native_warnings,
+        warnings,
+        persist_session,
+        resume,
     } = run;
     let on_finish = cleanup.map(|(root, wt)| {
         Box::new(move || git::remove_worktree(&root, &wt)) as secondo_core::OnFinish
@@ -233,7 +251,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
             codex_home: app.probe.codex_home.clone(),
             max_findings,
             extra,
-            warnings: native_warnings,
+            warnings,
         })
     } else {
         ask_job(AskRequest {
@@ -253,7 +271,9 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
                 max_findings,
                 extra,
             }),
-            persist_session: false,
+            persist_session,
+            resume,
+            warnings,
         })
     };
     let timeout = Duration::from_secs(
@@ -306,8 +326,26 @@ pub(crate) async fn review(app: &App, ctx: &Context, input: ReviewInput) -> Enve
 
 async fn start_review(app: &App, ctx: &Context, input: ReviewInput) -> Result<Envelope, ErrorInfo> {
     refuse_inside_job(app)?;
+    if input
+        .common
+        .continue_from
+        .as_deref()
+        .is_some_and(|c| !c.trim().is_empty())
+    {
+        return Err(ErrorInfo::new(
+            ErrorCode::InvalidArgument,
+            "reviews keep no backend session, so `continue_from` does not apply; to discuss a review, call secondo_ask with `from_job`",
+        ));
+    }
     let sup = Arc::clone(app.supervisor()?);
     let workspace = resolve_workspace(input.common.workspace.as_deref(), &app.default_workspace)?;
+    let packed = crate::context::pack(
+        &sup,
+        &workspace,
+        input.common.context_paths.as_deref(),
+        input.common.from_job.as_deref(),
+    )?;
+    let extra_context = packed.with_context(input.common.context.as_deref());
     let host = ctx.client_info().map(|i| i.name);
     let requested = if input.native {
         match input.common.backend {
@@ -344,6 +382,7 @@ async fn start_review(app: &App, ctx: &Context, input: ReviewInput) -> Result<En
         &prepared.coverage.files_reviewed,
         prepared.coverage.truncated,
         input.focus.as_deref(),
+        extra_context.as_deref(),
     );
     let mut run = Run {
         kind: "review",
@@ -357,7 +396,9 @@ async fn start_review(app: &App, ctx: &Context, input: ReviewInput) -> Result<En
         max_findings: input.max_findings,
         extra: coverage_extra(&target, &prepared),
         cleanup: Some((prepared.repo_root.clone(), prepared.worktree.clone())),
-        native_warnings: Vec::new(),
+        warnings: packed.warnings.clone(),
+        persist_session: false,
+        resume: None,
         native: input.native.then(|| match target {
             Target::Branch { .. } => NativeTarget::Base(prepared.base.clone()),
             _ => NativeTarget::Commit(prepared.snapshot.clone()),
@@ -367,8 +408,14 @@ async fn start_review(app: &App, ctx: &Context, input: ReviewInput) -> Result<En
         run.extra
             .insert("reviewer".into(), json!("codex exec review"));
     }
+    if input.native && extra_context.is_some() {
+        run.warnings.push(
+            "`context`, `context_paths` and `from_job` were not passed: codex exec review takes no instructions together with a commit or base"
+                .to_string(),
+        );
+    }
     if input.native && input.focus.as_deref().is_some_and(|f| !f.trim().is_empty()) {
-        run.native_warnings.push(
+        run.warnings.push(
             "`focus` was not passed: codex exec review takes no instructions together with a commit or base"
                 .to_string(),
         );
@@ -394,8 +441,34 @@ async fn start_challenge(
 ) -> Result<Envelope, ErrorInfo> {
     refuse_inside_job(app)?;
     let sup = Arc::clone(app.supervisor()?);
-    let workspace = resolve_workspace(input.common.workspace.as_deref(), &app.default_workspace)?;
     let subject = input.subject;
+    let resume = match input
+        .common
+        .continue_from
+        .as_deref()
+        .filter(|c| !c.trim().is_empty())
+    {
+        Some(_) if subject.target.is_some() => {
+            return Err(ErrorInfo::new(
+                ErrorCode::InvalidArgument,
+                "a challenge of git changes runs in a temporary snapshot, so `continue_from` does not apply; give the subject as text or paths",
+            ));
+        }
+        Some(c) => Some(crate::context::resolve_continue(
+            &sup,
+            c,
+            input.common.backend,
+            "secondo_challenge",
+        )?),
+        None => None,
+    };
+    let requested_workspace = input.common.workspace.clone().or_else(|| {
+        resume
+            .as_ref()
+            .and_then(|r| r.workspace.as_ref())
+            .map(|w| w.display().to_string())
+    });
+    let workspace = resolve_workspace(requested_workspace.as_deref(), &app.default_workspace)?;
     let given = [
         subject.text.is_some(),
         subject.paths.is_some(),
@@ -411,9 +484,20 @@ async fn start_challenge(
         ));
     }
     let host = ctx.client_info().map(|i| i.name);
-    let (backend, program) = choose_backend(input.common.backend, host.as_deref(), &app.probe)?;
+    let (backend, program) = choose_backend(
+        resume.as_ref().map(|r| r.backend).or(input.common.backend),
+        host.as_deref(),
+        &app.probe,
+    )?;
+    let packed = crate::context::pack(
+        &sup,
+        &workspace,
+        input.common.context_paths.as_deref(),
+        input.common.from_job.as_deref(),
+    )?;
+    let extra_context = packed.with_context(input.common.context.as_deref());
+    let context = extra_context.as_deref();
     let slot = slot(&sup)?;
-    let context = input.context.as_deref();
     let focus = input.focus.as_deref();
 
     let mut run = Run {
@@ -429,7 +513,10 @@ async fn start_challenge(
         extra: Map::new(),
         cleanup: None,
         native: None,
-        native_warnings: Vec::new(),
+        warnings: packed.warnings.clone(),
+        // Challenges of text or files keep their session for continue_from.
+        persist_session: subject.target.is_none(),
+        resume: resume.map(|r| r.session),
     };
 
     let mut prepared = None;

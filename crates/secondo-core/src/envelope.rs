@@ -226,6 +226,9 @@ pub enum ErrorCode {
     NothingToReview,
     /// `git worktree add` failed.
     WorktreeFailed,
+    /// `continue_from` names a session the backend does not have, or a job
+    /// with no resumable session.
+    SessionNotFound,
     /// The hard timeout or the inactivity watchdog stopped the job.
     JobTimeout,
     /// The job was cancelled.
