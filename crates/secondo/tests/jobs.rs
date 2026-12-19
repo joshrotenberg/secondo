@@ -2587,6 +2587,69 @@ async fn a_timed_out_delegate_still_lists_its_commands() {
 }
 
 #[tokio::test]
+async fn a_continuation_that_saved_no_session_leaves_the_chain_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=first pass\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (first, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "first", "workspace": work}),
+        )
+        .await;
+    assert!(!is_error, "{first}");
+    let first_id = first["job"]["id"].as_str().unwrap().to_string();
+
+    // The continuation fails before the backend reports a session.
+    let script = dir.path().join("secondo-fake-codex.script");
+    std::fs::write(
+        &script,
+        "#version codex-cli 0.177.4\n#stderr Error: something broke\n#exit 3\n",
+    )
+    .unwrap();
+    let (failed, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "again", "continue_from": first_id}),
+        )
+        .await;
+    assert!(is_error, "{failed}");
+    let failed_id = failed["job"]["id"].as_str().unwrap().to_string();
+
+    // It cannot be continued, and points back at the job it continued.
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "t", "continue_from": failed_id}),
+        )
+        .await;
+    assert!(is_error, "{envelope}");
+    assert_eq!(envelope["error"]["code"], "session_not_found", "{envelope}");
+    assert_eq!(
+        envelope["error"]["next_step"]["arguments"]["continue_from"],
+        first_id.as_str(),
+        "{envelope}"
+    );
+
+    // The earlier job can still be continued.
+    std::fs::write(
+        &script,
+        format!("#version codex-cli 0.177.4\n#write notes.txt=second pass\n{CODEX_FIXTURE}"),
+    )
+    .unwrap();
+    let (second, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "again", "continue_from": first_id}),
+        )
+        .await;
+    assert!(!is_error, "{second}");
+    assert_eq!(second["result"]["continued_from"], first_id.as_str());
+    server.close().await;
+}
+
+#[tokio::test]
 async fn delegate_continues_an_earlier_delegate_on_its_branch() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
