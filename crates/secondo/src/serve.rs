@@ -509,7 +509,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
             .extractor_handler(
                 Arc::clone(&app),
                 |State(app): State<Arc<App>>,
-                 Json(input): Json<crate::config_tool::ConfigInput>| async move {
+                 Args(input): Args<crate::config_tool::ConfigInput>| async move {
                     let workspace = refuse_unknown(&input.unknown, "", "").and_then(|()| {
                         resolve_workspace(input.workspace.as_deref(), &app.default_workspace)
                     });
@@ -1203,6 +1203,13 @@ mod tests {
         assert_eq!(response["isError"], serde_json::Value::Null, "{response}");
         assert!(
             response["structuredContent"]["jobs"].is_array(),
+            "{response}"
+        );
+        let response = client
+            .send_request("tools/call", Some(call("secondo_config")))
+            .await;
+        assert!(
+            response["structuredContent"]["files"].is_array(),
             "{response}"
         );
 
