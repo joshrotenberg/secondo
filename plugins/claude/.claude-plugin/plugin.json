@@ -1,0 +1,10 @@
+{
+  "name": "secondo",
+  "description": "Second opinions from Codex or Claude Code: review, challenge and ask, with background jobs",
+  "author": {
+    "name": "Josh Rotenberg"
+  },
+  "repository": "https://github.com/joshrotenberg/secondo",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["review", "codex", "second-opinion", "mcp"]
+}

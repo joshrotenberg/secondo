@@ -1,0 +1,49 @@
+---
+name: secondo
+description: Get a second opinion from another coding agent (Codex from Claude Code, Claude Code from Codex) through the secondo MCP tools. Use before committing or opening a pull request, when a plan or design has real risk, when stuck on a bug, or when the user asks for a review, a challenge or another agent's view.
+---
+
+# secondo
+
+The `secondo` MCP server runs another agent CLI on this machine and returns
+its answer. By default the other agent is the one that is not the host:
+Codex when you are Claude Code, Claude Code when you are Codex. Every call
+that runs a model costs money and time, so ask when the answer can change
+what you do.
+
+## Which tool
+
+| Need | Tool |
+|---|---|
+| Review uncommitted, staged, branch or commit changes | `secondo_review` (`target`: `working_tree`, `staged`, `branch` with `base`, `commit` with `commit`) |
+| Pressure-test a plan, a design or an approach before building it | `secondo_challenge` (`subject.text`, `subject.paths`, or a git target) |
+| A question, a diagnosis, a second look at an answer | `secondo_ask` |
+| Which backends are installed and signed in | `secondo_backends` (free) |
+| Follow, collect or stop a background job | `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` (free) |
+
+Useful arguments on every paid tool:
+
+- `focus`: what to look at hardest (review and challenge).
+- `context` and `context_paths`: what the other agent needs and cannot see.
+- `from_job`: pass an earlier job's result, for example a review to discuss.
+- `continue_from`: resume the session of an earlier ask or challenge.
+- `backend`, `model`, `effort`: passed to the CLI as given.
+
+## Background jobs
+
+A call waits up to `wait_seconds` (default 120) and otherwise returns a
+running job with its ID. Keep working; when it finishes, a line such as
+`[secondo] j-7k2q review on codex completed: 2 findings (secondo_job_result j-7k2q)`
+appears in your context. Collect it with `secondo_job_result`. Pass
+`wait_seconds: 0` to start a job and go on at once.
+
+## Using the result
+
+- Findings are claims from another model, not facts. Check each one
+  against the code before acting on it, and say which ones you checked and
+  which you rejected and why.
+- A review sees a snapshot of the changes, including untracked files, and
+  never edits your files.
+- Report the verdict and the findings you agree with to the user; do not
+  paste the whole result.
+- If a tool returns an error with a `next_step`, follow it.

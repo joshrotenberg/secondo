@@ -1,0 +1,25 @@
+{
+  "name": "secondo",
+  "description": "Second opinions from Claude Code or Codex: review, challenge and ask, with background jobs",
+  "author": {
+    "name": "Josh Rotenberg"
+  },
+  "repository": "https://github.com/joshrotenberg/secondo",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["review", "claude", "second-opinion", "mcp"],
+  "hooks": "./hooks/hooks.json",
+  "mcpServers": "./.mcp.json",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "secondo",
+    "shortDescription": "Second opinions from another coding agent",
+    "longDescription": "Ask Claude Code (or another Codex) to review your changes, challenge a plan, or answer a question, in the foreground or as a background job. Needs the secondo binary on PATH.",
+    "developerName": "Josh Rotenberg",
+    "category": "Developer Tools",
+    "capabilities": ["Read"],
+    "defaultPrompt": [
+      "Get a second opinion on my changes",
+      "Challenge this plan before I start"
+    ]
+  }
+}
