@@ -43,6 +43,8 @@ pub struct App {
     pub default_workspace: PathBuf,
     /// The user config file, read on every call.
     pub user_config: Option<PathBuf>,
+    /// Where `secondo_backends` looks for the state directory and plugins.
+    pub setup_paths: crate::hosts::SetupPaths,
 }
 
 impl App {
@@ -85,6 +87,7 @@ impl App {
                 .unwrap_or(0),
             default_workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             user_config,
+            setup_paths: crate::hosts::SetupPaths::from_env(),
         }
     }
 
@@ -105,6 +108,17 @@ impl App {
 pub struct BackendsOutput {
     /// One entry per backend secondo knows, installed or not.
     pub backends: Vec<Probe>,
+    /// State directory and host plugin checks, as `secondo doctor` prints.
+    pub setup: Setup,
+}
+
+/// The setup part of `secondo_backends`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Setup {
+    /// The state directory, Claude Code plugin and Codex plugin sections.
+    pub report: String,
+    /// Its `problem:` and `next:` lines; empty when nothing needs doing.
+    pub actions: Vec<String>,
 }
 
 /// Arguments of `secondo_ask`.
@@ -215,16 +229,26 @@ pub fn router(app: Arc<App>) -> McpRouter {
             .title("List backends")
             .description(
                 "Free. Lists the agent CLIs secondo can use (Claude Code, Codex): whether each \
-                 is installed, its path and version, and its sign-in state. Runs only each \
-                 CLI's --version and status command, never a model. Call this first.",
+                 is installed, its path and version, and its sign-in state. Also reports the \
+                 state directory and the host plugins (Codex hook trust, tool timeout). Runs \
+                 only each CLI's --version and status command, never a model. Call this first.",
             )
             .read_only_safe()
             .output_schema_for::<BackendsOutput>()
             .no_params_handler(move || {
                 let app = Arc::clone(&app);
                 async move {
+                    let (report, _) = crate::hosts::render_setup(
+                        &app.setup_paths,
+                        &app.default_workspace,
+                        app.user_config.as_deref(),
+                    );
                     let output = BackendsOutput {
                         backends: probe_all(&app.probe).await,
+                        setup: Setup {
+                            actions: crate::hosts::action_lines(&report),
+                            report,
+                        },
                     };
                     CallToolResult::from_serialize(&output)
                 }
@@ -881,6 +905,11 @@ mod tests {
             depth: 0,
             default_workspace: dir.to_path_buf(),
             user_config: None,
+            setup_paths: crate::hosts::SetupPaths {
+                state_dir: Ok(dir.join("state")),
+                claude_dir: Some(dir.join("claude")),
+                codex_home: Some(dir.join("codex-home")),
+            },
         }
     }
 
@@ -926,6 +955,13 @@ mod tests {
             assert_eq!(b["installed"], false);
             assert_eq!(b["auth"]["state"], "unknown");
         }
+        let report = result["setup"]["report"].as_str().unwrap();
+        assert!(
+            report.contains("state:") && report.contains("codex plugin:"),
+            "{report}"
+        );
+        assert!(report.contains("not installed (optional)"), "{report}");
+        assert_eq!(result["setup"]["actions"], json!([]));
     }
 
     #[tokio::test]

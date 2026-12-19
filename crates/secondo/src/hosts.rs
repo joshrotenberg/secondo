@@ -20,6 +20,69 @@ pub const CODEX_HOOK_EVENTS: [&str; 4] = [
 /// Seconds a Codex tool call needs beyond `wait_seconds` to return.
 const TIMEOUT_MARGIN: u64 = 30;
 
+/// Where the setup checks look.
+#[derive(Debug, Clone)]
+pub struct SetupPaths {
+    /// secondo's state directory, or why there is none.
+    pub state_dir: Result<PathBuf, String>,
+    /// `~/.claude`.
+    pub claude_dir: Option<PathBuf>,
+    /// `$CODEX_HOME`, or `~/.codex`.
+    pub codex_home: Option<PathBuf>,
+}
+
+impl SetupPaths {
+    /// From the process environment.
+    pub fn from_env() -> SetupPaths {
+        let home = secondo_core::home_dir();
+        SetupPaths {
+            state_dir: secondo_core::default_state_dir(),
+            claude_dir: home.as_ref().map(|h| h.join(".claude")),
+            codex_home: std::env::var_os("CODEX_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| home.map(|h| h.join(".codex"))),
+        }
+    }
+}
+
+/// The state directory and both host plugins, as `secondo doctor` prints
+/// them. Returns the report and whether the state directory is usable.
+pub fn render_setup(
+    paths: &SetupPaths,
+    workspace: &Path,
+    user_config: Option<&Path>,
+) -> (String, bool) {
+    let (mut out, state_ok) = render_state(paths.state_dir.as_deref().map_err(String::as_str));
+    out.push_str(&render_claude(paths.claude_dir.as_deref()));
+    let default = crate::serve::DEFAULT_WAIT_SECONDS;
+    let longest_wait = crate::config::load(user_config, Some(workspace))
+        .map(|c| {
+            [
+                crate::config::Verb::Ask,
+                crate::config::Verb::Review,
+                crate::config::Verb::Challenge,
+            ]
+            .into_iter()
+            .map(|v| c.wait_seconds(v).unwrap_or(default))
+            .max()
+            .unwrap_or(default)
+        })
+        .unwrap_or(default);
+    out.push_str(&render_codex(paths.codex_home.as_deref(), longest_wait));
+    (out, state_ok)
+}
+
+/// The `problem:` and `next:` lines of a report.
+pub fn action_lines(report: &str) -> Vec<String> {
+    report
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("problem:") || l.starts_with("next:"))
+        .map(str::to_string)
+        .collect()
+}
+
 /// The state directory: where it is and whether secondo can write there.
 /// Returns the report and whether it is usable.
 pub fn render_state(dir: Result<&Path, &str>) -> (String, bool) {
