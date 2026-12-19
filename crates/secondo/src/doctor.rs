@@ -47,6 +47,45 @@ pub fn render(probes: &[Probe]) -> String {
     out
 }
 
+/// The config files for `cwd` and whether they load. Returns the report
+/// and `false` when a file has an error.
+pub fn render_config(user: Option<&std::path::Path>, cwd: &std::path::Path) -> (String, bool) {
+    let mut out = String::from("config:\n");
+    let repo = crate::config::repo_path(cwd);
+    for (label, path) in [
+        ("user", user.map(std::path::Path::to_path_buf)),
+        ("repository", Some(repo)),
+    ] {
+        match path {
+            Some(p) if p.is_file() => {
+                let _ = writeln!(out, "  {label}: {}", p.display());
+            }
+            Some(p) => {
+                let _ = writeln!(out, "  {label}: {} (none)", p.display());
+            }
+            None => {
+                let _ = writeln!(out, "  {label}: no location (set SECONDO_CONFIG)");
+            }
+        }
+    }
+    match crate::config::load(user, Some(cwd)) {
+        Ok(c) => {
+            let on = |b: bool| if b { "on" } else { "off" };
+            let _ = writeln!(
+                out,
+                "  extra_args: {}, full access: {}",
+                on(c.allow_extra_args()),
+                on(c.allow_full_access())
+            );
+            (out, true)
+        }
+        Err(e) => {
+            let _ = writeln!(out, "  problem: {}", e.message);
+            (out, false)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +133,24 @@ mod tests {
              codex: not installed\n  \
              problem: `codex` was not found on PATH\n  \
              next: install Codex CLI\n"
+        );
+    }
+
+    #[test]
+    fn config_report_names_files_and_problems() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        std::fs::write(&user, "allow_extra_args = true\n").unwrap();
+        let (out, ok) = render_config(Some(&user), dir.path());
+        assert!(ok);
+        assert!(out.contains("extra_args: on, full access: off"), "{out}");
+        assert!(out.contains(".secondo.toml (none)"), "{out}");
+        std::fs::write(dir.path().join(".secondo.toml"), "max_jobs = 9\n").unwrap();
+        let (out, ok) = render_config(Some(&user), dir.path());
+        assert!(!ok);
+        assert!(
+            out.contains("problem:") && out.contains("max_jobs"),
+            "{out}"
         );
     }
 }

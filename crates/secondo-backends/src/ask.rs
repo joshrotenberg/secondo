@@ -44,6 +44,8 @@ pub struct AskRequest {
     pub resume: Option<String>,
     /// Warnings to return with the result.
     pub warnings: Vec<String>,
+    /// Appended to the CLI arguments as given.
+    pub extra_args: Vec<String>,
 }
 
 /// Structured output settings for review and challenge.
@@ -159,6 +161,8 @@ pub struct NativeReviewRequest {
     pub extra: Map<String, Value>,
     /// Warnings to return with the result.
     pub warnings: Vec<String>,
+    /// Appended to the CLI arguments as given.
+    pub extra_args: Vec<String>,
 }
 
 /// Build a `codex exec review` job. It takes no prompt and no output
@@ -193,6 +197,7 @@ pub fn native_review_job(req: NativeReviewRequest) -> AskJob {
     for name in &secondo_entries {
         args.extend(["-c".into(), format!("mcp_servers.{name}.enabled=false")]);
     }
+    args.extend(req.extra_args.iter().cloned());
     match &req.target {
         NativeTarget::Commit(sha) => args.extend(["--commit".into(), sha.clone()]),
         NativeTarget::Base(sha) => args.extend(["--base".into(), sha.clone()]),
@@ -341,6 +346,7 @@ pub fn ask_job(req: AskRequest) -> AskJob {
             if !req.persist_session {
                 args.push("--no-session-persistence".to_string());
             }
+            args.extend(req.extra_args.iter().cloned());
             AskJob {
                 spec: ProcessSpec {
                     program: req.program.clone(),
@@ -395,6 +401,8 @@ pub fn ask_job(req: AskRequest) -> AskJob {
                 let at = args.len() - tail;
                 args.insert(at, "--ephemeral".to_string());
             }
+            let at = args.len() - tail;
+            args.splice(at..at, req.extra_args.iter().cloned());
             AskJob {
                 spec: ProcessSpec {
                     program: req.program.clone(),
@@ -1132,6 +1140,7 @@ command = 'C:\tools\secondo.exe'
             persist_session: false,
             resume: None,
             warnings: vec![],
+            extra_args: vec![],
         };
         let claude = ask_job(base.clone()).spec.args.join(" ");
         assert!(claude.contains("--json-schema {"));

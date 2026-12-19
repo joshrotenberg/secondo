@@ -52,8 +52,9 @@ these environment variables change its defaults:
 |---|---|---|
 | `SECONDO_CLAUDE_BIN`, `SECONDO_CODEX_BIN` | found on `PATH` | Path of the backend executable |
 | `SECONDO_STATE_DIR` | per platform, below | Job database and job logs |
-| `SECONDO_MAX_JOBS` | 4 | Running jobs allowed across every session |
-| `SECONDO_IDLE_TIMEOUT_SECONDS` | 300 | A job that prints nothing for this long is stopped |
+| `SECONDO_MAX_JOBS` | 4, or `max_jobs` in config | Running jobs allowed across every session |
+| `SECONDO_IDLE_TIMEOUT_SECONDS` | 300, or `idle_timeout_seconds` in config | A job that prints nothing for this long is stopped |
+| `SECONDO_CONFIG` | per platform, see Configuration | User config file |
 
 State lives in `$XDG_STATE_HOME/secondo` on Linux,
 `~/Library/Application Support/secondo` on macOS and `%LOCALAPPDATA%\secondo`
@@ -124,6 +125,42 @@ secondo never silently starts over.
 | `secondo_challenge` | Argues against a plan, a decision, files or a diff. Returns a verdict, findings and the assumptions tested. Works today |
 | `secondo_delegate` | Does a task in a temporary worktree and returns a diff. Comes in v0.1.x |
 | `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free. Work today |
+
+## Configuration
+
+Two optional TOML files hold defaults. The user file is `$SECONDO_CONFIG`, else
+`$XDG_CONFIG_HOME/secondo/config.toml` or `~/.config/secondo/config.toml`
+(`%APPDATA%\secondo\config.toml` on Windows). A repository can add
+`.secondo.toml` at its root. Both are read on every call. A call argument wins
+over the repository file, which wins over the user file.
+
+```toml
+default_backend = "codex"   # when a call names none
+wait_seconds = 120
+timeout_seconds = 1800
+
+[claude]                    # per backend, since model names differ
+model = "opus"
+[codex]
+model = "gpt-5.6-sol"
+effort = "high"
+
+[review]                    # per verb: ask, review, challenge
+native = true               # Codex's built-in reviewer
+max_findings = 20
+[review.codex]              # overrides [codex] for reviews
+effort = "xhigh"
+
+# User file only:
+max_jobs = 4
+idle_timeout_seconds = 300
+allow_extra_args = false    # accept `extra_args` on calls
+allow_full_access = false   # accept full access for delegate
+```
+
+A repository file cannot set the four user-only keys. Unknown keys and bad
+values are errors that name the file and key, returned by every paid call.
+`secondo doctor` lists the files it found and any problem.
 
 ## Documentation
 
