@@ -1823,3 +1823,35 @@ async fn delegate_take_applies_binary_files() {
     assert!(text.contains("GIT binary patch"), "{text}");
     server.close().await;
 }
+
+#[tokio::test]
+async fn delegate_from_a_subdirectory_runs_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    std::fs::create_dir_all(work.join("pkg")).unwrap();
+    std::fs::write(work.join("pkg").join("lib.txt"), "lib\n").unwrap();
+    git(&work, &["add", "pkg"]);
+    git(&work, &["commit", "-q", "-m", "pkg"]);
+    let codex =
+        format!("#version codex-cli 0.177.4\n#write fromsub.txt=from the package\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "work in the package", "workspace": work.join("pkg")}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(
+        envelope["result"]["changed_files"],
+        json!(["pkg/fromsub.txt"]),
+        "{envelope}"
+    );
+    // Writes stay allowed in the whole worktree.
+    let args = server.file("secondo-fake-codex.args").unwrap();
+    assert!(
+        args.contains("sandbox_workspace_write.writable_roots=["),
+        "{args}"
+    );
+    server.close().await;
+}
