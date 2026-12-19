@@ -158,10 +158,10 @@ fn handle(host: Host) -> Option<String> {
 /// an edit to an already changed file counts as new. `None` when `cwd` is
 /// not a git repository, has no changes, or git fails.
 fn tree_fingerprint(cwd: &std::path::Path) -> Option<String> {
-    let git = |args: &[&str]| {
+    let git = |dir: &std::path::Path, args: &[&str]| {
         std::process::Command::new("git")
             .args(args)
-            .current_dir(cwd)
+            .current_dir(dir)
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .output()
@@ -169,34 +169,37 @@ fn tree_fingerprint(cwd: &std::path::Path) -> Option<String> {
             .filter(|o| o.status.success())
             .map(|o| o.stdout)
     };
-    let status = git(&["status", "--porcelain=v1", "-z", "--untracked-files=normal"])?;
+    // Status paths are relative to the top level, whatever `cwd` is.
+    let top = git(cwd, &["rev-parse", "--show-toplevel"])?;
+    let top = std::path::PathBuf::from(String::from_utf8_lossy(&top).trim_end());
+    // Every untracked file, not just its directory, so edits inside a new
+    // directory change the fingerprint.
+    let status = git(
+        &top,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    )?;
     if status.is_empty() {
         return None;
     }
-    // Paths of entries that still exist; renames list the new path first.
-    let mut paths = Vec::new();
-    let mut entries = status.split(|b| *b == 0).filter(|e| e.len() > 3);
-    while let Some(entry) = entries.next() {
-        if entry[0] == b'R' || entry[0] == b'C' {
-            entries.next();
-        }
-        if entry[0] != b'D' && entry[1] != b'D' {
-            paths.push(String::from_utf8_lossy(&entry[3..]).into_owned());
-        }
-    }
-    let mut args = vec!["hash-object", "--"];
-    args.extend(paths.iter().map(String::as_str));
-    let hashes = if paths.is_empty() {
-        Vec::new()
-    } else {
-        git(&args).unwrap_or_default()
-    };
     // Only compared with the last value this binary stored, so the
     // standard hasher is enough; an upgrade costs at most one extra gate.
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     status.hash(&mut hasher);
-    hashes.hash(&mut hasher);
+    // Each changed path's contents; renames list the new path first. A path
+    // that cannot be read (removed, a directory, a submodule) adds only a
+    // marker, so it never hides edits to the others.
+    let mut entries = status.split(|b| *b == 0).filter(|e| e.len() > 3);
+    while let Some(entry) = entries.next() {
+        if entry[0] == b'R' || entry[0] == b'C' {
+            entries.next();
+        }
+        let path = top.join(String::from_utf8_lossy(&entry[3..]).as_ref());
+        match std::fs::read(&path) {
+            Ok(bytes) => bytes.hash(&mut hasher),
+            Err(_) => 0u8.hash(&mut hasher),
+        }
+    }
     Some(format!("{:016x}", hasher.finish()))
 }
 
