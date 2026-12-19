@@ -317,6 +317,13 @@ fn collect(
                     changes.removed_git_entries.join(", ")
                 ));
             }
+            if !changes.removed_symlinks.is_empty() {
+                envelope.warnings.push(format!(
+                    "removed symlinks the run made that point outside the worktree, which \
+                     secondo does not collect: {}",
+                    changes.removed_symlinks.join(", ")
+                ));
+            }
             let take = changes.branch.as_ref().map(|b| take_steps(start, b));
             json!({
                 "branch": changes.branch,

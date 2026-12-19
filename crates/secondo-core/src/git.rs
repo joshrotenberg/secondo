@@ -718,6 +718,9 @@ pub struct DelegateChanges {
     /// `.git` entries the run left below the worktree root, removed before
     /// collecting, relative to the worktree.
     pub removed_git_entries: Vec<String>,
+    /// Symlinks the run made or changed that point outside the worktree,
+    /// removed before collecting, relative to the worktree.
+    pub removed_symlinks: Vec<String>,
 }
 
 /// Remove every `.git` file or directory below `wt` except its own. A run
@@ -756,6 +759,79 @@ fn remove_nested_git(wt: &Path) -> Vec<String> {
     out
 }
 
+/// Whether symlink `link`, inside `wt`, points outside it. Judged from the
+/// link text alone, without following anything: an absolute target, or a
+/// relative one whose `..` steps climb above `wt`.
+fn points_outside(wt: &Path, link: &Path) -> bool {
+    let Ok(target) = std::fs::read_link(link) else {
+        return false;
+    };
+    if target.is_absolute() || target.has_root() {
+        return true;
+    }
+    let Some(parent) = link.parent().and_then(|p| p.strip_prefix(wt).ok()) else {
+        return true;
+    };
+    let mut depth = parent.components().count() as i64;
+    for part in target.components() {
+        match part {
+            std::path::Component::ParentDir => depth -= 1,
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::CurDir => {}
+            _ => return true,
+        }
+        if depth < 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Remove symlinks below `wt` that point outside it, unless the base commit
+/// already has the same link. Taking the result would otherwise create
+/// links into the caller's `.git`, home directory or elsewhere.
+fn remove_outside_symlinks(wt: &Path, root: &Path, base: &str) -> Vec<String> {
+    fn walk(dir: &Path, wt: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                if points_outside(wt, &path) {
+                    out.push(path);
+                }
+            } else if meta.is_dir() && !(dir == wt && entry.file_name() == ".git") {
+                walk(&path, wt, out);
+            }
+        }
+    }
+    let mut links = Vec::new();
+    walk(wt, wt, &mut links);
+    let mut removed = Vec::new();
+    for link in links {
+        let rel = link
+            .strip_prefix(wt)
+            .unwrap_or(&link)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let unchanged = std::fs::read_link(&link).ok().is_some_and(|target| {
+            git(root, &["ls-tree", base, "--", &rel], &[])
+                .is_ok_and(|line| line.starts_with("120000 "))
+                && git(root, &["cat-file", "blob", &format!("{base}:{rel}")], &[])
+                    .is_ok_and(|text| Path::new(&text) == target)
+        });
+        if !unchanged && std::fs::remove_file(&link).is_ok() {
+            removed.push(rel);
+        }
+    }
+    removed.sort();
+    removed
+}
+
 /// After a delegate run: commit everything left in the worktree, point
 /// `branch` at the result, and write the diff from `start.base` to
 /// `diff_path`. Commits the backend made itself are kept.
@@ -790,6 +866,7 @@ pub fn collect_delegate(
     let root = &start.repo_root;
     let fail = |what: &str, e: String| internal(format!("{what}: {e}"));
     let removed_git_entries = remove_nested_git(wt);
+    let removed_symlinks = remove_outside_symlinks(wt, root, &start.base);
     run_wt(&["add", "-A"], &[]).map_err(|e| fail("git add failed", e))?;
     let staged = run_wt(&["diff", "--cached", "--name-only"], &[])
         .map_err(|e| fail("git diff --cached failed", e))?;
@@ -832,6 +909,7 @@ pub fn collect_delegate(
         let _ = std::fs::write(diff_path, "");
         return Ok(DelegateChanges {
             removed_git_entries,
+            removed_symlinks,
             ..DelegateChanges::default()
         });
     }
@@ -847,6 +925,7 @@ pub fn collect_delegate(
         stat,
         diff_bytes,
         removed_git_entries,
+        removed_symlinks,
     })
 }
 
@@ -1077,6 +1156,31 @@ mod tests {
             !removed.iter().any(|r| r == "GIT_CONFIG_GLOBAL"),
             "{removed:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_removes_new_symlinks_that_point_outside() {
+        use std::os::unix::fs::symlink;
+        let repo = repo();
+        // The base already tracks one outside link; it stays.
+        symlink("/usr", repo.path().join("kept")).unwrap();
+        run(repo.path(), &["add", "kept"]);
+        run(repo.path(), &["commit", "-q", "-m", "link"]);
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        std::fs::create_dir_all(wt.join("sub")).unwrap();
+        symlink("/etc", wt.join("abs")).unwrap();
+        symlink("../../outside", wt.join("rel")).unwrap();
+        symlink("../../x", wt.join("sub").join("up")).unwrap();
+        symlink("a.txt", wt.join("inside")).unwrap();
+        symlink("../a.txt", wt.join("sub").join("parent")).unwrap();
+
+        let changes =
+            collect_delegate(&start, "secondo/j-links", "m", &job.join("diff.patch")).unwrap();
+        assert_eq!(changes.removed_symlinks, vec!["abs", "rel", "sub/up"]);
+        assert_eq!(changes.changed_files, vec!["inside", "sub/parent"]);
+        assert!(std::fs::symlink_metadata(wt.join("kept")).is_ok());
     }
 
     #[test]
