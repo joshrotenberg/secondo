@@ -43,6 +43,17 @@ running job with its ID. Keep working; when it finishes, a line such as
 appears in your context. Collect it with `secondo_job_result`. Pass
 `wait_seconds: 0` to start a job and go on at once.
 
+## Delegating
+
+`secondo_delegate` runs the other agent in a temporary git worktree with
+write access only there. Its work comes back on the branch
+`secondo/<job-id>` with a diff, the commands it ran (`commands`) and `take`,
+the commands to bring the change in; `branch` is null when nothing changed.
+Nothing is applied to the user's tree:
+read the diff, check it, and leave applying it to the user. Pass
+`worktree_copy` for ignored files the task needs, such as `.env`, and
+`from_job` to hand it a review whose findings to fix.
+
 ## Using the result
 
 - Findings are claims from another model, not facts. Check each one

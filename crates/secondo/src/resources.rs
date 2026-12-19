@@ -218,6 +218,19 @@ fn challenge_text(args: &HashMap<String, String>) -> Result<String, String> {
     Ok(text)
 }
 
+fn delegate_text(args: &HashMap<String, String>) -> Result<String, String> {
+    let task = required(args, "task")?;
+    let mut text = format!("Call the secondo_delegate tool with task: {task}");
+    if let Some(j) = arg(args, "from_job") {
+        text.push_str(&format!("\nand from_job: {j}"));
+    }
+    text.push_str(
+        "\nThe change comes back on a branch and as a diff; nothing is applied. Check the diff, \
+         say what changed and which commands ran, and leave applying it to the user.",
+    );
+    Ok(text)
+}
+
 fn prompt_result(text: Result<String, String>) -> Result<GetPromptResult, tower_mcp::Error> {
     text.map(GetPromptResult::user_message)
         .map_err(tower_mcp::Error::invalid_params)
@@ -250,6 +263,21 @@ pub fn prompts() -> Vec<Prompt> {
             .optional_arg("focus", "What to press on")
             .handler(
                 |args: HashMap<String, String>| async move { prompt_result(challenge_text(&args)) },
+            )
+            .build(),
+        PromptBuilder::new("secondo_delegate")
+            .title("Delegate a change")
+            .description(
+                "Ask the other coding agent to make a change in a temporary worktree; it comes \
+                 back as a branch and a diff.",
+            )
+            .required_arg("task", "What to change")
+            .optional_arg(
+                "from_job",
+                "A finished job whose result to hand over, such as a review",
+            )
+            .handler(
+                |args: HashMap<String, String>| async move { prompt_result(delegate_text(&args)) },
             )
             .build(),
     ]
