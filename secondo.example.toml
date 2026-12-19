@@ -1,0 +1,112 @@
+# secondo.example.toml: every secondo setting, with its default.
+#
+# Copy it to the user config file and keep only what you change:
+#   macOS and Linux: ~/.config/secondo/config.toml ($XDG_CONFIG_HOME if set)
+#   Windows: %APPDATA%\secondo\config.toml
+# A repository can also have .secondo.toml at its root, except for the keys
+# marked "user file only": a cloned repository is not trusted to raise
+# limits, unlock flags or start paid reviews.
+#
+# Both files are read on every call, so changes apply without a restart.
+# A call argument wins over the repository file, which wins over the user
+# file, which wins over the defaults. The agent can show and change these
+# settings with the secondo_config tool.
+#
+# Lines starting with "# " followed by a key are settings with no default;
+# remove the "# " to use them. Model, effort and profile are passed to the
+# CLI as given, with no list of allowed values.
+
+# Backend when a call names none: "claude" or "codex".
+# Default: the provider that is not the host (Codex from Claude Code, Claude
+# Code from Codex), or the host's own if the other is not installed. The same
+# provider is a supported setup: the backend is a new process without the
+# session's context.
+# default_backend = "claude"
+
+# How long a call holds before returning a running job (0 to 600).
+wait_seconds = 120
+
+# Hard limit on a job, in seconds.
+timeout_seconds = 1800
+
+# User file only: jobs at once, across every secondo server on the machine.
+# SECONDO_MAX_JOBS overrides it.
+max_jobs = 4
+
+# User file only: stop a job after this many seconds with no output.
+# SECONDO_IDLE_TIMEOUT_SECONDS overrides it.
+idle_timeout_seconds = 300
+
+# User file only: accept `extra_args` on calls (extra CLI arguments, appended
+# as given).
+allow_extra_args = false
+
+# User file only: accept `sandbox = "full"` on secondo_delegate (no sandbox).
+allow_full_access = false
+
+# Defaults for each backend, since model names differ. Default: the CLI's own
+# config decides.
+[claude]
+# model = "opus"
+# effort = "high"
+# profile = "work"     # Codex only; ignored for Claude Code
+
+[codex]
+# model = "gpt-5.6-sol"
+# effort = "high"
+# profile = "work"     # a profile from Codex's config.toml
+
+# Defaults for one tool. The same keys work in each tool's table (ask,
+# review, challenge, delegate); each falls back to the top-level settings.
+[ask]
+# backend = "codex"
+# wait_seconds = 60
+# timeout_seconds = 600
+# [ask.claude]         # overrides [claude] for this tool
+# model = "sonnet"
+# [ask.codex]          # overrides [codex] for this tool
+# effort = "medium"
+
+[review]
+# backend = "claude"
+# wait_seconds = 300
+# timeout_seconds = 1800
+# max_findings = 20    # review and challenge: keep at most this many findings; default no limit
+native = false         # review only: Codex's built-in reviewer (codex exec review)
+# [review.claude]
+# model = "opus"
+# [review.codex]
+# effort = "xhigh"
+
+[challenge]
+# backend = "claude"
+# wait_seconds = 300
+# timeout_seconds = 1800
+# max_findings = 10
+# [challenge.claude]
+# effort = "high"
+# [challenge.codex]
+# model = "gpt-5.6-sol"
+
+[delegate]
+# backend = "codex"
+# wait_seconds = 600
+# timeout_seconds = 3600
+# [delegate.claude]
+# model = "opus"
+# [delegate.codex]
+# profile = "work"
+
+[hooks]
+# Session hook: records sessions and lists running jobs after compaction or
+# a resume.
+session = true
+# Inbox hook: one line in the agent's context when a background job finishes.
+inbox = true
+# User file only: the stop review gate (Claude Code). When a turn ends with
+# uncommitted changes, true (or "block") blocks the stop once and asks for
+# secondo_review; "note" suggests a review on the next prompt instead; false
+# (or "off") turns it off. Each gate can start a paid review.
+stop_review = false
+# User file only: the least time between two gates in one session.
+stop_review_interval_seconds = 600

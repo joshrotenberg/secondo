@@ -508,6 +508,194 @@ pub fn load(user: Option<&Path>, workspace: Option<&Path>) -> Result<Config, Err
 mod tests {
     use super::*;
 
+    const SAMPLE: &str = include_str!("../../../secondo.example.toml");
+
+    /// The sample with every commented-out setting and table header turned
+    /// on: lines of the form `# key = ...` or `# [table]`.
+    fn sample_with_everything() -> String {
+        SAMPLE
+            .lines()
+            .map(|line| {
+                let rest = line.strip_prefix("# ").unwrap_or("");
+                let key = rest.split(" = ").next().unwrap_or("");
+                let is_key = rest.contains(" = ")
+                    && !key.is_empty()
+                    && key.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+                let is_table = rest.starts_with('[')
+                    && rest
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|t| t.ends_with(']'));
+                if is_key || is_table { rest } else { line }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn backend_full(b: &Option<BackendDefaults>, name: &str) {
+        let BackendDefaults {
+            model,
+            effort,
+            profile,
+        } = b.clone().unwrap_or_else(|| panic!("[{name}] missing"));
+        assert!(
+            model.is_some() && effort.is_some() && profile.is_some(),
+            "[{name}] lacks a key"
+        );
+    }
+
+    #[test]
+    fn the_sample_config_holds_every_key_with_its_default() {
+        // As shipped, it sets only defaults.
+        let shipped: File = toml::from_str(SAMPLE).unwrap();
+        let shipped = Config {
+            file: shipped,
+            ..Default::default()
+        };
+        let defaults = Config::default();
+        for verb in [Verb::Ask, Verb::Review, Verb::Challenge, Verb::Delegate] {
+            assert_eq!(shipped.backend(verb), defaults.backend(verb));
+            assert_eq!(
+                shipped.wait_seconds(verb),
+                Some(crate::serve::DEFAULT_WAIT_SECONDS)
+            );
+            assert_eq!(
+                shipped.timeout_seconds(verb),
+                Some(crate::serve::DEFAULT_TIMEOUT_SECONDS)
+            );
+            assert_eq!(shipped.max_findings(verb), defaults.max_findings(verb));
+            for b in [BackendKind::Claude, BackendKind::Codex] {
+                assert_eq!(
+                    shipped.backend_defaults(verb, b),
+                    defaults.backend_defaults(verb, b)
+                );
+            }
+        }
+        let sup = secondo_core::SupervisorConfig::new(PathBuf::new());
+        assert_eq!(shipped.max_jobs(), Some(sup.max_jobs));
+        assert_eq!(
+            shipped.idle_timeout_seconds(),
+            Some(sup.idle_timeout.as_secs())
+        );
+        assert_eq!(shipped.native(), defaults.native());
+        assert_eq!(shipped.allow_extra_args(), defaults.allow_extra_args());
+        assert_eq!(shipped.allow_full_access(), defaults.allow_full_access());
+        assert_eq!(shipped.session_hook(), defaults.session_hook());
+        assert_eq!(shipped.inbox_hook(), defaults.inbox_hook());
+        assert_eq!(shipped.stop_review(), defaults.stop_review());
+        assert_eq!(
+            shipped.stop_review_interval_seconds(),
+            defaults.stop_review_interval_seconds()
+        );
+
+        // With the examples turned on, every key of every table is set. The
+        // destructuring has no `..`, so a new field fails to compile here
+        // until the sample shows it.
+        let full: File = toml::from_str(&sample_with_everything()).unwrap();
+        let File {
+            default_backend,
+            wait_seconds,
+            timeout_seconds,
+            max_jobs,
+            idle_timeout_seconds,
+            allow_extra_args,
+            allow_full_access,
+            claude,
+            codex,
+            ask,
+            review,
+            challenge,
+            delegate,
+            hooks,
+        } = full;
+        assert!(default_backend.is_some() && wait_seconds.is_some() && timeout_seconds.is_some());
+        assert!(max_jobs.is_some() && idle_timeout_seconds.is_some());
+        assert!(allow_extra_args.is_some() && allow_full_access.is_some());
+        backend_full(&claude, "claude");
+        backend_full(&codex, "codex");
+        for (name, verb) in [
+            ("ask", ask),
+            ("review", review),
+            ("challenge", challenge),
+            ("delegate", delegate),
+        ] {
+            let VerbDefaults {
+                backend,
+                wait_seconds,
+                timeout_seconds,
+                max_findings,
+                native,
+                claude,
+                codex,
+            } = verb.unwrap_or_else(|| panic!("[{name}] missing"));
+            assert!(
+                backend.is_some() && wait_seconds.is_some() && timeout_seconds.is_some(),
+                "[{name}]"
+            );
+            if name == "review" || name == "challenge" {
+                assert!(max_findings.is_some(), "[{name}] max_findings");
+            }
+            if name == "review" {
+                assert!(native.is_some(), "[review] native");
+            }
+            assert!(
+                claude.is_some() && codex.is_some(),
+                "[{name}.claude] and [{name}.codex]"
+            );
+        }
+        let HooksConfig {
+            session,
+            inbox,
+            stop_review,
+            stop_review_interval_seconds,
+        } = hooks.unwrap();
+        assert!(
+            session.is_some()
+                && inbox.is_some()
+                && stop_review.is_some()
+                && stop_review_interval_seconds.is_some()
+        );
+
+        // A key is marked "User file only" in the comment above it exactly
+        // when it is in USER_ONLY, examples included.
+        let full = sample_with_everything();
+        let mut table = String::new();
+        let mut comment: Vec<&str> = Vec::new();
+        let mut seen = Vec::new();
+        for line in full.lines() {
+            let line = line.trim_end();
+            if line.starts_with('#') {
+                comment.push(line);
+                continue;
+            }
+            if let Some(header) = line.strip_prefix('[') {
+                table = header.split(']').next().unwrap().to_string();
+            } else if let Some((key, _)) = line.split_once(" = ") {
+                let dotted = if table.is_empty() {
+                    key.to_string()
+                } else {
+                    format!("{table}.{key}")
+                };
+                let marked = comment.iter().any(|l| l.contains("User file only"));
+                let user_only = USER_ONLY.contains(&dotted.as_str());
+                assert_eq!(
+                    marked, user_only,
+                    "{dotted}: marked {marked}, user-only {user_only}"
+                );
+                seen.push(dotted);
+            }
+            comment.clear();
+        }
+        for key in USER_ONLY {
+            assert!(seen.iter().any(|k| k == key), "{key} not in the sample");
+        }
+        assert!(
+            problems_in(SAMPLE, false).is_empty(),
+            "{:?}",
+            problems_in(SAMPLE, false)
+        );
+    }
+
     #[test]
     fn stop_review_takes_a_flag_or_a_mode() {
         let mode = |text: &str| {

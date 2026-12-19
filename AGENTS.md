@@ -77,6 +77,7 @@ Never break these:
 - One subject per PR. Unrelated fixes get their own issue or PR.
 - Conventional Commits for commit subjects and PR titles. Breaking changes use `!` or a `BREAKING CHANGE:` footer.
 - Never change the git author or committer. No `Co-Authored-By` or other author trailers, and no AI attribution lines in commits, PRs or issues.
+- A new or changed config setting updates `secondo.example.toml`; a test checks it against the config types.
 - Never force-push `main` or a branch someone else is working on.
 - Commits, PRs, issues and docs: plain factual sentences, no em dashes, no marketing tone.
 <!-- workflow:end -->

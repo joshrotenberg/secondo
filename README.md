@@ -273,6 +273,9 @@ restart, `max_jobs` and `idle_timeout_seconds` included. The agent can show and
 change settings with `secondo_config`. A call argument wins
 over the repository file, which wins over the user file.
 
+[secondo.example.toml](secondo.example.toml) lists every setting with its
+default and marks the user-only ones. A short example:
+
 ```toml
 default_backend = "codex"   # when a call names none
 wait_seconds = 120
