@@ -243,6 +243,9 @@ pub enum ErrorCode {
     RecursionRefused,
     /// An argument is invalid.
     InvalidArgument,
+    /// Secondo's own setup is broken (state directory, config), so no call
+    /// can succeed until it is fixed; `secondo doctor` names the problem.
+    SetupError,
     /// Secondo itself failed: the state database, a file, a spawn.
     Internal,
 }

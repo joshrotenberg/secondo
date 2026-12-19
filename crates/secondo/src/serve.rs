@@ -99,9 +99,10 @@ impl App {
     }
 
     pub(crate) fn supervisor(&self) -> Result<&Arc<Supervisor>, ErrorInfo> {
-        self.supervisor
-            .as_ref()
-            .map_err(|e| ErrorInfo::new(ErrorCode::Internal, e.clone()))
+        self.supervisor.as_ref().map_err(|e| {
+            ErrorInfo::new(ErrorCode::SetupError, e.clone())
+                .next_step(NextStep::tool("secondo_backends", serde_json::json!({})))
+        })
     }
 }
 
@@ -1000,6 +1001,26 @@ mod tests {
         let v = result.structured_content.unwrap();
         assert_eq!(v["error"]["code"], "backend_missing");
         assert_eq!(v["error"]["next_step"]["tool"], "secondo_backends");
+    }
+
+    #[tokio::test]
+    async fn a_broken_state_dir_is_a_setup_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        app.supervisor = Err("SECONDO_STATE_DIR must be an absolute path, not rel".into());
+        let mut client = TestClient::from_router(router(Arc::new(app)));
+        client.initialize().await;
+        let result = client
+            .call_tool(
+                "secondo_ask",
+                json!({"question": "why?", "backend": "claude"}),
+            )
+            .await;
+        assert!(result.is_error);
+        let v = result.structured_content.unwrap();
+        assert_eq!(v["error"]["code"], "setup_error", "{v}");
+        assert_eq!(v["error"]["retryable"], false, "{v}");
+        assert_eq!(v["error"]["next_step"]["tool"], "secondo_backends", "{v}");
     }
 
     #[tokio::test]
