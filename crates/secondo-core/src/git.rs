@@ -858,7 +858,17 @@ fn redirectable(
     link: &str,
     target: &str,
     links: &std::collections::HashMap<String, Vec<String>>,
+    root: &str,
 ) -> Option<Vec<String>> {
+    // An absolute target into the repository is walked from its root.
+    let inside = |t: &str| -> Option<String> {
+        let rest = t.strip_prefix(root)?;
+        (rest.is_empty() || rest.starts_with('/')).then(|| rest.trim_start_matches('/').to_string())
+    };
+    let (link, target) = match inside(target) {
+        Some(rest) => ("", rest),
+        None => (link, target.to_string()),
+    };
     type State = (Vec<String>, std::collections::VecDeque<String>, usize);
     let mut parts: Vec<String> = link.split('/').map(str::to_string).collect();
     parts.pop();
@@ -890,11 +900,20 @@ fn redirectable(
                             return None;
                         }
                         {
-                            for t in next.iter().filter(|t| !t.starts_with('/')) {
+                            for t in next.iter() {
+                                let mut parts = parts.clone();
+                                let t = if let Some(rest) = inside(t) {
+                                    parts.clear();
+                                    rest
+                                } else if t.starts_with('/') {
+                                    continue;
+                                } else {
+                                    t.clone()
+                                };
                                 let mut q: std::collections::VecDeque<String> =
                                     t.split('/').map(str::to_string).collect();
                                 q.extend(queue.iter().cloned());
-                                stack.push((parts.clone(), q, hops + 1));
+                                stack.push((parts, q, hops + 1));
                             }
                         }
                         break;
@@ -924,9 +943,11 @@ type RunRaw<'a> = &'a dyn Fn(&[&str], Option<&[u8]>) -> Result<Vec<u8>, String>;
 /// the base or the caller's tree has any entry (the caller's ignored links
 /// may pass through it), or at a path that resolving a base link visits,
 /// following chains of base links, and the name must be ASCII. A base link
-/// the run replaced with a directory is restored. What remains open is an
-/// ignored link in the caller's tree that passes through a path that exists
-/// nowhere.
+/// the run replaced with a directory is restored, with any path under it
+/// that differs only in case. What remains open is a link in the caller's
+/// tree that is not in the base (an ignored link, or a tracked one when the
+/// job's base is older than HEAD or leaves out uncommitted work) passing
+/// through a path that exists nowhere.
 /// Read from the index, not the filesystem, so a link the run made hard to
 /// delete, or a placeholder file standing in for a link where
 /// `core.symlinks` is off, is judged as git will commit it. A path or
@@ -963,26 +984,41 @@ fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<Vec<Uns
         let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
             continue;
         };
-        let path = String::from_utf8_lossy(&entry[tab + 1..]).to_lowercase();
+        let path = String::from_utf8_lossy(&entry[tab + 1..]).into_owned();
         if entry.starts_with(b"120000 ") {
-            index_links.insert(path.clone());
+            index_links.insert(path.to_lowercase());
         }
         index_paths.push(path);
     }
     // A base link the run turned into a directory changes where every link
     // through it resolves (`d -> e/../..` with `e -> a/b`), so the whole
     // path goes back to its base version.
-    let mut flagged: Vec<UnsafeLink> = gone_links
-        .into_iter()
-        .filter(|gone| {
-            let prefix = format!("{}/", gone.to_lowercase());
-            index_paths.iter().any(|p| p.starts_with(&prefix))
-        })
-        .map(|path| UnsafeLink {
-            path,
+    // Paths under it that differ only in case are unstaged too, since a
+    // case-insensitive checkout would make the same directory.
+    let mut flagged = Vec::new();
+    for gone in gone_links {
+        let lower = gone.to_lowercase();
+        let prefix = format!("{lower}/");
+        let under: Vec<&String> = index_paths
+            .iter()
+            .filter(|p| p.to_lowercase().starts_with(&prefix))
+            .collect();
+        if under.is_empty() {
+            continue;
+        }
+        for p in under {
+            if !p.starts_with(&format!("{gone}/")) {
+                flagged.push(UnsafeLink {
+                    path: p.clone(),
+                    in_base: false,
+                });
+            }
+        }
+        flagged.push(UnsafeLink {
+            path: gone,
             in_base: true,
-        })
-        .collect();
+        });
+    }
     if candidates.is_empty() {
         return Ok(flagged);
     }
@@ -1038,8 +1074,12 @@ fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<Vec<Uns
     }
     let mut sensitive = std::collections::HashSet::new();
     let mut complete = true;
+    let root = std::fs::canonicalize(caller)
+        .unwrap_or_else(|_| caller.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
     for (path, target) in &targets {
-        match redirectable(path, target, &links) {
+        match redirectable(path, target, &links, &root) {
             Some(paths) => sensitive.extend(paths),
             None => complete = false,
         }
@@ -2048,7 +2088,7 @@ mod tests {
 
     #[test]
     fn redirectable_paths_are_the_ones_resolving_a_link_visits() {
-        let r = |link, target, links| super::redirectable(link, target, links).unwrap();
+        let r = |link, target, links| super::redirectable(link, target, links, "/repo").unwrap();
         let none = std::collections::HashMap::new();
         assert_eq!(r("d", "a/b/../..", &none), vec!["a", "a/b"]);
         assert_eq!(r("s/d", "A/../c", &none), vec!["s/a", "s/c"]);
@@ -2065,7 +2105,14 @@ mod tests {
         ]);
         assert_eq!(r("d", "e/..", &links), vec!["e", "g"]);
         // A walk too long to finish is reported, not cut short.
-        assert!(super::redirectable("d", "loop/..", &links).is_none());
+        assert!(super::redirectable("d", "loop/..", &links, "/repo").is_none());
+        // An absolute target into the repository is walked from its root.
+        assert_eq!(r("s/d", "/repo/Y/kept", &none), vec!["y", "y/kept"]);
+        assert!(
+            r("d", "/usr/bin", &none)
+                .iter()
+                .all(|p| !p.starts_with('y'))
+        );
         // Both of two links that differ only in case are followed.
         let mut both = r("d", "c", &links);
         both.sort();
@@ -2089,12 +2136,29 @@ mod tests {
         std::fs::create_dir_all(wt.join("e")).unwrap();
         std::fs::write(wt.join("e/file"), "x\n").unwrap();
         symlink(".", wt.join("e/x")).unwrap();
+        // A path that differs only in case goes too: a case-insensitive
+        // checkout would make it the same directory.
+        std::fs::write(wt.join("e/upper"), "u\n").unwrap();
+        let blob = git(&wt, &["hash-object", "-w", "e/upper"], &[]).unwrap();
+        let entry = format!("100644,{},E/upper", blob.trim());
+        run(&wt, &["update-index", "--add", "--cacheinfo", &entry]);
         std::fs::write(wt.join("kept.txt"), "k\n").unwrap();
 
         let changes =
             collect_delegate(&start, "secondo/j-dir", "m", &job.join("diff.patch")).unwrap();
-        assert_eq!(changes.removed_symlinks, vec!["e"]);
+        // On a case-sensitive filesystem `add -A` drops E/upper itself.
+        assert!(changes.removed_symlinks.contains(&"e".to_string()));
         assert_eq!(changes.changed_files, vec!["kept.txt"]);
+        let tree = git(
+            repo.path(),
+            &["ls-tree", "-r", "--name-only", "secondo/j-dir"],
+            &[],
+        )
+        .unwrap();
+        assert!(
+            !tree.lines().any(|l| l.to_lowercase().starts_with("e/")),
+            "{tree}"
+        );
     }
 
     #[test]
