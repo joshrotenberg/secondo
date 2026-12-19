@@ -311,9 +311,7 @@ impl Supervisor {
                 // Never trust the worktree's own `.git` file to say where its
                 // repository is: the backend could write it.
                 match record {
-                    Ok(Some(record)) => {
-                        crate::git::remove_worktree(Path::new(&record.info.workspace), &path)
-                    }
+                    Ok(Some(record)) => crate::git::remove_worktree(&repository(&record), &path),
                     _ => {
                         let _ = std::fs::remove_dir_all(&path);
                     }
@@ -329,9 +327,18 @@ impl Supervisor {
             let result = record.envelope.as_ref().and_then(|e| e.result.as_ref());
             let branch = result.and_then(|r| r["branch"].as_str());
             let commit = result.and_then(|r| r["commit"].as_str());
+            let workspace = Path::new(&record.info.workspace);
             let outcome = match (branch, commit) {
                 (Some(branch), Some(commit)) => {
-                    crate::git::prune_branch(Path::new(&record.info.workspace), branch, commit)
+                    let repo = repository(&record);
+                    match crate::git::prune_branch(&repo, branch, commit) {
+                        // Git may refuse the git directory itself (a bare
+                        // repository with safe.bareRepository=explicit).
+                        crate::git::BranchPrune::Unavailable if repo != workspace => {
+                            crate::git::prune_branch(workspace, branch, commit)
+                        }
+                        outcome => outcome,
+                    }
                 }
                 // No branch was made, or the job predates `commit`.
                 _ => crate::git::BranchPrune::Missing,
@@ -1022,6 +1029,20 @@ fn rfc3339_now() -> String {
 
 fn duration_ms(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1)
+}
+
+/// Where to run git for a delegate job's cleanup: the repository's git
+/// directory as the result recorded it, since a job started from a linked
+/// worktree outlives that worktree; else the workspace.
+fn repository(record: &JobRecord) -> PathBuf {
+    record
+        .envelope
+        .as_ref()
+        .and_then(|e| e.result.as_ref())
+        .and_then(|r| r["repository"].as_str())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| PathBuf::from(&record.info.workspace))
 }
 
 #[cfg(test)]
