@@ -1443,7 +1443,10 @@ pub fn copy_ignored(start: &DelegateStart, paths: &[PathBuf]) -> (Vec<PathBuf>, 
 /// the ignore rule for `SRC/` does not cover, so it would be committed.
 fn safe_destination(worktree: &Path, rel: &Path) -> Result<(), String> {
     let mut at = worktree.to_path_buf();
-    let parts: Vec<_> = rel.components().collect();
+    let parts: Vec<_> = rel
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
     for (i, part) in parts.iter().enumerate() {
         let parent = at.clone();
         at.push(part);
@@ -1637,6 +1640,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("src")).unwrap();
         assert!(super::safe_destination(dir.path(), Path::new("src/secret.env")).is_ok());
+        assert!(super::safe_destination(dir.path(), Path::new("./src/secret.env")).is_ok());
         let found = super::safe_destination(dir.path(), Path::new("SRC/secret.env"));
         if dir.path().join("SRC").exists() {
             // A case-insensitive filesystem finds `src` for `SRC`.
