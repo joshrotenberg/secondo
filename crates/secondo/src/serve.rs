@@ -111,7 +111,7 @@ impl App {
 pub struct BackendsOutput {
     /// One entry per backend secondo knows, installed or not.
     pub backends: Vec<Probe>,
-    /// State directory and host plugin checks, as `secondo doctor` prints.
+    /// Config file, state directory and host plugin checks, as `secondo doctor` prints.
     pub setup: Setup,
 }
 
@@ -233,7 +233,8 @@ pub fn router(app: Arc<App>) -> McpRouter {
             .description(
                 "Free. Lists the agent CLIs secondo can use (Claude Code, Codex): whether each \
                  is installed, its path and version, and its sign-in state. Also reports the \
-                 state directory and the host plugins (Codex hook trust, tool timeout). Runs \
+                 config files, the state directory and the host plugins (Codex hook trust, tool \
+                 timeout). Runs \
                  only each CLI's --version and status command, never a model. Call this first.",
             )
             .read_only_safe()
