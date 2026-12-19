@@ -179,7 +179,12 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         }
     };
 
+    let protect = match write {
+        Write::Workspace => secondo_core::git::protected_git_paths(&start.worktree),
+        _ => Vec::new(),
+    };
     let job = ask_job(AskRequest {
+        protect,
         backend,
         program,
         workspace: start.worktree.clone(),
