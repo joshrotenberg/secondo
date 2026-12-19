@@ -130,10 +130,19 @@ pub type Unknown = std::collections::BTreeMap<String, serde_json::Value>;
 /// Refuse unknown arguments, named with `prefix` (such as `subject.`), and
 /// add `hint` to the message.
 pub(crate) fn refuse_unknown(unknown: &Unknown, prefix: &str, hint: &str) -> Result<(), ErrorInfo> {
-    if unknown.is_empty() {
+    refuse_unknown_names(unknown_names(unknown, prefix), hint)
+}
+
+/// The names of unknown arguments, each with `prefix`.
+pub(crate) fn unknown_names(unknown: &Unknown, prefix: &str) -> Vec<String> {
+    unknown.keys().map(|k| format!("`{prefix}{k}`")).collect()
+}
+
+/// Refuse the named unknown arguments, if any, adding `hint`.
+pub(crate) fn refuse_unknown_names(names: Vec<String>, hint: &str) -> Result<(), ErrorInfo> {
+    if names.is_empty() {
         return Ok(());
     }
-    let names: Vec<String> = unknown.keys().map(|k| format!("`{prefix}{k}`")).collect();
     let plural = if names.len() == 1 { "" } else { "s" };
     Err(ErrorInfo::new(
         ErrorCode::InvalidArgument,
@@ -1141,6 +1150,47 @@ mod tests {
         let (code, message) = code_and_message(result.structured_content.unwrap());
         assert_eq!(code, "invalid_argument");
         assert!(message.contains("`subject.kind`"), "{message}");
+
+        // Both levels are named together.
+        let result = client
+            .call_tool(
+                "secondo_challenge",
+                json!({"subject": {"kind": "x", "text": "t"}, "zz": 1, "backend": "claude"}),
+            )
+            .await;
+        let (_, message) = code_and_message(result.structured_content.unwrap());
+        assert!(
+            message.contains("`zz`") && message.contains("`subject.kind`"),
+            "{message}"
+        );
+
+        // A subject field with no subject at all still gets the hint.
+        for args in [
+            json!({"text": "plan"}),
+            json!({"text": "plan", "subject": null}),
+        ] {
+            let result = client.call_tool("secondo_challenge", args.clone()).await;
+            assert!(result.is_error, "{args}");
+            let (code, message) = code_and_message(result.structured_content.unwrap());
+            assert_eq!(code, "invalid_argument", "{args}: {message}");
+            assert!(message.contains("inside `subject`"), "{args}: {message}");
+        }
+        let result = client.call_tool("secondo_challenge", json!({})).await;
+        let (code, message) = code_and_message(result.structured_content.unwrap());
+        assert_eq!(code, "invalid_argument");
+        assert!(message.contains("`subject` is required"), "{message}");
+        let tools = client.list_tools().await;
+        let challenge = tools
+            .iter()
+            .find(|t| t["name"] == "secondo_challenge")
+            .unwrap();
+        assert!(
+            challenge["inputSchema"]["required"]
+                .as_array()
+                .is_some_and(|r| r.iter().any(|v| v == "subject")),
+            "subject stays required in the schema: {}",
+            challenge["inputSchema"]
+        );
 
         for (tool, args) in [
             (
