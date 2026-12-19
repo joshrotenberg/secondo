@@ -1,3 +1,279 @@
-//! Host hook event types, delivery rules, and gate and plan-review logic.
+//! Host hook events and what the Session and Inbox hooks say.
 //!
-//! Empty in the scaffold.
+//! Pure functions: the `secondo hook` command reads the event, does one
+//! database transaction and prints what these functions return.
+
+use secondo_core::{Envelope, JobInfo, JobState};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+/// Hook output is cut at this many bytes.
+pub const MAX_OUTPUT_BYTES: usize = 8 * 1024;
+
+/// At most this many finished jobs are announced per event.
+pub const MAX_LINES: usize = 5;
+
+/// The host that ran the hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Host {
+    /// Claude Code.
+    Claude,
+    /// Codex.
+    Codex,
+}
+
+impl Host {
+    /// Parse `claude` or `codex`.
+    pub fn parse(s: &str) -> Option<Host> {
+        match s {
+            "claude" => Some(Host::Claude),
+            "codex" => Some(Host::Codex),
+            _ => None,
+        }
+    }
+
+    /// The name stored in the database.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Host::Claude => "claude",
+            Host::Codex => "codex",
+        }
+    }
+}
+
+/// The fields of a hook event that secondo reads. Both hosts send these
+/// names; unknown fields are ignored.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Event {
+    /// `SessionStart`, `UserPromptSubmit` and so on.
+    #[serde(default)]
+    pub hook_event_name: String,
+    /// The host's session ID.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// The host's transcript file.
+    #[serde(default)]
+    pub transcript_path: Option<String>,
+    /// The session's working directory.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// `SessionStart`: `startup`, `resume`, `clear` or `compact`.
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+/// What a hook event is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Session hook, start.
+    SessionStart,
+    /// Session hook, end.
+    SessionEnd,
+    /// Inbox hook.
+    Inbox,
+    /// Not an event secondo handles.
+    Other,
+}
+
+impl Event {
+    /// Parse event JSON. Anything unreadable is `None`.
+    pub fn parse(text: &str) -> Option<Event> {
+        serde_json::from_str(text).ok()
+    }
+
+    /// Which hook handles this event.
+    pub fn kind(&self) -> Kind {
+        match self.hook_event_name.as_str() {
+            "SessionStart" => Kind::SessionStart,
+            "SessionEnd" => Kind::SessionEnd,
+            "UserPromptSubmit" | "PostToolUse" => Kind::Inbox,
+            _ => Kind::Other,
+        }
+    }
+
+    /// A start after compaction or a resume, when the agent has lost track
+    /// of running jobs.
+    pub fn reannounces(&self) -> bool {
+        matches!(self.source.as_deref(), Some("compact" | "resume"))
+    }
+}
+
+fn state_word(state: JobState) -> &'static str {
+    match state {
+        JobState::Running => "running",
+        JobState::Completed => "completed",
+        JobState::Failed => "failed",
+        JobState::TimedOut => "timed out",
+        JobState::Cancelled => "cancelled",
+    }
+}
+
+/// One line for a finished job.
+pub fn finished_line(info: &JobInfo, envelope: Option<&Envelope>) -> String {
+    let mut detail = String::new();
+    if let Some(n) = envelope
+        .and_then(|e| e.result.as_ref())
+        .and_then(|r| r.get("findings"))
+        .and_then(Value::as_array)
+        .map(Vec::len)
+    {
+        detail = format!(": {n} finding{}", if n == 1 { "" } else { "s" });
+    } else if let Some(err) = envelope.and_then(|e| e.error.as_ref()) {
+        let mut m: String = err.message.lines().next().unwrap_or("").to_string();
+        if m.len() > 120 {
+            let mut cut = 117;
+            while !m.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            m.truncate(cut);
+            m.push_str("...");
+        }
+        detail = format!(": {m}");
+    }
+    format!(
+        "[secondo] {} {} on {} {}{} (secondo_job_result {})",
+        info.id,
+        info.kind,
+        info.backend,
+        state_word(info.state),
+        detail,
+        info.id
+    )
+}
+
+/// One line for a job still running.
+pub fn running_line(info: &JobInfo) -> String {
+    format!(
+        "[secondo] {} {} on {} is running (secondo_job_result {})",
+        info.id, info.kind, info.backend, info.id
+    )
+}
+
+/// The line that says more jobs are waiting.
+pub fn more_line(n: usize) -> String {
+    format!(
+        "[secondo] {n} more finished job{} (secondo_job_status)",
+        if n == 1 { "" } else { "s" }
+    )
+}
+
+/// The JSON a hook prints to add `lines` to the agent's context, or `None`
+/// when there is nothing to say. The text is cut to fit
+/// [`MAX_OUTPUT_BYTES`].
+pub fn output(event_name: &str, lines: &[String]) -> Option<String> {
+    if lines.is_empty() {
+        return None;
+    }
+    let mut text = String::new();
+    for line in lines {
+        // Leave room for the JSON around the text.
+        if text.len() + line.len() + 1 > MAX_OUTPUT_BYTES - 512 {
+            break;
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    let out = json!({
+        "hookSpecificOutput": {
+            "hookEventName": event_name,
+            "additionalContext": text.trim_end(),
+        }
+    });
+    Some(out.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use secondo_core::{ErrorCode, ErrorInfo, Resolved};
+
+    fn info(state: JobState, kind: &str) -> JobInfo {
+        JobInfo {
+            id: "j-7k2q".into(),
+            kind: kind.into(),
+            state,
+            backend: "codex".into(),
+            workspace: "/w".into(),
+            resolved: Resolved::default(),
+            session: None,
+            created_at: "2026-12-19T00:00:00Z".into(),
+            duration_ms: None,
+        }
+    }
+
+    fn envelope(result: Option<Value>, error: Option<ErrorInfo>) -> Envelope {
+        Envelope {
+            ok: error.is_none(),
+            job: None,
+            result,
+            raw: None,
+            usage: None,
+            warnings: vec![],
+            error,
+            next_step: None,
+        }
+    }
+
+    #[test]
+    fn parses_a_recorded_claude_code_event() {
+        let text = include_str!("../fixtures/claude-2.1.353-session-start.json");
+        let e = Event::parse(text).unwrap();
+        assert_eq!(e.kind(), Kind::SessionStart);
+        assert_eq!(
+            e.session_id.as_deref(),
+            Some("f0020602-9252-4fb7-9c1c-ab44170e2191")
+        );
+        assert_eq!(e.cwd.as_deref(), Some("/home/user/project"));
+        assert!(!e.reannounces());
+        let text = include_str!("../fixtures/claude-2.1.353-user-prompt-submit.json");
+        assert_eq!(Event::parse(text).unwrap().kind(), Kind::Inbox);
+        assert!(Event::parse("not json").is_none());
+    }
+
+    #[test]
+    fn lines_name_the_job_and_the_call() {
+        let e = envelope(Some(json!({"findings": [{}, {}]})), None);
+        assert_eq!(
+            finished_line(&info(JobState::Completed, "review"), Some(&e)),
+            "[secondo] j-7k2q review on codex completed: 2 findings (secondo_job_result j-7k2q)"
+        );
+        let e = envelope(Some(json!({"answer": "x"})), None);
+        assert_eq!(
+            finished_line(&info(JobState::Completed, "ask"), Some(&e)),
+            "[secondo] j-7k2q ask on codex completed (secondo_job_result j-7k2q)"
+        );
+        let e = envelope(
+            None,
+            Some(ErrorInfo::new(
+                ErrorCode::JobTimeout,
+                "no output for 300 s\nmore",
+            )),
+        );
+        assert_eq!(
+            finished_line(&info(JobState::TimedOut, "ask"), Some(&e)),
+            "[secondo] j-7k2q ask on codex timed out: no output for 300 s (secondo_job_result j-7k2q)"
+        );
+        assert_eq!(
+            more_line(1),
+            "[secondo] 1 more finished job (secondo_job_status)"
+        );
+    }
+
+    #[test]
+    fn output_is_host_json_and_capped() {
+        assert!(output("PostToolUse", &[]).is_none());
+        let lines: Vec<String> = (0..500)
+            .map(|i| format!("[secondo] line {i:040}"))
+            .collect();
+        let out = output("PostToolUse", &lines).unwrap();
+        assert!(out.len() <= MAX_OUTPUT_BYTES, "{}", out.len());
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+        assert!(
+            v["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .starts_with("[secondo] line")
+        );
+    }
+}

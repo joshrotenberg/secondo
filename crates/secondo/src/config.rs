@@ -82,6 +82,16 @@ fn merge_backend(
     }
 }
 
+/// Which hooks run. Both default to on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HooksConfig {
+    /// Session hook: records sessions, re-announces jobs after compaction.
+    pub session: Option<bool>,
+    /// Inbox hook: announces finished background jobs.
+    pub inbox: Option<bool>,
+}
+
 /// One config file as written.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,6 +120,8 @@ pub struct File {
     pub review: Option<VerbDefaults>,
     /// `secondo_challenge` defaults.
     pub challenge: Option<VerbDefaults>,
+    /// Which hooks run.
+    pub hooks: Option<HooksConfig>,
 }
 
 const USER_ONLY: [&str; 4] = [
@@ -149,6 +161,13 @@ impl File {
             ask: merge_verb(self.ask, base.ask),
             review: merge_verb(self.review, base.review),
             challenge: merge_verb(self.challenge, base.challenge),
+            hooks: match (self.hooks, base.hooks) {
+                (Some(t), Some(b)) => Some(HooksConfig {
+                    session: t.session.or(b.session),
+                    inbox: t.inbox.or(b.inbox),
+                }),
+                (t, b) => t.or(b),
+            },
         }
     }
 }
@@ -238,6 +257,16 @@ impl Config {
     /// Whether `sandbox = "full"` is allowed.
     pub fn allow_full_access(&self) -> bool {
         self.file.allow_full_access.unwrap_or(false)
+    }
+
+    /// Whether the Session hook runs.
+    pub fn session_hook(&self) -> bool {
+        self.file.hooks.and_then(|h| h.session).unwrap_or(true)
+    }
+
+    /// Whether the Inbox hook runs.
+    pub fn inbox_hook(&self) -> bool {
+        self.file.hooks.and_then(|h| h.inbox).unwrap_or(true)
     }
 
     /// `max_jobs` from the user file.

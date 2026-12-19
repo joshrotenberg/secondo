@@ -14,3 +14,8 @@ include.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+secondo-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

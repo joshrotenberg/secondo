@@ -572,6 +572,7 @@ dependencies = [
  "schemars",
  "secondo-backends",
  "secondo-core",
+ "secondo-hooks",
  "serde",
  "serde_json",
  "tempfile",
@@ -610,11 +611,17 @@ dependencies = [
  "tokio",
  "uuid",
  "win32job",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "secondo-hooks"
 version = "0.0.0"
+dependencies = [
+ "secondo-core",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "serde"

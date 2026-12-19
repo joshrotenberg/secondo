@@ -4,6 +4,7 @@ mod config;
 mod context;
 mod doctor;
 mod fake;
+mod hook;
 mod review;
 mod serve;
 
@@ -18,14 +19,19 @@ Usage: secondo <command>
 
 Commands:
   serve     Run the MCP server over stdio
+  hook      Handle a host hook event (secondo hook --host claude|codex)
   doctor    Check backend CLIs and sign-in
-  version   Print the version
-
-Not implemented yet: hook.";
+  version   Print the version";
 
 fn main() -> ExitCode {
     if let Some(script) = fake::script() {
         return fake::run(&script);
+    }
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("hook") {
+        // No async runtime: a hook has to be fast.
+        hook::run(&args[2..]);
+        return ExitCode::SUCCESS;
     }
     match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

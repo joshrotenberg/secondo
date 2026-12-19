@@ -154,7 +154,7 @@ impl Supervisor {
         let db = Arc::new(Db::open(&config.state_dir.join("state.db"))?);
         let server_id = format!("s-{}", short_id());
         let now = now_ms();
-        db.register_server(&server_id, std::process::id(), now)?;
+        db.register_server(&server_id, std::process::id(), crate::parent_pid(), now)?;
         db.fail_orphans(now, orphan_envelope)?;
         Ok(Arc::new(Supervisor {
             state_dir: config.state_dir.clone(),
@@ -317,6 +317,26 @@ impl Supervisor {
         &self,
         id: &str,
         wait: Duration,
+        on_progress: impl FnMut(String),
+    ) -> Result<Envelope, ErrorInfo> {
+        let envelope = self.wait_inner(id, wait, on_progress).await?;
+        self.mark_seen(&envelope);
+        Ok(envelope)
+    }
+
+    /// A finished result returned to the agent is not announced again.
+    fn mark_seen(&self, envelope: &Envelope) {
+        if let Some(job) = &envelope.job
+            && job.state.is_terminal()
+        {
+            let _ = self.db.mark_announced(&job.id, now_ms());
+        }
+    }
+
+    async fn wait_inner(
+        &self,
+        id: &str,
+        wait: Duration,
         mut on_progress: impl FnMut(String),
     ) -> Result<Envelope, ErrorInfo> {
         let deadline = tokio::time::Instant::now() + wait;
@@ -370,6 +390,12 @@ impl Supervisor {
 
     /// Cancel a job this server owns and wait for its process tree to die.
     pub async fn cancel(&self, id: &str) -> Result<Envelope, ErrorInfo> {
+        let envelope = self.cancel_inner(id).await?;
+        self.mark_seen(&envelope);
+        Ok(envelope)
+    }
+
+    async fn cancel_inner(&self, id: &str) -> Result<Envelope, ErrorInfo> {
         let handle = self
             .lock_running()
             .get(id)

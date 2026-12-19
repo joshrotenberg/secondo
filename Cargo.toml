@@ -17,9 +17,11 @@ include = ["/src/**", "/LICENSE-MIT", "/LICENSE-APACHE", "/README.md"]
 [workspace.dependencies]
 secondo-backends = { path = "crates/secondo-backends", version = "0.0.0" }
 secondo-core = { path = "crates/secondo-core", version = "0.0.0" }
+secondo-hooks = { path = "crates/secondo-hooks", version = "0.0.0" }
 
 codex-wrapper = "0.5.6"
 nix = { version = "0.32", features = ["signal", "process"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 schemars = "1.2"
 serde = { version = "1", features = ["derive"] }

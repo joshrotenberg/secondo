@@ -126,6 +126,26 @@ secondo never silently starts over.
 | `secondo_delegate` | Does a task in a temporary worktree and returns a diff. Comes in v0.1.x |
 | `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free. Work today |
 
+## Hooks
+
+`secondo hook --host claude|codex` handles host hook events. The plugin that
+registers it comes next; until then, add it to the host's hook settings by
+hand.
+
+- **Session** (`SessionStart`, `SessionEnd`) records the session. After
+  compaction or a resume it lists jobs that are still running.
+- **Inbox** (`UserPromptSubmit`, `PostToolUse`) adds one line to the agent's
+  context for each background job that finished since the agent last
+  looked, for example
+  `[secondo] j-7k2q review on codex completed: 2 findings (secondo_job_result j-7k2q)`.
+  A result the agent already got from a tool is not announced.
+
+A hook finds its server through the host process: both are children of it.
+Hooks never start a model process, never write the host's env file, exit 0
+on any error and print nothing when there is nothing to say. They do nothing
+when `SECONDO_DEPTH` is 1 or more or `SECONDO_DISABLE=1`. Turn one off in
+config with `[hooks] session = false` or `inbox = false`.
+
 ## Configuration
 
 Two optional TOML files hold defaults. The user file is `$SECONDO_CONFIG`, else
@@ -156,6 +176,10 @@ max_jobs = 4
 idle_timeout_seconds = 300
 allow_extra_args = false    # accept `extra_args` on calls
 allow_full_access = false   # accept full access for delegate
+
+[hooks]                     # either file
+session = true
+inbox = true
 ```
 
 A repository file cannot set the four user-only keys. Unknown keys and bad
