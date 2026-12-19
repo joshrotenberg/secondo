@@ -267,7 +267,7 @@ pub(crate) fn resolve_continue(
         };
     }
     match requested {
-        Some(backend) if !id.is_empty() => Ok(Resume {
+        Some(backend) => Ok(Resume {
             backend,
             session: id.to_string(),
             workspace: None,
