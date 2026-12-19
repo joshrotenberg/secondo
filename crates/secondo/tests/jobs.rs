@@ -12,6 +12,10 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 const CLAUDE_FIXTURE: &str =
     include_str!("../../secondo-backends/fixtures/claude-2.1.353-ask.jsonl");
 const CODEX_FIXTURE: &str = include_str!("../../secondo-backends/fixtures/codex-0.177.4-ask.jsonl");
+const CLAUDE_REVIEW: &str =
+    include_str!("../../secondo-backends/fixtures/claude-2.1.353-review.jsonl");
+const CODEX_REVIEW: &str =
+    include_str!("../../secondo-backends/fixtures/codex-0.177.4-review.jsonl");
 
 struct Server {
     child: Child,
@@ -440,5 +444,187 @@ async fn concurrency_limit_refuses_extra_jobs() {
     assert!(is_error);
     assert_eq!(second["error"]["code"], "concurrency_limit");
     assert_eq!(second["error"]["retryable"], true);
+    server.close().await;
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@localhost")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@localhost")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A repository in the server's workspace with one commit and an
+/// uncommitted change.
+fn work_repo(dir: &Path) -> PathBuf {
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "-q", "-b", "main"]);
+    git(&work, &["config", "core.autocrlf", "false"]);
+    std::fs::write(work.join("notes.txt"), "draft\n").unwrap();
+    git(&work, &["add", "notes.txt"]);
+    git(&work, &["commit", "-q", "-m", "first"]);
+    std::fs::write(work.join("notes.txt"), "The answer is 42.\n").unwrap();
+    work
+}
+
+fn worktrees_left(dir: &Path) -> usize {
+    std::fs::read_dir(dir.join("state").join("worktrees"))
+        .map(|d| d.count())
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn review_returns_findings_and_removes_the_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n{CODEX_REVIEW}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (envelope, is_error, _) = server
+        .call("secondo_review", json!({"focus": "the claim"}))
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["kind"], "review");
+    assert_eq!(envelope["job"]["backend"], "codex");
+    let result = &envelope["result"];
+    assert_eq!(result["verdict"], "needs_attention");
+    assert_eq!(result["findings"][0]["id"], "f-1");
+    assert!(result["findings"][0]["fingerprint"].is_string());
+    assert_eq!(result["coverage"]["files_reviewed"], json!(["notes.txt"]));
+    assert_eq!(result["coverage"]["truncated"], false);
+
+    let args = server.file("secondo-fake-codex.args").unwrap();
+    assert!(args.contains("--output-schema"), "{args}");
+    assert!(args.contains("--ephemeral"), "{args}");
+    assert!(
+        args.contains("worktrees"),
+        "the backend runs in the snapshot: {args}"
+    );
+    let stdin = server.file("secondo-fake-codex.stdin").unwrap();
+    assert!(stdin.contains("diff.patch"));
+    assert!(stdin.contains("the claim"));
+
+    // The job's worktree is gone and the caller's tree is untouched.
+    assert_eq!(worktrees_left(dir.path()), 0);
+    assert_eq!(git(&work, &["worktree", "list"]).lines().count(), 1);
+    assert_eq!(git(&work, &["status", "--porcelain"]).trim(), "M notes.txt");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn review_with_no_changes_is_nothing_to_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    git(&work, &["commit", "-q", "-am", "second"]);
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let (envelope, is_error, _) = server.call("secondo_review", json!({})).await;
+    assert!(is_error);
+    assert_eq!(envelope["error"]["code"], "nothing_to_review");
+    assert!(
+        server.file("secondo-fake-codex.args").is_none(),
+        "no backend ran"
+    );
+    let (envelope, _, _) = server
+        .call(
+            "secondo_review",
+            json!({"target": "branch", "base": "nope"}),
+        )
+        .await;
+    assert_eq!(envelope["error"]["code"], "invalid_argument");
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("`nope`")
+    );
+    server.close().await;
+}
+
+#[tokio::test]
+async fn review_outside_a_repository_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let (envelope, is_error, _) = server.call("secondo_review", json!({})).await;
+    assert!(is_error);
+    assert_eq!(envelope["error"]["code"], "not_a_repository");
+    assert_eq!(envelope["error"]["next_step"]["tool"], "secondo_challenge");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn cancelled_review_removes_its_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let mut server = Server::start(dir.path(), &claude_script(), "#hang\n", &[]).await;
+    let (envelope, _, _) = server
+        .call("secondo_review", json!({"wait_seconds": 0}))
+        .await;
+    assert_eq!(envelope["job"]["state"], "running");
+    assert_eq!(worktrees_left(dir.path()), 1);
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    let (envelope, _, _) = server
+        .call("secondo_job_cancel", json!({"job_id": id}))
+        .await;
+    assert_eq!(envelope["job"]["state"], "cancelled");
+    for _ in 0..50 {
+        if worktrees_left(dir.path()) == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(worktrees_left(dir.path()), 0);
+    server.close().await;
+}
+
+#[tokio::test]
+async fn challenge_text_with_claude_returns_a_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let claude = format!("#version 2.1.353 (Claude Code)\n{CLAUDE_REVIEW}");
+    let mut server = Server::start(dir.path(), &claude, &codex_script(), &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_challenge",
+            json!({"subject": {"text": "Ship the cache without invalidation."}, "backend": "claude"}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["kind"], "challenge");
+    assert_eq!(envelope["result"]["verdict"], "needs_attention");
+    let args = server.file("secondo-fake-claude.args").unwrap();
+    assert!(args.contains("--json-schema"));
+    assert!(
+        args.contains("assumptions"),
+        "the challenge schema asks for assumptions"
+    );
+    assert!(args.contains("--no-session-persistence"));
+    let stdin = server.file("secondo-fake-claude.stdin").unwrap();
+    assert!(stdin.contains("Ship the cache without invalidation."));
+
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_challenge",
+            json!({"subject": {"text": "a", "paths": ["b"]}}),
+        )
+        .await;
+    assert!(is_error);
+    assert_eq!(envelope["error"]["code"], "invalid_argument");
+    let (envelope, _, _) = server
+        .call(
+            "secondo_challenge",
+            json!({"subject": {"paths": ["missing.md"]}}),
+        )
+        .await;
+    assert_eq!(envelope["error"]["code"], "invalid_argument");
     server.close().await;
 }

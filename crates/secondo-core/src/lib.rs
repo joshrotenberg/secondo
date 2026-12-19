@@ -4,6 +4,7 @@
 
 pub mod db;
 pub mod envelope;
+pub mod git;
 mod process;
 pub mod supervisor;
 
@@ -12,6 +13,6 @@ pub use envelope::{
 };
 pub use process::ProcessSpec;
 pub use supervisor::{
-    Exit, JobRequest, OutputParser, Parsed, StopReason, Supervisor, SupervisorConfig,
+    Exit, JobRequest, OnFinish, OutputParser, Parsed, StopReason, Supervisor, SupervisorConfig,
     default_state_dir, home_dir, job_dir,
 };

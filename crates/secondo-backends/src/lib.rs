@@ -7,6 +7,7 @@
 pub mod ask;
 mod claude;
 mod codex;
+pub mod findings;
 mod probe;
 mod run;
 
