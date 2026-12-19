@@ -264,7 +264,10 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(invalid(format!("could not read {}: {e}", path.display()))),
     };
-    // Edit with LF line endings and write CRLF back if the file used it.
+    // Edit without a byte order mark and with LF line endings; write both
+    // back as the file had them.
+    let bom = old_text.starts_with('\u{feff}');
+    let old_text = old_text.trim_start_matches('\u{feff}');
     let crlf = old_text.contains("\r\n");
     let old_text = old_text.replace("\r\n", "\n");
     let mut doc: toml_edit::DocumentMut = old_text
@@ -356,6 +359,11 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
     } else {
         new_text
     };
+    let new_text = if bom {
+        format!("\u{feff}{new_text}")
+    } else {
+        new_text
+    };
     write_atomic(&target, &new_text)?;
     Ok(Change {
         key: req.key.clone(),
@@ -419,7 +427,9 @@ fn keep_leading_comment(old_text: &str, new_text: String) -> String {
             }
             out.push_str(after);
         }
-        // Removed with the first key: put it back.
+        // Removed with the first key: put it back, without doubling the
+        // blank line that ends it.
+        None if out.ends_with("\n\n") => out.push_str(new_text.trim_start_matches('\n')),
         None => out.push_str(&new_text),
     }
     out
@@ -794,6 +804,37 @@ mod tests {
                 "claude",
                 Value::Null,
                 "wait_seconds = 1\n",
+            ),
+        ] {
+            std::fs::write(&user, before).unwrap();
+            let out = run(Some(&user), dir.path(), Some(&set(key, value, Scope::User)));
+            assert!(out.ok, "{before:?}: {:?}", out.error);
+            assert_eq!(std::fs::read_to_string(&user).unwrap(), after, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn a_bom_is_kept_and_blank_lines_are_not_doubled() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        for (before, key, value, after) in [
+            (
+                "\u{feff}# bom header\r\nwait_seconds = 1\r\n",
+                "timeout_seconds",
+                Value::from(5),
+                "\u{feff}# bom header\r\nwait_seconds = 1\r\ntimeout_seconds = 5\r\n",
+            ),
+            (
+                "\u{feff}wait_seconds = 1\n",
+                "wait_seconds",
+                Value::from(2),
+                "\u{feff}wait_seconds = 2\n",
+            ),
+            (
+                "# header\n\nwait_seconds = 1\n\n[claude]\nmodel = \"h\"\n",
+                "wait_seconds",
+                Value::Null,
+                "# header\n\n[claude]\nmodel = \"h\"\n",
             ),
         ] {
             std::fs::write(&user, before).unwrap();
