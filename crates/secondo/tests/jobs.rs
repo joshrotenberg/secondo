@@ -1974,3 +1974,79 @@ async fn an_empty_continue_from_is_refused() {
     }
     server.close().await;
 }
+
+#[tokio::test]
+async fn git_variables_from_the_servers_environment_are_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    // Another repository and a bogus index and config, as a server started
+    // from inside a git hook would inherit.
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q"]);
+    let other_git = other.join(".git").to_string_lossy().into_owned();
+    let index = dir
+        .path()
+        .join("bogus-index")
+        .to_string_lossy()
+        .into_owned();
+    let codex = format!("#version codex-cli 0.177.4\n#write new.txt=n\n{CODEX_FIXTURE}");
+    let mut server = Server::start(
+        dir.path(),
+        &claude_script(),
+        &codex,
+        &[
+            ("GIT_DIR", other_git.as_str()),
+            ("GIT_WORK_TREE", other.to_str().unwrap()),
+            ("GIT_INDEX_FILE", index.as_str()),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "core.bare"),
+            ("GIT_CONFIG_VALUE_0", "true"),
+        ],
+    )
+    .await;
+    let (envelope, is_error, _) = server
+        .call("secondo_delegate", json!({"task": "t", "workspace": work}))
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(
+        envelope["result"]["changed_files"],
+        json!(["new.txt"]),
+        "{envelope}"
+    );
+    let branch = envelope["result"]["branch"].as_str().unwrap();
+    git(&work, &["rev-parse", "--verify", branch]);
+    server.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_stop_hook_starts_no_fsmonitor() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\n",
+    )
+    .unwrap();
+    let marker = dir.path().join("fsmonitor-ran");
+    let script = dir.path().join("fsmonitor.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(
+        &work,
+        &["config", "core.fsmonitor", script.to_str().unwrap()],
+    );
+    let stop = json!({"session_id": "s-1", "cwd": work, "hook_event_name": "Stop",
+        "stop_hook_active": false});
+    let (out, _) = hook(dir.path(), "claude", &stop, &[]);
+    assert!(out.contains("block"), "the gate still runs: {out}");
+    assert!(!marker.exists(), "the hook started the fsmonitor");
+    server.close().await;
+}
