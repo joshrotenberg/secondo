@@ -80,8 +80,7 @@ pub(crate) async fn run(
     // after a moment.
     drop(group);
     let drain = Duration::from_millis(500);
-    let stdout = stdout.take(drain).await;
-    let stderr = stderr.take(drain).await;
+    let (stdout, stderr) = tokio::join!(stdout.take(drain), stderr.take(drain));
     Ok(Output {
         success: status.success(),
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
@@ -90,10 +89,18 @@ pub(crate) async fn run(
 }
 
 /// Reads a pipe in the background into a buffer that can be taken before
-/// the pipe closes.
+/// the pipe closes. Dropping it stops the reading, which closes the pipe.
 struct Reader {
     buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    task: tokio::task::JoinHandle<()>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
 }
 
 fn reader(pipe: Option<impl tokio::io::AsyncRead + Unpin + Send + 'static>) -> Reader {
@@ -112,15 +119,18 @@ fn reader(pipe: Option<impl tokio::io::AsyncRead + Unpin + Send + 'static>) -> R
             }
         }
     });
-    Reader { buf, task }
+    Reader {
+        buf,
+        task: Some(task),
+    }
 }
 
 impl Reader {
-    async fn take(self, wait: Duration) -> Vec<u8> {
-        let mut task = self.task;
-        if tokio::time::timeout(wait, &mut task).await.is_err() {
-            task.abort();
+    async fn take(mut self, wait: Duration) -> Vec<u8> {
+        if let Some(task) = self.task.as_mut() {
+            let _ = tokio::time::timeout(wait, task).await;
         }
+        // Dropping `self` aborts a task that is still reading.
         self.buf.lock().map(|b| b.clone()).unwrap_or_default()
     }
 }
