@@ -169,7 +169,8 @@ async fn real_main(command: Cmd) -> ExitCode {
                 config::user_path().as_deref(),
             );
             print!("{report}");
-            if probes.iter().any(|p| p.installed) && setup_ok {
+            let too_old = probes.iter().any(|p| p.blocks_sandboxed_delegate());
+            if probes.iter().any(|p| p.installed) && setup_ok && !too_old {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE

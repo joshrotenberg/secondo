@@ -1975,6 +1975,77 @@ async fn an_empty_continue_from_is_refused() {
     server.close().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn delegate_refuses_a_claude_code_too_old_to_require_its_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let claude = format!("#version 2.1.82 (Claude Code)\n{CLAUDE_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude, &codex_script(), &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "t", "backend": "claude", "workspace": work}),
+        )
+        .await;
+    assert!(is_error, "{envelope}");
+    assert_eq!(envelope["error"]["code"], "setup_error", "{envelope}");
+    let message = envelope["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("2.1.82") && message.contains("2.1.83"),
+        "{message}"
+    );
+    assert!(message.contains("claude update"), "{message}");
+    // Nothing was started: no job branch in the caller's repository.
+    let branches = git(&work, &["branch", "--list", "secondo/*"]);
+    assert!(branches.trim().is_empty(), "{branches}");
+
+    // secondo_backends reports it too.
+    let (out, _, _) = server.call("secondo_backends", json!({})).await;
+    let claude = out["backends"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["backend"] == "claude")
+        .unwrap();
+    assert_eq!(claude["version_status"], "too_old", "{claude}");
+    assert_eq!(claude["next_step"], "claude update", "{claude}");
+    server.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delegate_checks_the_claude_code_version_before_starting() {
+    // At the minimum or later, the job starts.
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "t", "backend": "claude", "workspace": work}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["backend"], "claude", "{envelope}");
+    server.close().await;
+
+    // A version that cannot be read is refused too.
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let claude = format!("#version Claude Code\n{CLAUDE_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude, &codex_script(), &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "t", "backend": "claude", "workspace": work}),
+        )
+        .await;
+    assert!(is_error, "{envelope}");
+    assert_eq!(envelope["error"]["code"], "setup_error", "{envelope}");
+    server.close().await;
+}
+
 #[tokio::test]
 async fn git_variables_from_the_servers_environment_are_ignored() {
     let dir = tempfile::tempdir().unwrap();

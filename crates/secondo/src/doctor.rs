@@ -14,6 +14,10 @@ pub fn render(probes: &[Probe]) -> String {
         } else {
             let version = match (&p.version, p.version_status) {
                 (Some(v), VersionStatus::Tested) => format!("{v} (tested)"),
+                (Some(v), VersionStatus::TooOld) => format!(
+                    "{v} (too old: secondo needs {} or later)",
+                    p.backend.minimum_version().map(|(m, _)| m).unwrap_or("?")
+                ),
                 (Some(v), _) => format!("{v} (untested; tested with {})", p.tested_version),
                 (None, _) => "version unknown".to_string(),
             };
