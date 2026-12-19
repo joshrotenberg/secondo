@@ -556,9 +556,16 @@ pub fn router(app: Arc<App>) -> McpRouter {
                 |State(app): State<Arc<App>>,
                  Args(args): Args<crate::config_tool::ConfigInput>| async move {
                     let input = take_args!(args);
-                    let workspace = refuse_unknown(&input.unknown, "", "").and_then(|()| {
-                        resolve_workspace(input.workspace.as_deref(), &app.default_workspace)
-                    });
+                    // A server inside a job reads config but never changes it:
+                    // a backend could otherwise turn on allow_full_access.
+                    let workspace = refuse_unknown(&input.unknown, "", "")
+                        .and_then(|()| match input.set {
+                            Some(_) => refuse_inside_job_to(&app, "change config"),
+                            None => Ok(()),
+                        })
+                        .and_then(|()| {
+                            resolve_workspace(input.workspace.as_deref(), &app.default_workspace)
+                        });
                     let output = match workspace {
                         Ok(ws) => crate::config_tool::run(
                             app.user_config.as_deref(),
@@ -678,10 +685,17 @@ async fn ask(app: &App, ctx: &Context, input: AskInput) -> Envelope {
 
 /// Jobs never start from a server that itself runs inside a job.
 pub(crate) fn refuse_inside_job(app: &App) -> Result<(), ErrorInfo> {
+    refuse_inside_job_to(app, "start jobs")
+}
+
+/// Refuse `action` when this server runs inside a job.
+pub(crate) fn refuse_inside_job_to(app: &App, action: &str) -> Result<(), ErrorInfo> {
     if app.depth >= 1 {
         return Err(ErrorInfo::new(
             ErrorCode::RecursionRefused,
-            "this secondo server runs inside a secondo job (SECONDO_DEPTH is set), so it does not start jobs",
+            format!(
+                "this secondo server runs inside a secondo job (SECONDO_DEPTH is set), so it does not {action}"
+            ),
         ));
     }
     // A backend CLI may drop SECONDO_DEPTH from its children's environment;
@@ -692,7 +706,7 @@ pub(crate) fn refuse_inside_job(app: &App) -> Result<(), ErrorInfo> {
         return Err(ErrorInfo::new(
             ErrorCode::RecursionRefused,
             format!(
-                "this secondo server runs inside secondo job {job} (its backend is an ancestor process), so it does not start jobs"
+                "this secondo server runs inside secondo job {job} (its backend is an ancestor process), so it does not {action}"
             ),
         ));
     }
@@ -1492,6 +1506,37 @@ mod tests {
             result.structured_content.unwrap()["error"]["code"],
             "recursion_refused"
         );
+    }
+
+    #[tokio::test]
+    async fn config_set_refuses_inside_a_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.toml");
+        let mut app = test_app(dir.path());
+        app.user_config = Some(user.clone());
+        app.depth = 1;
+        let mut client = TestClient::from_router(router(Arc::new(app)));
+        client.initialize().await;
+        let result = client
+            .call_tool(
+                "secondo_config",
+                json!({"set": {"key": "allow_full_access", "value": true}}),
+            )
+            .await;
+        assert!(result.is_error);
+        let content = result.structured_content.unwrap();
+        assert_eq!(content["error"]["code"], "recursion_refused", "{content}");
+        assert!(
+            content["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("does not change config"),
+            "{content}"
+        );
+        assert!(!user.exists(), "nothing was written");
+        // Reading still works.
+        let result = client.call_tool("secondo_config", json!({})).await;
+        assert!(!result.is_error, "{:?}", result.structured_content);
     }
 
     #[tokio::test]
