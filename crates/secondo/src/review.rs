@@ -282,7 +282,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
         ask_job(AskRequest {
             backend,
             program,
-            workspace: cwd,
+            workspace: cwd.clone(),
             prompt,
             model: common.model,
             effort: common.effort,
@@ -295,6 +295,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
                 read_dir: Some(slot.dir.clone()),
                 max_findings,
                 extra,
+                check_root: Some(cwd.clone()),
             }),
             persist_session,
             resume,
