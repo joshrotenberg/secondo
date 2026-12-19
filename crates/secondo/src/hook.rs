@@ -138,7 +138,14 @@ fn handle(host: Host) -> Option<String> {
             if noting
                 && event.hook_event_name == "UserPromptSubmit"
                 && let Some(id) = &event.session_id
-                && db.take_stop_note(host.as_str(), id).unwrap_or(false)
+                && db
+                    .stop_note_tree(host.as_str(), id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                && db
+                    .take_stop_note(host.as_str(), id, tree_fingerprint(&cwd).as_deref())
+                    .unwrap_or(false)
             {
                 lines.push(STOP_REVIEW_NOTE.to_string());
             }

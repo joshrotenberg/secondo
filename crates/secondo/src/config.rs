@@ -102,7 +102,7 @@ pub struct HooksConfig {
 
 /// `hooks.stop_review` as written: a boolean or a mode name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, expecting = "true, false, \"block\", \"note\" or \"off\"")]
 pub enum StopReviewSetting {
     /// `true` blocks, `false` is off.
     Flag(bool),
@@ -507,6 +507,15 @@ pub fn load(user: Option<&Path>, workspace: Option<&Path>) -> Result<Config, Err
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bad_stop_review_names_the_allowed_values() {
+        let err = toml::from_str::<File>("[hooks]\nstop_review = \"sometimes\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("\"block\", \"note\" or \"off\""), "{err}");
+        assert!(!err.contains("untagged"), "{err}");
+    }
 
     #[test]
     fn stop_review_takes_a_flag_or_a_mode() {

@@ -491,16 +491,51 @@ impl Db {
         })
     }
 
-    /// Take the session's pending review suggestion: true once per note.
-    pub fn take_stop_note(&self, host: &str, session_id: &str) -> DbResult<bool> {
+    /// The tree recorded with the session's pending review suggestion, if
+    /// one is pending.
+    pub fn stop_note_tree(&self, host: &str, session_id: &str) -> DbResult<Option<String>> {
         self.with(|c| {
-            let changed = c
-                .execute(
-                    "UPDATE stop_gates SET note_pending = 0
-                     WHERE host = ?1 AND session_id = ?2 AND note_pending = 1",
-                    params![host, session_id],
-                )
+            c.query_row(
+                "SELECT tree FROM stop_gates
+                 WHERE host = ?1 AND session_id = ?2 AND note_pending = 1",
+                params![host, session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(err)
+        })
+    }
+
+    /// Take the session's pending review suggestion: true once per note,
+    /// and only while the working tree is still `tree`, the one the note
+    /// was left for. A note for changes that were committed, discarded or
+    /// changed since is dropped.
+    pub fn take_stop_note(
+        &self,
+        host: &str,
+        session_id: &str,
+        tree: Option<&str>,
+    ) -> DbResult<bool> {
+        self.with(|c| {
+            let tx = c
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(err)?;
+            let changed = match tree {
+                Some(tree) => tx
+                    .execute(
+                        "UPDATE stop_gates SET note_pending = 0
+                         WHERE host = ?1 AND session_id = ?2 AND note_pending = 1 AND tree = ?3",
+                        params![host, session_id, tree],
+                    )
+                    .map_err(err)?,
+                None => 0,
+            };
+            tx.execute(
+                "UPDATE stop_gates SET note_pending = 0 WHERE host = ?1 AND session_id = ?2",
+                params![host, session_id],
+            )
+            .map_err(err)?;
+            tx.commit().map_err(err)?;
             Ok(changed == 1)
         })
     }
