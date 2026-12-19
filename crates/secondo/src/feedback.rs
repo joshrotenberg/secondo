@@ -141,7 +141,13 @@ pub fn render(
         std::env::consts::ARCH
     ));
     for p in probes {
-        let version = p.version.as_deref().unwrap_or("not found");
+        // As doctor says it: a binary without a readable version is
+        // installed with an unknown version, not missing.
+        let version = match (&p.version, p.installed) {
+            (Some(v), _) => v.as_str(),
+            (None, true) => "version unknown",
+            (None, false) => "not found",
+        };
         out.push_str(&format!(
             "- {}: {} ({})\n",
             p.backend.program(),
@@ -201,6 +207,35 @@ mod tests {
         assert_eq!(
             redact(text, None),
             "codex: 0.179.0, signed in (an API key)\nnext\n"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_version_is_not_reported_as_missing() {
+        use secondo_backends::{Auth, AuthState, BackendKind, VersionStatus};
+        let probe = |installed| Probe {
+            backend: BackendKind::Codex,
+            installed,
+            path: installed.then(|| "/usr/local/bin/codex".into()),
+            version: None,
+            version_status: VersionStatus::Unknown,
+            tested_version: "0.177.4".into(),
+            auth: Auth {
+                state: AuthState::Unknown,
+                method: None,
+                detail: None,
+            },
+            problems: vec![],
+            next_step: None,
+        };
+        let report = render(&[probe(true), probe(false)], "", None, None);
+        assert!(
+            report.contains("- codex: version unknown (installed)"),
+            "{report}"
+        );
+        assert!(
+            report.contains("- codex: not found (not installed)"),
+            "{report}"
         );
     }
 
