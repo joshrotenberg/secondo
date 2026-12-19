@@ -1768,3 +1768,58 @@ async fn stop_review_note_mode_suggests_a_review_on_the_next_prompt() {
     assert!(out.is_empty(), "same changes: {out}");
     server.close().await;
 }
+
+#[tokio::test]
+async fn delegate_take_applies_binary_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    // Marked binary, so git diffs it as a binary file.
+    std::fs::write(work.join(".gitattributes"), "*.bin binary\n").unwrap();
+    git(&work, &["add", ".gitattributes"]);
+    git(&work, &["commit", "-q", "-m", "attributes"]);
+    let codex =
+        format!("#version codex-cli 0.177.4\n#write img.bin=PNG-ish bytes\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (envelope, is_error, _) = server
+        .call("secondo_delegate", json!({"task": "add an image"}))
+        .await;
+    assert!(!is_error, "{envelope}");
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    let result = &envelope["result"];
+    let take = result["take"][0].as_str().unwrap();
+    assert!(take.starts_with("git diff --binary "), "{take}");
+
+    // The take command applies in the caller's tree.
+    let base = result["base"].as_str().unwrap();
+    let branch = format!("secondo/{id}");
+    let patch = std::process::Command::new("git")
+        .args(["diff", "--binary", base, &branch])
+        .current_dir(&work)
+        .output()
+        .unwrap()
+        .stdout;
+    let mut apply = std::process::Command::new("git")
+        .args(["apply"])
+        .current_dir(&work)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write as _;
+    apply.stdin.take().unwrap().write_all(&patch).unwrap();
+    assert!(apply.wait().unwrap().success());
+    assert_eq!(
+        std::fs::read_to_string(work.join("img.bin")).unwrap(),
+        "PNG-ish bytes\n"
+    );
+
+    // The saved diff holds the binary patch too.
+    let (resource, _) = server
+        .request(
+            "resources/read",
+            json!({"uri": format!("secondo://jobs/{id}/diff")}),
+        )
+        .await;
+    let text = resource["contents"][0]["text"].as_str().unwrap();
+    assert!(text.contains("GIT binary patch"), "{text}");
+    server.close().await;
+}

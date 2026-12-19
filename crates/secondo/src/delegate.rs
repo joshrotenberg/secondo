@@ -292,13 +292,13 @@ fn take_steps(start: &DelegateStart, branch: &str) -> Vec<String> {
     let base = &start.base;
     if start.includes_uncommitted {
         vec![
-            format!("git diff {base} {branch} | git apply"),
+            format!("git diff --binary {base} {branch} | git apply"),
             "The branch starts from a snapshot of your uncommitted changes, so apply it to a tree that still has them.".to_string(),
         ]
     } else {
         vec![
             format!("git cherry-pick {base}..{branch}"),
-            format!("git diff {base} {branch} | git apply"),
+            format!("git diff --binary {base} {branch} | git apply"),
         ]
     }
 }

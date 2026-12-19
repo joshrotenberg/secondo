@@ -297,7 +297,7 @@ pub fn prepare(
     }
 
     let diff_path = scratch.join("diff.patch");
-    let diff_bytes = write_diff(&root, &from, &snapshot, &diff_path)?;
+    let diff_bytes = write_diff(&root, &from, &snapshot, &diff_path, false)?;
     let truncated = diff_bytes > max_diff_bytes;
     if truncated {
         let file = std::fs::OpenOptions::new()
@@ -325,19 +325,30 @@ pub fn prepare(
 }
 
 /// Stream the diff straight into a file, never through a pipe buffer.
-fn write_diff(root: &Path, from: &str, to: &str, path: &Path) -> Result<u64, ErrorInfo> {
+/// `binary` adds `--binary`, so the diff applies with `git apply` when it
+/// holds binary files; a diff a model reads leaves it out.
+fn write_diff(
+    root: &Path,
+    from: &str,
+    to: &str,
+    path: &Path,
+    binary: bool,
+) -> Result<u64, ErrorInfo> {
     let file =
         File::create(path).map_err(|e| internal(format!("could not create the diff file: {e}")))?;
+    let mut args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-renames",
+        "--no-textconv",
+    ];
+    if binary {
+        args.push("--binary");
+    }
     let status = Command::new("git")
-        .args([
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-renames",
-            "--no-textconv",
-            from,
-            to,
-        ])
+        .args(args)
+        .args([from, to])
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::from(file))
@@ -580,7 +591,7 @@ pub fn collect_delegate(
         .map_err(|e| fail("could not create the branch", e))?;
     let stat = git_line(wt, &["diff", "--shortstat", &start.base, &head], &[])
         .map_err(|e| fail("git diff --shortstat failed", e))?;
-    let diff_bytes = write_diff(wt, &start.base, &head, diff_path)?;
+    let diff_bytes = write_diff(wt, &start.base, &head, diff_path, true)?;
     Ok(DelegateChanges {
         branch: Some(branch.to_string()),
         head: Some(head),
