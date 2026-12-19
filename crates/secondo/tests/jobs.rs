@@ -1999,9 +1999,7 @@ async fn git_variables_from_the_servers_environment_are_ignored() {
             ("GIT_DIR", other_git.as_str()),
             ("GIT_WORK_TREE", other.to_str().unwrap()),
             ("GIT_INDEX_FILE", index.as_str()),
-            ("GIT_CONFIG_COUNT", "1"),
-            ("GIT_CONFIG_KEY_0", "core.bare"),
-            ("GIT_CONFIG_VALUE_0", "true"),
+            ("GIT_CONFIG_PARAMETERS", "'core.bare'='true'"),
         ],
     )
     .await;

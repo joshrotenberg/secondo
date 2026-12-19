@@ -50,6 +50,13 @@ impl Tree {
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
+        // The backend works in the job's directory, not in a repository an
+        // inherited GIT_DIR names.
+        for name in crate::git::SCRUBBED_GIT_ENV {
+            if !spec.env.iter().any(|(k, _)| k == name) {
+                command.env_remove(name);
+            }
+        }
 
         let child = command.spawn()?;
         let pid = child.id();
