@@ -9,8 +9,9 @@ The `secondo` MCP server runs another agent CLI on this machine and returns
 its answer. By default the other agent is the one that is not the host:
 Codex when you are Claude Code, Claude Code when you are Codex. The same
 provider is fine too: the backend is a fresh process without this
-session's context. Use `backend` when the user names one or the config sets
-`default_backend`. Every call
+session's context. Pass `backend` only when the user names one: secondo
+applies the config's `default_backend` and per-tool `backend` itself.
+Every call
 that runs a model costs money and time, so ask when the answer can change
 what you do.
 
