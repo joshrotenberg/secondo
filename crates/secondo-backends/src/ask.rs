@@ -593,7 +593,7 @@ fn runs_secondo(command: &str) -> bool {
 }
 
 fn ask_result(answer: String) -> Value {
-    json!({ "answer": answer, "references": [] })
+    json!({ "answer": answer })
 }
 
 /// What each CLI prints for a session it does not have.
@@ -612,6 +612,12 @@ fn mark_session_not_found(parsed: &mut Parsed, exit: &Exit) {
         if says(&exit.stderr_tail) || says(&error.message) {
             error.code = ErrorCode::SessionNotFound;
             error.retryable = false;
+            error.message = format!(
+                "the backend has no session with the ID given in continue_from ({})",
+                error.message
+            );
+            // There is no session to resume.
+            parsed.session = None;
         }
     }
 }
@@ -643,6 +649,8 @@ fn truncate(s: &str, max: usize) -> String {
 pub(crate) struct ClaudeParser {
     shape: Shape,
     session_id: Option<String>,
+    /// Whether Claude Code reported the session, so it exists.
+    session_seen: bool,
     model: Option<String>,
     result: Option<(bool, String, Option<String>)>,
     structured: Option<Value>,
@@ -657,6 +665,7 @@ impl ClaudeParser {
         ClaudeParser {
             shape,
             session_id,
+            session_seen: false,
             model: None,
             result: None,
             structured: None,
@@ -678,6 +687,7 @@ impl OutputParser for ClaudeParser {
         };
         if let Some(id) = event.get("session_id").and_then(Value::as_str) {
             self.session_id = Some(id.to_string());
+            self.session_seen = true;
         }
         match event.get("type").and_then(Value::as_str) {
             Some("system") if event.get("subtype").and_then(Value::as_str) == Some("init") => {
@@ -744,10 +754,14 @@ impl OutputParser for ClaudeParser {
     }
 
     fn session(&self) -> Option<SessionInfo> {
-        self.session_id.as_ref().map(|id| SessionInfo {
-            provider_id: id.clone(),
-            resume: format!("claude --resume {id}"),
-        })
+        // An ID assigned up front is not a session until Claude Code reports it.
+        self.session_id
+            .as_ref()
+            .filter(|_| self.session_seen)
+            .map(|id| SessionInfo {
+                provider_id: id.clone(),
+                resume: format!("claude --resume {id}"),
+            })
     }
 
     fn finish(self: Box<Self>, exit: &Exit) -> Parsed {

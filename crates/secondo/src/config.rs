@@ -335,6 +335,55 @@ fn read(path: &Path) -> Result<Option<File>, ErrorInfo> {
         .map_err(|e| config_error(format!("config {}: {}", path.display(), e.message())))
 }
 
+/// Every problem in one config file, for `secondo doctor`. Each top-level
+/// key, and each key of a table, is checked on its own so one bad key does
+/// not hide the rest. `repository` also flags user-only keys.
+pub fn problems(path: &Path, repository: bool) -> Vec<String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => return vec![format!("could not read: {e}")],
+    };
+    let table: toml::Table = match toml::from_str(&text) {
+        Ok(t) => t,
+        Err(e) => return vec![e.message().to_string()],
+    };
+    let check = |t: toml::Table| -> Option<String> {
+        toml::Value::Table(t)
+            .try_into::<File>()
+            .err()
+            .map(|e| e.message().to_string())
+    };
+    let mut out = Vec::new();
+    for (key, value) in &table {
+        if repository && USER_ONLY.contains(&key.as_str()) {
+            out.push(format!("{key} can only be set in the user config file"));
+            continue;
+        }
+        match value {
+            toml::Value::Table(inner) if !inner.is_empty() => {
+                for (sub, v) in inner {
+                    let mut one = toml::Table::new();
+                    one.insert(sub.clone(), v.clone());
+                    let mut outer = toml::Table::new();
+                    outer.insert(key.clone(), toml::Value::Table(one));
+                    if let Some(e) = check(outer) {
+                        out.push(format!("{key}.{sub}: {e}"));
+                    }
+                }
+            }
+            _ => {
+                let mut one = toml::Table::new();
+                one.insert(key.clone(), value.clone());
+                if let Some(e) = check(one) {
+                    out.push(format!("{key}: {e}"));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Read the user file and, given a workspace, the repository file.
 pub fn load(user: Option<&Path>, workspace: Option<&Path>) -> Result<Config, ErrorInfo> {
     let mut config = Config::default();
@@ -458,5 +507,40 @@ native = true
         assert!(c.sources.is_empty());
         assert!(!c.allow_extra_args());
         assert!(!c.native());
+    }
+
+    #[test]
+    fn problems_lists_every_bad_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = write(
+            dir.path(),
+            "repo.toml",
+            "wait_seconds = \"soon\"\nnope = 1\nmax_jobs = 2\n[review]\nmax_findings = \"x\"\nbogus = true\n",
+        );
+        let p = problems(&repo, true);
+        assert_eq!(p.len(), 5, "{p:?}");
+        assert!(p.iter().any(|x| x.starts_with("wait_seconds:")), "{p:?}");
+        assert!(p.iter().any(|x| x.starts_with("nope:")), "{p:?}");
+        assert!(
+            p.iter()
+                .any(|x| x == "max_jobs can only be set in the user config file"),
+            "{p:?}"
+        );
+        assert!(
+            p.iter().any(|x| x.starts_with("review.max_findings:")),
+            "{p:?}"
+        );
+        assert!(p.iter().any(|x| x.starts_with("review.bogus:")), "{p:?}");
+        let user = write(
+            dir.path(),
+            "user.toml",
+            "max_jobs = 2\n[hooks]\nsession = true\n",
+        );
+        assert!(
+            problems(&user, false).is_empty(),
+            "{:?}",
+            problems(&user, false)
+        );
+        assert!(problems(&dir.path().join("missing.toml"), false).is_empty());
     }
 }
