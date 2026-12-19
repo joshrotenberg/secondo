@@ -759,8 +759,9 @@ pub struct DelegateChanges {
     /// `.git` entries the run left below the worktree root, removed before
     /// collecting, relative to the worktree.
     pub removed_git_entries: Vec<String>,
-    /// Symlinks the run made or changed that point outside the worktree,
-    /// removed before collecting, relative to the worktree.
+    /// Symlink changes left out before collecting, relative to the
+    /// worktree: links that point outside it or could redirect an existing
+    /// link, and base links the run turned into directories.
     pub removed_symlinks: Vec<String>,
     /// The run's own commits touched symlinks, so the result was made one
     /// commit on the base.
@@ -851,12 +852,13 @@ fn link_path(link: &str, target: &str) -> Option<Vec<String>> {
 /// links with that name) through chains. A new link at any of them would
 /// change where this link resolves: `d -> a/b/../..` points above the root
 /// once `a/b -> .` exists, and `docs -> X/kept/bin` reaches `kept -> /usr`
-/// once `X -> .` exists.
+/// once `X -> .` exists. `None` when the walk is too long to finish, which
+/// the caller treats as unsafe.
 fn redirectable(
     link: &str,
     target: &str,
     links: &std::collections::HashMap<String, Vec<String>>,
-) -> Vec<String> {
+) -> Option<Vec<String>> {
     type State = (Vec<String>, std::collections::VecDeque<String>, usize);
     let mut parts: Vec<String> = link.split('/').map(str::to_string).collect();
     parts.pop();
@@ -867,7 +869,7 @@ fn redirectable(
         while let Some(part) = queue.pop_front() {
             steps += 1;
             if steps > 4096 {
-                return out;
+                return None;
             }
             match part.as_str() {
                 "" | "." => {}
@@ -884,7 +886,10 @@ fn redirectable(
                         // Follow every base link with this name; a name that
                         // differs only in case may resolve to either.
                         parts.pop();
-                        if hops < 64 {
+                        if hops >= 64 {
+                            return None;
+                        }
+                        {
                             for t in next.iter().filter(|t| !t.starts_with('/')) {
                                 let mut q: std::collections::VecDeque<String> =
                                     t.split('/').map(str::to_string).collect();
@@ -898,7 +903,7 @@ fn redirectable(
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// A staged symlink [`collect_delegate`] leaves out of the result.
@@ -918,8 +923,10 @@ type RunRaw<'a> = &'a dyn Fn(&[&str], Option<&[u8]>) -> Result<Vec<u8>, String>;
 /// A new link is also refused where it could redirect another link: where
 /// the base or the caller's tree has any entry (the caller's ignored links
 /// may pass through it), or at a path that resolving a base link visits,
-/// following chains of base links. What remains open is an ignored link in
-/// the caller's tree that passes through a path that exists nowhere.
+/// following chains of base links, and the name must be ASCII. A base link
+/// the run replaced with a directory is restored. What remains open is an
+/// ignored link in the caller's tree that passes through a path that exists
+/// nowhere.
 /// Read from the index, not the filesystem, so a link the run made hard to
 /// delete, or a placeholder file standing in for a link where
 /// `core.symlinks` is off, is judged as git will commit it. A path or
@@ -936,24 +943,48 @@ fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<Vec<Uns
     )?;
     let mut fields = raw.split(|b| *b == 0);
     let mut candidates = Vec::new();
+    let mut gone_links = Vec::new();
     while let Some(meta) = fields.next() {
         let Some(path) = fields.next() else { break };
         let meta = String::from_utf8_lossy(meta);
         let cols: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
-        if cols.len() >= 5 && cols[1] == "120000" && !cols[4].starts_with('D') {
-            candidates.push((utf8(path)?, cols[3].to_string(), cols[0] != "000000"));
+        if cols.len() < 5 {
+            continue;
         }
-    }
-    if candidates.is_empty() {
-        return Ok(Vec::new());
+        if cols[1] == "120000" && !cols[4].starts_with('D') {
+            candidates.push((utf8(path)?, cols[3].to_string(), cols[0] != "000000"));
+        } else if cols[0] == "120000" {
+            gone_links.push(String::from_utf8_lossy(path).into_owned());
+        }
     }
     let mut index_links = std::collections::HashSet::new();
+    let mut index_paths = Vec::new();
     for entry in run(&["ls-files", "-s", "-z"], None)?.split(|b| *b == 0) {
-        if entry.starts_with(b"120000 ")
-            && let Some(tab) = entry.iter().position(|b| *b == b'\t')
-        {
-            index_links.insert(String::from_utf8_lossy(&entry[tab + 1..]).to_lowercase());
+        let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let path = String::from_utf8_lossy(&entry[tab + 1..]).to_lowercase();
+        if entry.starts_with(b"120000 ") {
+            index_links.insert(path.clone());
         }
+        index_paths.push(path);
+    }
+    // A base link the run turned into a directory changes where every link
+    // through it resolves (`d -> e/../..` with `e -> a/b`), so the whole
+    // path goes back to its base version.
+    let mut flagged: Vec<UnsafeLink> = gone_links
+        .into_iter()
+        .filter(|gone| {
+            let prefix = format!("{}/", gone.to_lowercase());
+            index_paths.iter().any(|p| p.starts_with(&prefix))
+        })
+        .map(|path| UnsafeLink {
+            path,
+            in_base: true,
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(flagged);
     }
     // The base tree's directories and links, with every link's target read
     // in one process. Names that are not UTF-8 are compared lossily.
@@ -1006,8 +1037,12 @@ fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<Vec<Uns
         }
     }
     let mut sensitive = std::collections::HashSet::new();
+    let mut complete = true;
     for (path, target) in &targets {
-        sensitive.extend(redirectable(path, target, &links));
+        match redirectable(path, target, &links) {
+            Some(paths) => sensitive.extend(paths),
+            None => complete = false,
+        }
     }
     let redirects = |p: &str| {
         let lower = p.to_lowercase();
@@ -1019,10 +1054,13 @@ fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<Vec<Uns
         index_links.contains(&p.to_lowercase())
             || std::fs::symlink_metadata(caller.join(p)).is_ok_and(|m| m.file_type().is_symlink())
     };
-    let mut flagged = Vec::new();
     for (path, blob, in_base) in candidates {
         let target = utf8(&run(&["cat-file", "blob", &blob], None)?)?;
-        let safe = !redirects(&path)
+        // Names are compared lowercased, which matches the filesystem's
+        // folding only for ASCII, so a new link needs an ASCII name.
+        let safe = complete
+            && path.is_ascii()
+            && !redirects(&path)
             && link_path(&path, &target)
                 .is_some_and(|visited| visited.iter().all(|p| !through_link(p)));
         if !safe {
@@ -2010,32 +2048,53 @@ mod tests {
 
     #[test]
     fn redirectable_paths_are_the_ones_resolving_a_link_visits() {
+        let r = |link, target, links| super::redirectable(link, target, links).unwrap();
         let none = std::collections::HashMap::new();
+        assert_eq!(r("d", "a/b/../..", &none), vec!["a", "a/b"]);
+        assert_eq!(r("s/d", "A/../c", &none), vec!["s/a", "s/c"]);
         assert_eq!(
-            super::redirectable("d", "a/b/../..", &none),
-            vec!["a", "a/b"]
-        );
-        assert_eq!(
-            super::redirectable("s/d", "A/../c", &none),
-            vec!["s/a", "s/c"]
-        );
-        assert_eq!(
-            super::redirectable("d", "X/kept/bin", &none),
+            r("d", "X/kept/bin", &none),
             vec!["x", "x/kept", "x/kept/bin"]
         );
-        assert!(super::redirectable("d", "../a", &none).is_empty());
+        assert!(r("d", "../a", &none).is_empty());
         // Through a chain e -> g, d -> e/..: both e and g matter.
         let links = std::collections::HashMap::from([
             ("e".to_string(), vec!["g".to_string()]),
             ("loop".to_string(), vec!["loop".to_string()]),
             ("c".to_string(), vec!["p".to_string(), "q".to_string()]),
         ]);
-        assert_eq!(super::redirectable("d", "e/..", &links), vec!["e", "g"]);
-        assert!(super::redirectable("d", "loop/..", &links).len() <= 66);
+        assert_eq!(r("d", "e/..", &links), vec!["e", "g"]);
+        // A walk too long to finish is reported, not cut short.
+        assert!(super::redirectable("d", "loop/..", &links).is_none());
         // Both of two links that differ only in case are followed.
-        let mut both = super::redirectable("d", "c", &links);
+        let mut both = r("d", "c", &links);
         both.sort();
         assert_eq!(both, vec!["c", "p", "q"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_restores_a_base_link_turned_into_a_directory() {
+        use std::os::unix::fs::symlink;
+        let repo = repo();
+        std::fs::create_dir_all(repo.path().join("a/b")).unwrap();
+        std::fs::write(repo.path().join("a/b/f"), "f\n").unwrap();
+        symlink("a/b", repo.path().join("e")).unwrap();
+        symlink("e/../..", repo.path().join("d")).unwrap();
+        run(repo.path(), &["add", "-A"]);
+        run(repo.path(), &["commit", "-q", "-m", "base"]);
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        std::fs::remove_file(wt.join("e")).unwrap();
+        std::fs::create_dir_all(wt.join("e")).unwrap();
+        std::fs::write(wt.join("e/file"), "x\n").unwrap();
+        symlink(".", wt.join("e/x")).unwrap();
+        std::fs::write(wt.join("kept.txt"), "k\n").unwrap();
+
+        let changes =
+            collect_delegate(&start, "secondo/j-dir", "m", &job.join("diff.patch")).unwrap();
+        assert_eq!(changes.removed_symlinks, vec!["e"]);
+        assert_eq!(changes.changed_files, vec!["kept.txt"]);
     }
 
     #[test]
