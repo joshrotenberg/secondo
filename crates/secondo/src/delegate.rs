@@ -204,6 +204,20 @@ fn continuation(
             )));
         }
     }
+    // Its result must still be in the repository: a pruned branch and a gc
+    // take the commit away.
+    if secondo_core::git::resolve_commit(&workspace, &commit).is_none() {
+        let branch = format!("secondo/{id}");
+        return Err(invalid(format!(
+            "job {id}'s result (commit {}) is no longer in the repository: its branch {branch} \
+             was removed. Start a fresh delegate job",
+            commit.get(..12).unwrap_or(&commit)
+        ))
+        .next_step(secondo_core::NextStep::tool(
+            "secondo_delegate",
+            json!({"continue_from": null}),
+        )));
+    }
     // A job that continued another carries the chain's start.
     let origin_base = result["chain_base"]
         .as_str()
