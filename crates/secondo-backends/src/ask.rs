@@ -218,10 +218,16 @@ pub struct NativeReviewRequest {
     pub inherit_sandbox: bool,
 }
 
-/// Build a `codex exec review` job. It takes no prompt and no output
-/// schema (codex-cli 0.177.4 rejects `--output-schema` here and a prompt
-/// together with `--commit` or `--base`), so the prose result is parsed.
-pub fn native_review_job(req: NativeReviewRequest) -> AskJob {
+/// Build a native review job on `backend`, `None` when it has no built-in
+/// reviewer. A thin wrapper over [`crate::Backend::native_review`].
+pub fn native_review_job(backend: BackendKind, req: NativeReviewRequest) -> Option<AskJob> {
+    crate::backend(backend).native_review(req)
+}
+
+/// A `codex exec review` job. It takes no prompt and no output schema
+/// (codex-cli 0.177.4 rejects `--output-schema` here and a prompt together
+/// with `--commit` or `--base`), so the prose result is parsed.
+pub(crate) fn codex_native_review(req: NativeReviewRequest) -> AskJob {
     let mut warnings = req.warnings.clone();
     warnings
         .push("native review: Codex reports no confidence and no recommendation field".to_string());
@@ -367,8 +373,19 @@ pub struct AskJob {
     pub resolved: Resolved,
 }
 
-/// Build an ask job.
+/// Build an ask job: a new session, or a resumed one when `req.resume` is
+/// set. A thin wrapper over [`crate::Backend`].
 pub fn ask_job(req: AskRequest) -> AskJob {
+    let backend = crate::backend(req.backend);
+    match req.resume.clone() {
+        Some(session) => backend.resume(req, &session),
+        None => backend.start(req),
+    }
+}
+
+/// What every ask job starts from: the resolved settings, the result shape
+/// and the warnings so far.
+fn common(req: &AskRequest) -> (Resolved, Shape, Vec<String>) {
     let resolved = Resolved {
         model: req.model.clone(),
         effort: req.effort.clone(),
@@ -376,115 +393,124 @@ pub fn ask_job(req: AskRequest) -> AskJob {
         sandbox: sandbox_name(req.inherit_sandbox),
         cli_version: req.cli_version.clone(),
     };
-    let shape = Shape::from_request(req.structured.as_ref());
-    let mut warnings = req.warnings.clone();
-    match req.backend {
-        BackendKind::Claude => {
-            let session_id = req
-                .resume
-                .clone()
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            if req.profile.is_some() {
-                warnings.push("Claude Code has no profiles; `profile` was ignored".to_string());
-            }
-            let mut args =
-                claude_ask_args(&session_id, req.model.as_deref(), req.effort.as_deref());
-            if req.resume.is_some()
-                && let Some(flag) = args.iter_mut().find(|a| *a == "--session-id")
-            {
-                *flag = "--resume".to_string();
-            }
-            if let Some(s) = &req.structured {
-                args.extend(["--json-schema".to_string(), s.schema.to_string()]);
-                if let Some(dir) = &s.read_dir {
-                    args.extend(["--add-dir".to_string(), dir.display().to_string()]);
-                }
-            }
-            if !req.persist_session {
-                args.push("--no-session-persistence".to_string());
-            }
-            if req.inherit_sandbox {
-                drop_pairs(&mut args, &CLAUDE_READ_ONLY);
-            }
-            args.extend(req.extra_args.iter().cloned());
-            AskJob {
-                spec: ProcessSpec {
-                    program: req.program.clone(),
-                    args,
-                    env: Vec::new(),
-                    cwd: req.workspace.clone(),
-                    stdin: Some(req.prompt),
-                },
-                parser: keep_session_if(
-                    req.persist_session,
-                    Box::new(ClaudeParser::new(Some(session_id), warnings, shape)),
-                ),
-                resolved,
-            }
+    (
+        resolved,
+        Shape::from_request(req.structured.as_ref()),
+        req.warnings.clone(),
+    )
+}
+
+/// A Claude Code ask job; `req.resume` picks a session to resume.
+pub(crate) fn claude_job(req: AskRequest) -> AskJob {
+    let (resolved, shape, mut warnings) = common(&req);
+    let session_id = req
+        .resume
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if req.profile.is_some() {
+        warnings.push("Claude Code has no profiles; `profile` was ignored".to_string());
+    }
+    let mut args = claude_ask_args(&session_id, req.model.as_deref(), req.effort.as_deref());
+    if req.resume.is_some()
+        && let Some(flag) = args.iter_mut().find(|a| *a == "--session-id")
+    {
+        *flag = "--resume".to_string();
+    }
+    if let Some(s) = &req.structured {
+        args.extend(["--json-schema".to_string(), s.schema.to_string()]);
+        if let Some(dir) = &s.read_dir {
+            args.extend(["--add-dir".to_string(), dir.display().to_string()]);
         }
-        BackendKind::Codex => {
-            let secondo_entries = codex_secondo_entries(req.codex_home.as_deref());
-            let mut args = match &req.resume {
-                Some(id) => codex_resume_args(
-                    id,
-                    req.model.as_deref(),
-                    req.effort.as_deref(),
-                    req.profile.as_deref(),
-                    &secondo_entries,
-                ),
-                None => codex_ask_args(
-                    &req.workspace,
-                    req.model.as_deref(),
-                    req.effort.as_deref(),
-                    req.profile.as_deref(),
-                    &secondo_entries,
-                ),
-            };
-            // Options go before the trailing `-` (and, when resuming, before
-            // the thread ID).
-            let tail = if req.resume.is_some() { 2 } else { 1 };
-            if let Some(s) = &req.structured {
-                match std::fs::write(&s.schema_file, s.schema.to_string()) {
-                    Ok(()) => {
-                        let at = args.len() - tail;
-                        args.splice(
-                            at..at,
-                            ["--output-schema".to_string(), s.schema_file.display().to_string()],
-                        );
-                    }
-                    Err(e) => warnings.push(format!(
-                        "could not write the output schema, so the result may not be structured: {e}"
-                    )),
-                }
-            }
-            if !req.persist_session {
+    }
+    if !req.persist_session {
+        args.push("--no-session-persistence".to_string());
+    }
+    if req.inherit_sandbox {
+        drop_pairs(&mut args, &CLAUDE_READ_ONLY);
+    }
+    args.extend(req.extra_args.iter().cloned());
+    AskJob {
+        spec: ProcessSpec {
+            program: req.program.clone(),
+            args,
+            env: Vec::new(),
+            cwd: req.workspace.clone(),
+            stdin: Some(req.prompt),
+        },
+        parser: keep_session_if(
+            req.persist_session,
+            Box::new(ClaudeParser::new(Some(session_id), warnings, shape)),
+        ),
+        resolved,
+    }
+}
+
+/// A Codex ask job; `req.resume` picks a thread to resume.
+pub(crate) fn codex_job(req: AskRequest) -> AskJob {
+    let (resolved, shape, mut warnings) = common(&req);
+    let secondo_entries = codex_secondo_entries(req.codex_home.as_deref());
+    let mut args = match &req.resume {
+        Some(id) => codex_resume_args(
+            id,
+            req.model.as_deref(),
+            req.effort.as_deref(),
+            req.profile.as_deref(),
+            &secondo_entries,
+        ),
+        None => codex_ask_args(
+            &req.workspace,
+            req.model.as_deref(),
+            req.effort.as_deref(),
+            req.profile.as_deref(),
+            &secondo_entries,
+        ),
+    };
+    // Options go before the trailing `-` (and, when resuming, before
+    // the thread ID).
+    let tail = if req.resume.is_some() { 2 } else { 1 };
+    if let Some(s) = &req.structured {
+        match std::fs::write(&s.schema_file, s.schema.to_string()) {
+            Ok(()) => {
                 let at = args.len() - tail;
-                args.insert(at, "--ephemeral".to_string());
+                args.splice(
+                    at..at,
+                    [
+                        "--output-schema".to_string(),
+                        s.schema_file.display().to_string(),
+                    ],
+                );
             }
-            if req.inherit_sandbox {
-                drop_pairs(&mut args, &CODEX_READ_ONLY);
-            }
-            let at = args.len() - tail;
-            args.splice(at..at, req.extra_args.iter().cloned());
-            AskJob {
-                spec: ProcessSpec {
-                    program: req.program.clone(),
-                    args,
-                    env: req
-                        .codex_home
-                        .iter()
-                        .map(|h| ("CODEX_HOME".to_string(), h.display().to_string()))
-                        .collect(),
-                    cwd: req.workspace.clone(),
-                    stdin: Some(req.prompt),
-                },
-                parser: keep_session_if(
-                    req.persist_session,
-                    Box::new(CodexParser::new(warnings, shape)),
-                ),
-                resolved,
-            }
+            Err(e) => warnings.push(format!(
+                "could not write the output schema, so the result may not be structured: {e}"
+            )),
         }
+    }
+    if !req.persist_session {
+        let at = args.len() - tail;
+        args.insert(at, "--ephemeral".to_string());
+    }
+    if req.inherit_sandbox {
+        drop_pairs(&mut args, &CODEX_READ_ONLY);
+    }
+    let at = args.len() - tail;
+    args.splice(at..at, req.extra_args.iter().cloned());
+    AskJob {
+        spec: ProcessSpec {
+            program: req.program.clone(),
+            args,
+            env: req
+                .codex_home
+                .iter()
+                .map(|h| ("CODEX_HOME".to_string(), h.display().to_string()))
+                .collect(),
+            cwd: req.workspace.clone(),
+            stdin: Some(req.prompt),
+        },
+        parser: keep_session_if(
+            req.persist_session,
+            Box::new(CodexParser::new(warnings, shape)),
+        ),
+        resolved,
     }
 }
 

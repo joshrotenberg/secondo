@@ -5,12 +5,14 @@
 //! `secondo_backends` tool and `secondo doctor`.
 
 pub mod ask;
+mod backend;
 mod claude;
 mod codex;
 pub mod findings;
 mod probe;
 mod run;
 
+pub use backend::{Backend, Capabilities, ClaudeBackend, CodexBackend, backend};
 pub use probe::{
     Auth, AuthState, BackendKind, Probe, ProbeConfig, VersionStatus, executable, probe, probe_all,
 };

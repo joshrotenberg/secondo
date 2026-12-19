@@ -225,8 +225,8 @@ pub fn executable(kind: BackendKind, config: &ProbeConfig) -> Result<PathBuf, St
 /// Probe every backend, concurrently.
 pub async fn probe_all(config: &ProbeConfig) -> Vec<Probe> {
     let (claude, codex) = tokio::join!(
-        probe(BackendKind::Claude, config),
-        probe(BackendKind::Codex, config)
+        crate::backend(BackendKind::Claude).probe(config),
+        crate::backend(BackendKind::Codex).probe(config)
     );
     vec![claude, codex]
 }
