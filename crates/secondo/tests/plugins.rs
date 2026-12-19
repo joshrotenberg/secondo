@@ -1,0 +1,211 @@
+//! The host plugins in `plugins/` and the marketplaces that list them.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// A text file with line endings normalized, for checkouts that turn LF
+/// into CRLF.
+fn text(path: &Path) -> String {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .replace("\r\n", "\n")
+}
+
+fn json(path: &str) -> Value {
+    let p = root().join(path);
+    let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+/// Tool names registered by the server, read from its source.
+fn tools() -> Vec<String> {
+    let mut out = Vec::new();
+    for src in ["src/serve.rs", "src/review.rs"] {
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(src)).unwrap();
+        for part in text.split("ToolBuilder::new(\"").skip(1) {
+            out.push(part.split('"').next().unwrap().to_string());
+        }
+    }
+    assert!(out.len() >= 7, "{out:?}");
+    out
+}
+
+#[test]
+fn marketplaces_point_at_the_plugins() {
+    let claude = json(".claude-plugin/marketplace.json");
+    let source = claude["plugins"][0]["source"].as_str().unwrap();
+    assert!(
+        root()
+            .join(source)
+            .join(".claude-plugin/plugin.json")
+            .is_file()
+    );
+    let codex = json(".agents/plugins/marketplace.json");
+    let source = codex["plugins"][0]["source"]["path"].as_str().unwrap();
+    assert!(
+        root()
+            .join(source)
+            .join(".codex-plugin/plugin.json")
+            .is_file()
+    );
+    for m in [&claude, &codex] {
+        assert_eq!(m["name"], "secondo");
+        assert_eq!(m["plugins"][0]["name"], "secondo");
+    }
+}
+
+#[test]
+fn codex_manifest_paths_resolve() {
+    let m = json("plugins/codex/.codex-plugin/plugin.json");
+    for key in ["hooks", "mcpServers", "skills"] {
+        let rel = m[key].as_str().unwrap();
+        assert!(
+            root().join("plugins/codex").join(rel).exists(),
+            "{key}: {rel}"
+        );
+    }
+}
+
+#[test]
+fn mcp_entries_run_secondo_serve() {
+    for host in ["claude", "codex"] {
+        let m = json(&format!("plugins/{host}/.mcp.json"));
+        let s = &m["mcpServers"]["secondo"];
+        assert_eq!(s["command"], "secondo");
+        assert_eq!(s["args"], serde_json::json!(["serve"]));
+    }
+    let codex = json("plugins/codex/.mcp.json");
+    let s = &codex["mcpServers"]["secondo"];
+    // With approval_policy never, codex exec fails MCP calls unless approved.
+    assert_eq!(s["default_tools_approval_mode"], "approve");
+    // Longer than the longest wait_seconds (600), so a waiting call is not cut.
+    assert!(s["tool_timeout_sec"].as_u64().unwrap() > 600);
+}
+
+#[test]
+fn hooks_name_their_host_and_handled_events() {
+    let handled = [
+        "SessionStart",
+        "SessionEnd",
+        "UserPromptSubmit",
+        "PostToolUse",
+    ];
+    for host in ["claude", "codex"] {
+        let h = json(&format!("plugins/{host}/hooks/hooks.json"));
+        let events = h["hooks"].as_object().unwrap();
+        assert_eq!(events.len(), handled.len());
+        for (event, groups) in events {
+            assert!(handled.contains(&event.as_str()), "{event}");
+            for group in groups.as_array().unwrap() {
+                for hook in group["hooks"].as_array().unwrap() {
+                    // `exec` keeps the hook a direct child of the host, which
+                    // is how it finds its server.
+                    assert_eq!(hook["command"], format!("exec secondo hook --host {host}"));
+                    assert!(hook["timeout"].as_u64().unwrap() <= 5);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn both_plugins_ship_the_same_skill() {
+    let a = text(&root().join("plugins/claude/skills/secondo/SKILL.md"));
+    let b = text(&root().join("plugins/codex/skills/secondo/SKILL.md"));
+    assert_eq!(a, b, "plugins/*/skills/secondo/SKILL.md differ");
+    assert!(a.starts_with("---\nname: secondo\ndescription: "));
+    let tools = tools();
+    for word in a.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        if word.starts_with("secondo_") {
+            assert!(
+                tools.iter().any(|t| t == word),
+                "skill names unknown tool {word}"
+            );
+        }
+    }
+}
+
+#[test]
+fn slash_commands_call_real_tools_and_stay_visible_to_the_agent() {
+    let tools = tools();
+    let dir = root().join("plugins/claude/commands");
+    let mut n = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let text = text(&path);
+        assert!(text.starts_with("---\ndescription: "), "{}", path.display());
+        assert!(
+            !text.contains("disable-model-invocation"),
+            "{}",
+            path.display()
+        );
+        let named: Vec<&str> = text
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|w| w.starts_with("secondo_"))
+            .collect();
+        assert!(!named.is_empty(), "{} names no tool", path.display());
+        for w in named {
+            assert!(
+                tools.iter().any(|t| t == w),
+                "{}: unknown tool {w}",
+                path.display()
+            );
+        }
+        n += 1;
+    }
+    assert!(n >= 5);
+}
+
+#[test]
+fn plugin_install_runs_the_host_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join(format!(
+        "secondo-fake-codex{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    std::fs::copy(env!("CARGO_BIN_EXE_secondo"), &fake).unwrap();
+    std::fs::write(dir.path().join("secondo-fake-codex.script"), "").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+        .args(["plugin", "install", "--host", "codex"])
+        .env("SECONDO_CODEX_BIN", &fake)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("plugin marketplace add joshrotenberg/secondo"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("/hooks"), "{stdout}");
+    let last = std::fs::read_to_string(dir.path().join("secondo-fake-codex.args")).unwrap();
+    assert_eq!(
+        last.lines().collect::<Vec<_>>(),
+        ["plugin", "add", "secondo@secondo"]
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+        .args(["plugin", "install", "--host", "other"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let snippet: Value = serde_json::from_str(&stdout[stdout.find('{').unwrap()..]).unwrap();
+    assert_eq!(snippet["mcpServers"]["secondo"]["command"], "secondo");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+        .args(["plugin", "install", "--host", "nope"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+}

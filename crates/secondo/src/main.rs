@@ -5,6 +5,7 @@ mod context;
 mod doctor;
 mod fake;
 mod hook;
+mod plugin;
 mod review;
 mod serve;
 
@@ -20,6 +21,7 @@ Usage: secondo <command>
 Commands:
   serve     Run the MCP server over stdio
   hook      Handle a host hook event (secondo hook --host claude|codex)
+  plugin    Install the host plugin (secondo plugin install --host claude|codex|other)
   doctor    Check backend CLIs and sign-in
   version   Print the version";
 
@@ -55,6 +57,10 @@ async fn real_main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("plugin") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            plugin::run(&args)
+        }
         Some("doctor") => {
             let probes = probe_all(&ProbeConfig::from_env()).await;
             print!("{}", doctor::render(&probes));

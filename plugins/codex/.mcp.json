@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "secondo": {
+      "type": "stdio",
+      "command": "secondo",
+      "args": ["serve"],
+      "default_tools_approval_mode": "approve",
+      "tool_timeout_sec": 660
+    }
+  }
+}

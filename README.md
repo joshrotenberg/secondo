@@ -45,8 +45,41 @@ codex: 0.177.4 (tested), signed in (ChatGPT)
   path: /Users/you/.local/bin/codex
 ```
 
-secondo finds `claude` and `codex` on `PATH`. Until the config file exists,
-these environment variables change its defaults:
+### Host plugins
+
+The plugins add the MCP server, the hooks, a skill and (in Claude Code) slash
+commands. Both run the `secondo` on your `PATH`.
+
+Claude Code:
+
+```bash
+claude plugin marketplace add joshrotenberg/secondo
+claude plugin install secondo@secondo
+```
+
+Or in a session: `/plugin install secondo --marketplace joshrotenberg/secondo`.
+Slash commands: `/secondo:review`, `/secondo:challenge`, `/secondo:ask`,
+`/secondo:jobs`, `/secondo:setup`.
+
+Codex:
+
+```bash
+codex plugin marketplace add joshrotenberg/secondo
+codex plugin add secondo@secondo
+```
+
+Codex runs plugin hooks only after you trust them in `/hooks`. The plugin's
+MCP entry sets `default_tools_approval_mode = "approve"` and a tool timeout
+above the longest wait.
+
+`secondo plugin install --host claude|codex` runs the same two commands
+(`--dry-run` prints them). Any other MCP client: `secondo plugin install
+--host other` prints the server entry to add.
+
+### Environment
+
+secondo finds `claude` and `codex` on `PATH`. These environment variables
+change its defaults:
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -128,9 +161,8 @@ secondo never silently starts over.
 
 ## Hooks
 
-`secondo hook --host claude|codex` handles host hook events. The plugin that
-registers it comes next; until then, add it to the host's hook settings by
-hand.
+`secondo hook --host claude|codex` handles host hook events. The host
+plugins register it.
 
 - **Session** (`SessionStart`, `SessionEnd`) records the session. After
   compaction or a resume it lists jobs that are still running.
