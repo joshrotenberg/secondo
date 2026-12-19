@@ -144,7 +144,7 @@ fn handle(host: Host) -> Option<String> {
                     .flatten()
                     .is_some()
                 && db
-                    .take_stop_note(host.as_str(), id, tree_fingerprint(&cwd).as_deref())
+                    .take_stop_note(host.as_str(), id, tree_fingerprint(&cwd).is_some())
                     .unwrap_or(false)
             {
                 lines.push(STOP_REVIEW_NOTE.to_string());

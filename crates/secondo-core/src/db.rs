@@ -456,7 +456,8 @@ impl Db {
     /// Take the stop gate for a host session: true, and the time and tree
     /// recorded, when it has not fired within `interval_ms` and the working
     /// tree `tree` differs from the last gated one. One statement, so two
-    /// hooks cannot both take it.
+    /// hooks cannot both take it. Taking it clears a pending note: note
+    /// mode sets it again, and other modes have dealt with these changes.
     pub fn take_stop_gate(
         &self,
         host: &str,
@@ -470,7 +471,7 @@ impl Db {
                 .execute(
                     "INSERT INTO stop_gates (host, session_id, at, tree) VALUES (?1, ?2, ?3, ?5)
                      ON CONFLICT (host, session_id) DO UPDATE
-                     SET at = excluded.at, tree = excluded.tree
+                     SET at = excluded.at, tree = excluded.tree, note_pending = 0
                      WHERE stop_gates.at <= ?3 - ?4 AND stop_gates.tree <> excluded.tree",
                     params![host, session_id, now, interval_ms, tree],
                 )
@@ -507,36 +508,19 @@ impl Db {
     }
 
     /// Take the session's pending review suggestion: true once per note,
-    /// and only while the working tree is still `tree`, the one the note
-    /// was left for. A note for changes that were committed, discarded or
-    /// changed since is dropped.
-    pub fn take_stop_note(
-        &self,
-        host: &str,
-        session_id: &str,
-        tree: Option<&str>,
-    ) -> DbResult<bool> {
+    /// and only while the working tree still has uncommitted changes
+    /// (`dirty`). A note for changes that were committed or discarded is
+    /// dropped.
+    pub fn take_stop_note(&self, host: &str, session_id: &str, dirty: bool) -> DbResult<bool> {
         self.with(|c| {
-            let tx = c
-                .transaction_with_behavior(TransactionBehavior::Immediate)
+            let changed = c
+                .execute(
+                    "UPDATE stop_gates SET note_pending = 0
+                     WHERE host = ?1 AND session_id = ?2 AND note_pending = 1",
+                    params![host, session_id],
+                )
                 .map_err(err)?;
-            let changed = match tree {
-                Some(tree) => tx
-                    .execute(
-                        "UPDATE stop_gates SET note_pending = 0
-                         WHERE host = ?1 AND session_id = ?2 AND note_pending = 1 AND tree = ?3",
-                        params![host, session_id, tree],
-                    )
-                    .map_err(err)?,
-                None => 0,
-            };
-            tx.execute(
-                "UPDATE stop_gates SET note_pending = 0 WHERE host = ?1 AND session_id = ?2",
-                params![host, session_id],
-            )
-            .map_err(err)?;
-            tx.commit().map_err(err)?;
-            Ok(changed == 1)
+            Ok(changed == 1 && dirty)
         })
     }
 

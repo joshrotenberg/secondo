@@ -1892,10 +1892,26 @@ async fn stop_review_note_is_dropped_when_the_changes_are_gone() {
     let (out, _) = hook(dir.path(), "claude", &prompt, &[]);
     assert!(out.is_empty(), "stale note after the mode came back: {out}");
 
-    // Changes still there: the note is delivered.
+    // Changes still there, even staged: the note is delivered.
     std::fs::write(work.join("notes.txt"), "The answer is 45.\n").unwrap();
     hook(dir.path(), "claude", &stop, &[]);
+    git(&work, &["add", "notes.txt"]);
     let (out, _) = hook(dir.path(), "claude", &prompt, &[]);
-    assert!(out.contains("secondo_review"), "{out}");
+    assert!(out.contains("secondo_review"), "staged: {out}");
+
+    // A note left in note mode, then block mode gates new changes: the
+    // note is not replayed when note mode comes back.
+    std::fs::write(work.join("notes.txt"), "The answer is 46.\n").unwrap();
+    hook(dir.path(), "claude", &stop, &[]);
+    config("true");
+    std::fs::write(work.join("notes.txt"), "The answer is 47.\n").unwrap();
+    let (out, _) = hook(dir.path(), "claude", &stop, &[]);
+    assert!(out.contains("block"), "block mode gates: {out}");
+    config("\"note\"");
+    let (out, _) = hook(dir.path(), "claude", &prompt, &[]);
+    assert!(
+        out.is_empty(),
+        "already sent for review in block mode: {out}"
+    );
     server.close().await;
 }
