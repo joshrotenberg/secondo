@@ -83,8 +83,13 @@ fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(e) => {
-            // A hook never fails the host, whatever it was given.
-            if std::env::args().nth(1).as_deref() == Some("hook") {
+            // A hook never fails the host, whatever it was given. Help and
+            // version requests are not failures, so they still print.
+            let display = matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            );
+            if !display && std::env::args().nth(1).as_deref() == Some("hook") {
                 return ExitCode::SUCCESS;
             }
             e.exit();
