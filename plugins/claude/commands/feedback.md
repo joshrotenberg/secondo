@@ -7,25 +7,29 @@ or general feedback.
 
 1. Run `secondo feedback` in the shell. It prints versions, the `secondo
    doctor` report and recent job metadata, with the home directory shown as
-   `~`. It holds no prompts, results or account details. If `secondo` is not
-   on `PATH`, say so and continue without it.
+   `~`. If `secondo` is not on `PATH`, say so and continue without it.
 2. Ask the user what happened or what they want, unless they already said.
-   Decide which kind it is: bug, feature or feedback.
-3. Draft the issue with a short title and these headings, in this order:
+   Decide which kind it is (bug, feature or feedback) and which area:
+   `review`, `delegate`, `config`, `cli`, `mcp` or `ci`.
+3. Draft the issue. The title is `fix(<area>): `, `feat(<area>): ` or
+   `chore(<area>): ` for a bug, feature or feedback, then a short
+   description. Use these headings, in this order:
    - Bug: `### What happened`, `### What you expected`,
      `### Steps to reproduce`, `### Environment`
    - Feature: `### Problem`, `### Proposal`, `### Alternatives`,
      `### Environment`
    - Feedback: `### Feedback`, `### Environment`
 
-   Put the `secondo feedback` output under `### Environment`. Leave out
-   anything private the user pasted, such as file contents, tokens, names
-   or internal hostnames, and point out what you left out.
-4. Show the whole draft and ask whether to open it. Change it as the user
+   Put the `secondo feedback` output under `### Environment`.
+4. Check the draft for private details before showing it. The report still
+   holds repository and project paths, paths outside the home directory and
+   config error text, and anything you took from the session (secondo
+   results, diffs, file contents) may be private. List each such item for
+   the user and ask whether to keep it; remove it if they say no.
+5. Show the whole draft and ask whether to open it. Change it as the user
    asks. Do nothing more until they say yes.
-5. When they say yes: if `gh auth status` succeeds, run
+6. When they say yes: if `gh auth status` succeeds, run
    `gh issue create --repo joshrotenberg/secondo --title ... --body-file ...`
-   with the label `bug`, `enhancement` or `feedback`, and give the link.
-   Otherwise give a link to
+   and give the link. Otherwise give a link to
    `https://github.com/joshrotenberg/secondo/issues/new?template=<bug|feature|feedback>.yml&title=<title>`
    with the title URL-encoded, and the body to paste into the form.

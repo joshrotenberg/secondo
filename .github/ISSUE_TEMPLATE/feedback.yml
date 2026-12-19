@@ -1,7 +1,21 @@
 name: Feedback
 description: Anything else about using secondo
-labels: [feedback]
+title: "chore(area): "
 body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: The part of secondo this is about. Replace `area` in the title with it.
+      options:
+        - review (ask, review, challenge, the stop review gate)
+        - delegate (secondo_delegate)
+        - config (config files, secondo_config)
+        - cli (CLI commands, doctor, host plugins, setup)
+        - mcp (MCP server, tool arguments, jobs, backends)
+        - ci (CI, release, packaging)
+    validations:
+      required: true
   - type: textarea
     id: feedback
     attributes:
@@ -14,4 +28,3 @@ body:
     attributes:
       label: Environment
       description: Optional. The output of `secondo feedback`.
-      render: markdown

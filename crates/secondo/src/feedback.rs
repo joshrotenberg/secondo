@@ -28,20 +28,69 @@ const FORM_FIELDS: &[(&str, &str, &str)] = &[
 /// How many recent jobs the report lists.
 const RECENT_JOBS: usize = 10;
 
-/// Replace the home directory with `~` wherever it appears.
+/// Replace the home directory with `~` where it is a whole path prefix,
+/// and cut the detail after ` - ` in a sign-in method (Codex prints a masked
+/// API key there).
 pub fn redact(text: &str, home: Option<&Path>) -> String {
-    let Some(home) = home.map(|h| h.display().to_string()) else {
-        return text.to_string();
+    let mut out = text.to_string();
+    if let Some(home) = home {
+        let mut forms = vec![home.display().to_string()];
+        if let Ok(real) = home.canonicalize() {
+            forms.push(real.display().to_string());
+        }
+        // Windows paths may also appear with forward slashes.
+        for i in 0..forms.len() {
+            forms.push(forms[i].replace('\\', "/"));
+        }
+        forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+        forms.dedup();
+        for form in forms.iter().filter(|f| f.len() > 1) {
+            out = replace_prefix(&out, form);
+        }
+    }
+    out.lines()
+        .map(|line| match (line.find("signed in ("), line.rfind(')')) {
+            (Some(start), Some(end)) if end > start => {
+                let inner = &line[start..end];
+                match inner.find(" - ") {
+                    Some(cut) => format!("{}{}", &line[..start + cut], &line[end..]),
+                    None => line.to_string(),
+                }
+            }
+            _ => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + if out.ends_with('\n') { "\n" } else { "" }
+}
+
+/// Replace `home` with `~` where the next character ends a path component.
+/// On Windows the match ignores case.
+fn replace_prefix(text: &str, home: &str) -> String {
+    let fold = |s: &str| {
+        if cfg!(windows) {
+            s.to_ascii_lowercase()
+        } else {
+            s.to_string()
+        }
     };
-    if home.len() < 2 {
-        return text.to_string();
+    let (hay, needle) = (fold(text), fold(home));
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    let mut from = 0;
+    while let Some(i) = hay[from..].find(&needle).map(|i| i + from) {
+        let end = i + needle.len();
+        let boundary = hay[end..].chars().next().is_none_or(|c| {
+            matches!(c, '/' | '\\') || !(c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        });
+        if boundary {
+            out.push_str(&text[last..i]);
+            out.push('~');
+            last = end;
+        }
+        from = end;
     }
-    let mut out = text.replace(&home, "~");
-    // Windows paths may also appear with forward slashes.
-    let forward = home.replace('\\', "/");
-    if forward != home {
-        out = out.replace(&forward, "~");
-    }
+    out.push_str(&text[last..]);
     out
 }
 
@@ -84,7 +133,7 @@ pub fn render(
     jobs: Option<&[JobRecord]>,
     home: Option<&Path>,
 ) -> String {
-    let mut out = String::from("### Environment\n\n");
+    let mut out = String::new();
     out.push_str(&format!("- secondo {}\n", env!("CARGO_PKG_VERSION")));
     out.push_str(&format!(
         "- OS: {} {}\n",
@@ -137,10 +186,21 @@ mod tests {
         let home = Path::new("/Users/someone");
         let text = "workspace /Users/someone/code/app and /Users/someone";
         assert_eq!(redact(text, Some(home)), "workspace ~/code/app and ~");
+        // Not a path prefix: another user whose name starts the same way.
+        assert_eq!(redact("/Users/someone2/x", Some(home)), "/Users/someone2/x");
         let win = Path::new(r"C:\Users\someone");
         assert_eq!(
             redact(r"C:\Users\someone\x and C:/Users/someone/y", Some(win)),
             r"~\x and ~/y"
+        );
+    }
+
+    #[test]
+    fn a_masked_api_key_after_the_sign_in_method_is_cut() {
+        let text = "codex: 0.179.0, signed in (an API key - sk-abc***xyz)\nnext\n";
+        assert_eq!(
+            redact(text, None),
+            "codex: 0.179.0, signed in (an API key)\nnext\n"
         );
     }
 

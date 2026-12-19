@@ -372,8 +372,8 @@ secondo feedback
 It prints the secondo and backend versions, the OS, the `secondo doctor`
 report and the last 10 jobs (ID, kind, backend, state, duration, error code,
 sandbox), with your home directory shown as `~`. It holds no prompts,
-results or error messages. Read it before you post it: the doctor report
-names your config and repository paths.
+results or job error messages. Read it before you post it: the doctor report
+names your config and repository paths and quotes config file errors.
 
 ## License
 
