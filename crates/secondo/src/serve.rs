@@ -551,7 +551,8 @@ pub fn router(app: Arc<App>) -> McpRouter {
             .extractor_handler(
                 Arc::clone(&app),
                 |State(app): State<Arc<App>>,
-                 Args(input): Args<crate::config_tool::ConfigInput>| async move {
+                 Args(args): Args<crate::config_tool::ConfigInput>| async move {
+                    let input = take_args!(args);
                     let workspace = refuse_unknown(&input.unknown, "", "").and_then(|()| {
                         resolve_workspace(input.workspace.as_deref(), &app.default_workspace)
                     });
