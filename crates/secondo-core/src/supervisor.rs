@@ -155,7 +155,7 @@ impl Supervisor {
         let server_id = format!("s-{}", short_id());
         let now = now_ms();
         db.register_server(&server_id, std::process::id(), crate::parent_pid(), now)?;
-        db.fail_orphans(now, orphan_envelope)?;
+        sweep_orphans(&db, now);
         Ok(Arc::new(Supervisor {
             state_dir: config.state_dir.clone(),
             db,
@@ -198,7 +198,10 @@ impl Supervisor {
             loop {
                 interval.tick().await;
                 let Some(sup) = weak.upgrade() else { break };
-                let _ = sup.db.heartbeat(&sup.server_id, now_ms());
+                let now = now_ms();
+                let _ = sup.db.heartbeat(&sup.server_id, now);
+                let db = Arc::clone(&sup.db);
+                let _ = tokio::task::spawn_blocking(move || sweep_orphans(&db, now)).await;
             }
         });
     }
@@ -506,7 +509,11 @@ impl Supervisor {
             }
         };
         if let Some(pid) = tree.pid() {
-            let _ = self.db.set_pid(&info.id, pid);
+            let started = tokio::task::spawn_blocking(move || crate::start_time(pid))
+                .await
+                .ok()
+                .flatten();
+            let _ = self.db.set_pid(&info.id, pid, started.as_deref());
         }
 
         if let (Some(input), Some(mut stdin)) = (req.spec.stdin.as_ref(), tree.child.stdin.take()) {
@@ -690,13 +697,29 @@ fn final_envelope(record: JobRecord) -> Envelope {
 }
 
 /// The envelope for a job whose server went away while it ran.
+/// Fail the jobs of servers that went away, and kill the process groups
+/// they left, but only where the PID still belongs to the same process.
+fn sweep_orphans(db: &Db, now: i64) {
+    let Ok(orphans) = db.fail_orphans(now, orphan_envelope, crate::alive) else {
+        return;
+    };
+    for o in orphans {
+        if let (Some(pid), Some(started)) = (o.pid, o.pid_started.as_deref())
+            && crate::alive(pid)
+            && crate::start_time(pid).as_deref() == Some(started)
+        {
+            crate::kill_group(pid);
+        }
+    }
+}
+
 fn orphan_envelope(record: &JobRecord) -> Envelope {
     let mut info = record.info.clone();
     info.state = JobState::Failed;
     let mut warnings = Vec::new();
     if let Some(pid) = record.pid {
         warnings.push(format!(
-            "the backend process (PID {pid}) may still be running"
+            "the backend process group (PID {pid}) was stopped if it was still running"
         ));
     }
     Envelope {

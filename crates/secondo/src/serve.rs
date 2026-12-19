@@ -369,12 +369,57 @@ pub async fn run() -> Result<(), tower_mcp::BoxError> {
     if let Ok(sup) = &app.supervisor {
         sup.spawn_heartbeat();
     }
-    let result = StdioTransport::new(router(Arc::clone(&app))).run().await;
+    let mut transport = StdioTransport::new(router(Arc::clone(&app)));
+    let transport = transport.run();
+    let result = tokio::select! {
+        r = transport => Some(r),
+        () = shutdown_signal() => None,
+    };
     if let Ok(sup) = &app.supervisor {
         sup.shutdown().await;
     }
-    result?;
+    match result {
+        Some(r) => r?,
+        // The stdin reader may still be blocked in a read that never ends;
+        // the jobs are gone, so leave now.
+        None => std::process::exit(0),
+    }
     Ok(())
+}
+
+/// SIGTERM, SIGINT or SIGHUP; Ctrl-C or console close on Windows.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::hangup()),
+        ) else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+            _ = hup.recv() => {}
+        }
+    }
+    #[cfg(windows)]
+    {
+        let (Ok(mut c), Ok(mut close)) = (
+            tokio::signal::windows::ctrl_c(),
+            tokio::signal::windows::ctrl_close(),
+        ) else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = c.recv() => {}
+            _ = close.recv() => {}
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    std::future::pending::<()>().await
 }
 
 async fn ask(app: &App, ctx: &Context, input: AskInput) -> Envelope {
