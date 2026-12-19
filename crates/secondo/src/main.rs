@@ -131,36 +131,12 @@ async fn real_main(command: Cmd) -> ExitCode {
             let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let (report, config_ok) = doctor::render_config(config::user_path().as_deref(), &cwd);
             print!("{report}");
-            let state_dir = secondo_core::default_state_dir();
-            let (report, state_ok) =
-                hosts::render_state(state_dir.as_deref().map_err(String::as_str));
+            let (report, state_ok) = hosts::render_setup(
+                &hosts::SetupPaths::from_env(),
+                &cwd,
+                config::user_path().as_deref(),
+            );
             print!("{report}");
-            let home = secondo_core::home_dir();
-            print!(
-                "{}",
-                hosts::render_claude(home.map(|h| h.join(".claude")).as_deref())
-            );
-            let codex_home = std::env::var_os("CODEX_HOME")
-                .filter(|v| !v.is_empty())
-                .map(std::path::PathBuf::from)
-                .or_else(|| secondo_core::home_dir().map(|h| h.join(".codex")));
-            let longest_wait = config::load(config::user_path().as_deref(), Some(&cwd))
-                .map(|c| {
-                    [
-                        config::Verb::Ask,
-                        config::Verb::Review,
-                        config::Verb::Challenge,
-                    ]
-                    .into_iter()
-                    .map(|v| c.wait_seconds(v).unwrap_or(serve::DEFAULT_WAIT_SECONDS))
-                    .max()
-                    .unwrap_or(serve::DEFAULT_WAIT_SECONDS)
-                })
-                .unwrap_or(serve::DEFAULT_WAIT_SECONDS);
-            print!(
-                "{}",
-                hosts::render_codex(codex_home.as_deref(), longest_wait)
-            );
             if probes.iter().any(|p| p.installed) && config_ok && state_ok {
                 ExitCode::SUCCESS
             } else {

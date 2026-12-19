@@ -18,7 +18,7 @@ what you do.
 | Review uncommitted, staged, branch or commit changes | `secondo_review` (`target`: `working_tree`, `staged`, `branch` with `base`, `commit` with `commit`) |
 | Pressure-test a plan, a design or an approach before building it | `secondo_challenge` (`subject.text`, `subject.paths`, or a git target) |
 | A question, a diagnosis, a second look at an answer | `secondo_ask` |
-| Which backends are installed and signed in | `secondo_backends` (free) |
+| Which backends are installed and signed in, and whether the plugin and its hooks are set up | `secondo_backends` (free) |
 | Follow, collect or stop a background job | `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` (free) |
 
 Useful arguments on every paid tool:
