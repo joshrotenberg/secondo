@@ -264,6 +264,9 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(invalid(format!("could not read {}: {e}", path.display()))),
     };
+    // Edit with LF line endings and write CRLF back if the file used it.
+    let crlf = old_text.contains("\r\n");
+    let old_text = old_text.replace("\r\n", "\n");
     let mut doc: toml_edit::DocumentMut = old_text
         .parse()
         .map_err(|e| invalid(format!("{} is not valid TOML: {e}", path.display())))?;
@@ -321,7 +324,7 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
         (Some(new), _) => {
             table.insert(last, toml_edit::Item::Value(new));
         }
-        (None, Some(item)) if item.is_table_like() => {
+        (None, Some(item)) if item.as_table_like().is_some_and(|t| !t.is_empty()) => {
             return Err(invalid(format!(
                 "`{}` in {} is a table, not a setting: remove its settings one at a time",
                 req.key,
@@ -330,6 +333,8 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
         }
         (None, _) => {
             table.remove(last);
+            // Drop tables the removal left empty.
+            prune_empty(doc.as_table_mut(), tables);
         }
     }
     let new_text = keep_leading_comment(&old_text, doc.to_string());
@@ -346,6 +351,11 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
             added.join("; ")
         )));
     }
+    let new_text = if crlf {
+        new_text.replace('\n', "\r\n")
+    } else {
+        new_text
+    };
     write_atomic(&target, &new_text)?;
     Ok(Change {
         key: req.key.clone(),
@@ -355,32 +365,64 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
     })
 }
 
-/// Keep the comment block at the top of the file (comment and blank lines
-/// before the first key or table) at the top: toml_edit writes a new key
-/// above it when nothing before it holds it.
+/// Remove the tables along `path` that are empty, deepest first.
+fn prune_empty(table: &mut dyn toml_edit::TableLike, path: &[&str]) {
+    let Some((first, rest)) = path.split_first() else {
+        return;
+    };
+    let empty = match table.get_mut(first).and_then(|i| i.as_table_like_mut()) {
+        Some(child) => {
+            prune_empty(child, rest);
+            child.is_empty()
+        }
+        None => false,
+    };
+    if empty {
+        table.remove(first);
+    }
+}
+
+/// Keep the file's header comment at the top. The header is the comment
+/// and blank lines before the first key or table, up to the last blank
+/// line in them; comment lines after that blank line belong to the first
+/// key or table. With no blank line the whole block is the header.
+/// toml_edit writes a new top-level key above the header when it is decor
+/// on a table, and drops it with the first key when that key is removed.
 fn keep_leading_comment(old_text: &str, new_text: String) -> String {
-    let leading: String = old_text
+    let leading: Vec<&str> = old_text
         .split_inclusive('\n')
         .take_while(|line| {
             let line = line.trim();
             line.is_empty() || line.starts_with('#')
         })
         .collect();
-    if !leading.contains('#') || new_text.starts_with(&leading) {
+    let split = match leading.iter().rposition(|l| l.trim().is_empty()) {
+        Some(i) if i + 1 < leading.len() => i + 1,
+        _ => leading.len(),
+    };
+    let header: String = leading[..split].concat();
+    let attached = split < leading.len();
+    if !header.contains('#') || new_text.starts_with(&header) {
         return new_text;
     }
-    match new_text.find(&leading) {
+    let mut out = header.clone();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    match new_text.find(&header) {
         Some(at) => {
-            let mut rest = new_text;
-            rest.replace_range(at..at + leading.len(), "");
-            let mut out = leading;
-            if !out.ends_with('\n') {
+            let (before, after) = (&new_text[..at], &new_text[at + header.len()..]);
+            out.push_str(before);
+            // Keep the first table's own comment apart from the new keys.
+            if attached && !before.is_empty() && !before.ends_with("\n\n") {
                 out.push('\n');
             }
-            out + &rest
+            out.push_str(after);
         }
-        None => new_text,
+        // Removed with the first key: put it back.
+        None => out.push_str(&new_text),
     }
+    out
 }
 
 /// A TOML value's text as JSON, for `before`.
@@ -686,6 +728,72 @@ mod tests {
                 "wait_seconds",
                 Value::from(3),
                 "# head\ndefault_backend = \"codex\"\nwait_seconds = 3\n",
+            ),
+        ] {
+            std::fs::write(&user, before).unwrap();
+            let out = run(Some(&user), dir.path(), Some(&set(key, value, Scope::User)));
+            assert!(out.ok, "{before:?}: {:?}", out.error);
+            assert_eq!(std::fs::read_to_string(&user).unwrap(), after, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn the_header_survives_removals_table_comments_and_crlf() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        for (before, key, value, after) in [
+            // #111: removing the first key keeps the header.
+            (
+                "# header\nwait_seconds = 1\n",
+                "wait_seconds",
+                Value::Null,
+                "# header\n",
+            ),
+            (
+                "# header\nwait_seconds = 1\n[claude]\nmodel=\"h\"\n",
+                "wait_seconds",
+                Value::Null,
+                "# header\n[claude]\nmodel=\"h\"\n",
+            ),
+            (
+                "# header\n\n# the wait\nwait_seconds = 1\ntimeout_seconds = 9\n",
+                "wait_seconds",
+                Value::Null,
+                "# header\n\ntimeout_seconds = 9\n",
+            ),
+            // #112: the comment right above a table stays with it.
+            (
+                "# h1\n# h2\n\n# about claude\n[claude]\nmodel=\"haiku\"\n",
+                "wait_seconds",
+                Value::from(3),
+                "# h1\n# h2\n\nwait_seconds = 3\n\n# about claude\n[claude]\nmodel=\"haiku\"\n",
+            ),
+            // #113: CRLF files keep the header on top and their line endings.
+            (
+                "# header\r\n[claude]\r\nmodel = \"h\"\r\n",
+                "wait_seconds",
+                Value::from(2),
+                "# header\r\nwait_seconds = 2\r\n[claude]\r\nmodel = \"h\"\r\n",
+            ),
+            // Removing a table's last key removes the table.
+            (
+                "wait_seconds = 1\n\n[claude]\nmodel = \"h\"\n",
+                "claude.model",
+                Value::Null,
+                "wait_seconds = 1\n",
+            ),
+            (
+                "[review.codex]\neffort = \"low\"\n",
+                "review.codex.effort",
+                Value::Null,
+                "",
+            ),
+            // An empty table can be removed by name.
+            (
+                "wait_seconds = 1\n[claude]\n",
+                "claude",
+                Value::Null,
+                "wait_seconds = 1\n",
             ),
         ] {
             std::fs::write(&user, before).unwrap();
