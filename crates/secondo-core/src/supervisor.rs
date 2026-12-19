@@ -518,14 +518,14 @@ impl Supervisor {
             .and_then(|h| h.progress.borrow().clone())
     }
 
-    /// Cancel every job this server owns, wait for them to end, and remove
-    /// the server record.
+    /// Cancel every job this server owns, wait for them to end, and mark
+    /// the server record stopped.
     pub async fn shutdown(&self) {
         let ids: Vec<String> = self.lock_running().keys().cloned().collect();
         for id in ids {
             let _ = tokio::time::timeout(Duration::from_secs(10), self.cancel(&id)).await;
         }
-        let _ = self.db.unregister_server(&self.server_id);
+        let _ = self.db.stop_server(&self.server_id, now_ms());
     }
 
     fn lock_running(&self) -> std::sync::MutexGuard<'_, HashMap<String, Handle>> {
