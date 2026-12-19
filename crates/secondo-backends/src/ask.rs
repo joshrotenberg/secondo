@@ -613,7 +613,10 @@ pub(crate) fn claude_job(req: AskRequest) -> AskJob {
         },
         parser: keep_session_if(
             req.persist_session,
-            Box::new(ClaudeParser::new(Some(session_id), warnings, shape)),
+            Box::new(ClaudeParser {
+                resumed: req.resume.is_some(),
+                ..ClaudeParser::new(Some(session_id), warnings, shape)
+            }),
         ),
         resolved,
     }
@@ -856,23 +859,37 @@ const SESSION_NOT_FOUND: [&str; 2] = [
 /// What fixes a failure that says the CLI has no usable sign-in. Claude
 /// Code 2.1.353 prints "Not logged in · Please run /login ..." and
 /// codex-cli 0.179.0 "Error: Not logged in. Run `codex login` ...". A
-/// rejected API key needs the key fixed, not a login.
+/// rejected API key needs the key fixed, not a login. Only a line that
+/// starts with the message counts, so a warning or panic that mentions it
+/// elsewhere does not relabel an unrelated failure.
 fn signed_out_fix(text: &str, login: &str, key_var: &str) -> Option<String> {
-    if text.contains("Invalid API key") {
-        Some(format!("check or unset {key_var}"))
-    } else if text.contains("Not logged in") {
-        Some(format!("run `{login}`"))
-    } else {
-        None
-    }
+    text.lines().find_map(|line| {
+        let line = line.trim();
+        let line = line.strip_prefix("Error: ").unwrap_or(line);
+        if line.starts_with("Invalid API key") {
+            Some(format!("check or unset {key_var}"))
+        } else if line.starts_with("Not logged in") {
+            Some(format!("run `{login}`"))
+        } else {
+            None
+        }
+    })
 }
 
-/// Turn a failure that says the CLI is not signed in into
-/// `backend_signed_out`, naming what fixes it.
-fn mark_signed_out(parsed: &mut Parsed, exit: &Exit, login: &str, key_var: &str) {
+/// Turn a failure whose own text, or a line of stderr, says the CLI is not
+/// signed in into `backend_signed_out`, naming what fixes it. `said` is the
+/// backend's error text before secondo adds its prefix.
+fn mark_signed_out(
+    parsed: &mut Parsed,
+    said: Option<&str>,
+    exit: &Exit,
+    login: &str,
+    key_var: &str,
+) {
     if let Some(error) = parsed.error.as_mut()
         && error.code == ErrorCode::BackendFailed
-        && let Some(fix) = signed_out_fix(&error.message, login, key_var)
+        && let Some(fix) = said
+            .and_then(|text| signed_out_fix(text, login, key_var))
             .or_else(|| signed_out_fix(&exit.stderr_tail, login, key_var))
     {
         error.code = ErrorCode::BackendSignedOut;
@@ -928,8 +945,12 @@ pub(crate) struct ClaudeParser {
     session_id: Option<String>,
     /// Whether Claude Code reported the session, so it exists.
     session_seen: bool,
+    /// The ID is the caller's `continue_from`, which exists already.
+    resumed: bool,
     model: Option<String>,
     result: Option<(bool, String, Option<String>)>,
+    /// The result event's `api_error`, such as `no_credential`.
+    api_error: Option<String>,
     structured: Option<Value>,
     last_text: Option<String>,
     usage: Option<Usage>,
@@ -943,8 +964,10 @@ impl ClaudeParser {
             shape,
             session_id,
             session_seen: false,
+            resumed: false,
             model: None,
             result: None,
+            api_error: None,
             structured: None,
             last_text: None,
             usage: None,
@@ -962,7 +985,11 @@ impl OutputParser for ClaudeParser {
             }
             return None;
         };
-        if let Some(id) = event.get("session_id").and_then(Value::as_str) {
+        // Claude Code reports an all-zero placeholder when it never started
+        // a session (signed out, rejected key); that session does not exist.
+        if let Some(id) = event.get("session_id").and_then(Value::as_str)
+            && !id.chars().all(|c| c == '0' || c == '-')
+        {
             self.session_id = Some(id.to_string());
             self.session_seen = true;
         }
@@ -1011,6 +1038,10 @@ impl OutputParser for ClaudeParser {
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 self.result = Some((is_error, text, subtype));
+                self.api_error = event
+                    .get("api_error")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 self.structured = event
                     .get("structured_output")
                     .filter(|v| v.is_object())
@@ -1031,10 +1062,11 @@ impl OutputParser for ClaudeParser {
     }
 
     fn session(&self) -> Option<SessionInfo> {
-        // An ID assigned up front is not a session until Claude Code reports it.
+        // An ID assigned up front is not a session until Claude Code reports
+        // it; a resumed one is the caller's and exists already.
         self.session_id
             .as_ref()
-            .filter(|_| self.session_seen)
+            .filter(|_| self.session_seen || self.resumed)
             .map(|id| SessionInfo {
                 provider_id: id.clone(),
                 resume: format!("claude --resume {id}"),
@@ -1043,6 +1075,8 @@ impl OutputParser for ClaudeParser {
 
     fn finish(self: Box<Self>, exit: &Exit) -> Parsed {
         let session = self.session();
+        let mut said = None;
+        let no_credential = self.api_error.as_deref() == Some("no_credential");
         let mut parsed = Parsed {
             usage: self.usage,
             session,
@@ -1058,13 +1092,19 @@ impl OutputParser for ClaudeParser {
                 parsed.warnings.extend(warnings);
             }
             Some((true, text, subtype)) => {
-                let what = subtype.unwrap_or_else(|| "error".to_string());
+                // An error result can carry `subtype: "success"`; that says
+                // nothing about the failure, so it is left out.
+                let head = match subtype.as_deref() {
+                    None | Some("success") => "Claude Code failed".to_string(),
+                    Some(what) => format!("Claude Code reported {what}"),
+                };
                 let message = if text.is_empty() {
-                    format!("Claude Code reported {what}")
+                    head
                 } else {
-                    format!("Claude Code reported {what}: {text}")
+                    format!("{head}: {text}")
                 };
                 parsed.error = Some(ErrorInfo::new(ErrorCode::BackendFailed, message));
+                said = Some(text);
             }
             None => {
                 if let Some(text) = self.last_text {
@@ -1090,7 +1130,21 @@ impl OutputParser for ClaudeParser {
             parsed.error = Some(backend_failed(exit, "claude"));
         }
         mark_session_not_found(&mut parsed, exit);
-        mark_signed_out(&mut parsed, exit, "claude auth login", "ANTHROPIC_API_KEY");
+        if no_credential
+            && let Some(error) = parsed.error.as_mut()
+            && error.code == ErrorCode::BackendFailed
+        {
+            error.code = ErrorCode::BackendSignedOut;
+            error.retryable = false;
+            error.message = format!("{} (run `claude auth login`)", error.message);
+        }
+        mark_signed_out(
+            &mut parsed,
+            said.as_deref(),
+            exit,
+            "claude auth login",
+            "ANTHROPIC_API_KEY",
+        );
         parsed
     }
 }
@@ -1217,6 +1271,7 @@ impl OutputParser for CodexParser {
             parsed.raw = Some(self.unparsed.join("\n"));
             parsed.warnings.push("output_unparseable".to_string());
         }
+        let failure = self.failure.clone();
         if exit.stopped.is_none() {
             if let Some(failure) = self.failure {
                 parsed.error = Some(ErrorInfo::new(
@@ -1230,7 +1285,13 @@ impl OutputParser for CodexParser {
             }
         }
         mark_session_not_found(&mut parsed, exit);
-        mark_signed_out(&mut parsed, exit, "codex login", "CODEX_API_KEY");
+        mark_signed_out(
+            &mut parsed,
+            failure.as_deref(),
+            exit,
+            "codex login",
+            "CODEX_API_KEY",
+        );
         parsed
     }
 }
@@ -1309,6 +1370,64 @@ mod tests {
         p.line(r#"{"type":"result","subtype":"error_max_turns","is_error":true,"result":"ran out of turns"}"#);
         let e = Box::new(p).finish(&ok_exit()).error.unwrap();
         assert_eq!(e.code, ErrorCode::BackendFailed, "{e:?}");
+    }
+
+    #[test]
+    fn unrelated_stderr_mentioning_a_sign_in_stays_backend_failed() {
+        let mut p = ClaudeParser::new(None, vec![], Shape::Answer);
+        p.line(r#"{"type":"result","subtype":"error_max_turns","is_error":true,"result":"ran out of turns"}"#);
+        let exit = Exit {
+            code: Some(1),
+            stderr_tail: "warning: Not logged in to MCP server foo\n".into(),
+            ..ok_exit()
+        };
+        let e = Box::new(p).finish(&exit).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendFailed, "{e:?}");
+
+        let p = ClaudeParser::new(None, vec![], Shape::Answer);
+        let exit = Exit {
+            code: Some(3),
+            stderr_tail: "panic: Not logged in handler blew up\n".into(),
+            ..ok_exit()
+        };
+        let e = Box::new(p).finish(&exit).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendFailed, "{e:?}");
+    }
+
+    #[test]
+    fn a_signed_out_run_names_no_success_and_no_placeholder_session() {
+        let continued = "11111111-2222-4333-8444-555555555555".to_string();
+        let mut p = ClaudeParser::new(Some(continued.clone()), vec![], Shape::Answer);
+        feed(
+            &mut p,
+            include_str!("../fixtures/claude-2.1.353-signed-out.jsonl"),
+        );
+        let exit = Exit {
+            code: Some(1),
+            ..ok_exit()
+        };
+        let parsed = Box::new(p).finish(&exit);
+        let e = parsed.error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendSignedOut, "{e:?}");
+        assert!(
+            e.message.starts_with("Claude Code failed: Not logged in"),
+            "{}",
+            e.message
+        );
+        // Not the placeholder: a new run has no session.
+        assert!(parsed.session.is_none(), "{:?}", parsed.session);
+
+        // A continued run keeps the caller's session.
+        let mut p = ClaudeParser {
+            resumed: true,
+            ..ClaudeParser::new(Some(continued.clone()), vec![], Shape::Answer)
+        };
+        feed(
+            &mut p,
+            include_str!("../fixtures/claude-2.1.353-signed-out.jsonl"),
+        );
+        let session = Box::new(p).finish(&exit).session.unwrap();
+        assert_eq!(session.provider_id, continued);
     }
 
     #[test]
