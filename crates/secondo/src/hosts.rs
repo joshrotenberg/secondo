@@ -172,7 +172,8 @@ pub fn render_claude(claude_dir: Option<&Path>, workspace: &Path) -> String {
     };
     let applies = |e: &Value| match e.get("scope").and_then(Value::as_str) {
         None | Some("user") => true,
-        Some(_) => project_of(e).is_some_and(|p| workspace.starts_with(p)),
+        // Compare canonical forms: /tmp and /private/tmp are one directory.
+        Some(_) => project_of(e).is_some_and(|p| canonical(workspace).starts_with(canonical(&p))),
     };
     let Some(entry) = entries.iter().find(|e| applies(e)) else {
         let paths: Vec<String> = entries
@@ -354,6 +355,11 @@ fn installed_mcp(home: &Path) -> Option<Value> {
     read_json(&newest.join(".mcp.json"))?
         .pointer("/mcpServers/secondo")
         .cloned()
+}
+
+/// `path` with symlinks resolved, or as given when it does not exist.
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn read_json(path: &Path) -> Option<Value> {
@@ -550,5 +556,27 @@ trusted_hash = "sha256:z"
             out.contains("turned off") && out.contains("settings.local.json"),
             "{out}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_project_scope_through_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(real.join("proj")).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let claude = dir.path().join("config");
+        write(
+            &claude.join("plugins/installed_plugins.json"),
+            &format!(
+                r#"{{"version":2,"plugins":{{"secondo@secondo":[{{"scope":"project","projectPath":{:?},"version":"v9"}}]}}}}"#,
+                link.join("proj").display().to_string()
+            ),
+        );
+        let out = render_claude(Some(&claude), &real.join("proj"));
+        assert!(out.contains("installed (v9)"), "{out}");
+        let out = render_claude(Some(&claude), &link.join("proj"));
+        assert!(out.contains("installed (v9)"), "{out}");
     }
 }
