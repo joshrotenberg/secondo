@@ -62,7 +62,7 @@ uncommitted changes". It calls `secondo_review`.
 | `secondo_ask` | Read-only question or second opinion |
 | `secondo_review` | Reviews the working tree, staged changes, a branch or a commit |
 | `secondo_challenge` | Argues against a plan, a decision, files or a diff |
-| `secondo_delegate` | Does a task in a temporary worktree and returns a diff |
+| `secondo_delegate` | Does a task in a temporary worktree and returns a diff. Comes in v0.1.x |
 | `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free |
 
 ## Documentation
