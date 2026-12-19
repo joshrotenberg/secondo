@@ -2529,3 +2529,196 @@ async fn a_timed_out_delegate_still_lists_its_commands() {
     assert_eq!(commands[0]["status"], "unknown", "{envelope}");
     server.close().await;
 }
+
+#[tokio::test]
+async fn delegate_continues_an_earlier_delegate_on_its_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=first pass\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (first, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "first", "workspace": work}),
+        )
+        .await;
+    assert!(!is_error, "{first}");
+    let first_id = first["job"]["id"].as_str().unwrap().to_string();
+    let first_branch = format!("secondo/{first_id}");
+    let thread = first["job"]["session"]["provider_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        !server
+            .file("secondo-fake-codex.args")
+            .unwrap()
+            .contains("--ephemeral"),
+        "delegate sessions are kept"
+    );
+
+    // Arguments that do not fit a continuation are refused before it runs.
+    for (args, why) in [
+        (
+            json!({"task": "t", "continue_from": first_id, "base": "HEAD"}),
+            "base",
+        ),
+        (
+            json!({"task": "t", "continue_from": first_id, "backend": "claude"}),
+            "codex",
+        ),
+        (json!({"task": "t", "continue_from": "not-a-job"}), "j-"),
+    ] {
+        let (envelope, is_error, _) = server.call("secondo_delegate", args).await;
+        assert!(is_error, "{envelope}");
+        assert_eq!(envelope["error"]["code"], "invalid_argument", "{envelope}");
+        assert!(
+            envelope["error"]["message"].to_string().contains(why),
+            "{envelope}"
+        );
+    }
+    // A live claim on the earlier job's worktree path: being continued.
+    let claim = dir
+        .path()
+        .join("state/worktrees")
+        .join(format!("{first_id}.claim"));
+    std::fs::write(&claim, "j-starting").unwrap();
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "t", "continue_from": first_id}),
+        )
+        .await;
+    assert!(
+        is_error && envelope["error"]["message"].to_string().contains("already"),
+        "{envelope}"
+    );
+    std::fs::remove_file(&claim).unwrap();
+    // A leftover directory there, without a claim, is cleared.
+    let leftover = dir.path().join("state/worktrees").join(&first_id);
+    std::fs::create_dir_all(&leftover).unwrap();
+
+    std::fs::write(
+        dir.path().join("secondo-fake-codex.script"),
+        format!("#version codex-cli 0.177.4\n#write notes.txt=second pass\n{CODEX_FIXTURE}"),
+    )
+    .unwrap();
+    let (second, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "again", "continue_from": first_id}),
+        )
+        .await;
+    assert!(!is_error, "{second}");
+    let args = server.file("secondo-fake-codex.args").unwrap();
+    assert!(args.contains("resume") && args.contains(&thread), "{args}");
+    let result = &second["result"];
+    assert_eq!(result["continued_from"], first_id.as_str());
+    assert_eq!(result["base"], first["result"]["commit"], "{result}");
+    let second_branch = result["branch"].as_str().unwrap();
+    // The new branch sits on top of the earlier one.
+    git(
+        &work,
+        &["merge-base", "--is-ancestor", &first_branch, second_branch],
+    );
+    assert_eq!(
+        git(&work, &["show", &format!("{second_branch}:notes.txt")]),
+        "second pass\n"
+    );
+    // `take` starts where the first job started.
+    let take = result["take"].to_string();
+    assert!(
+        take.contains(first["result"]["base"].as_str().unwrap()),
+        "{take}"
+    );
+    let stdin = server.file("secondo-fake-codex.stdin").unwrap();
+    assert!(
+        stdin.contains(&format!("continues secondo job {first_id}")),
+        "{stdin}"
+    );
+    assert_eq!(worktrees_left(dir.path()), 0);
+    let second_id = second["job"]["id"].as_str().unwrap().to_string();
+
+    // The first job now has a continuation: continue that one instead.
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "t", "continue_from": first_id}),
+        )
+        .await;
+    assert!(is_error, "{envelope}");
+    assert_eq!(
+        envelope["error"]["next_step"]["arguments"]["continue_from"],
+        second_id.as_str()
+    );
+
+    // A chain: the third job works at the first job's path and its `take`
+    // still starts where the first job started.
+    std::fs::write(
+        dir.path().join("secondo-fake-codex.script"),
+        format!("#version codex-cli 0.177.4\n#write notes.txt=third pass\n{CODEX_FIXTURE}"),
+    )
+    .unwrap();
+    let (third, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "more", "continue_from": second_id}),
+        )
+        .await;
+    assert!(!is_error, "{third}");
+    assert_eq!(third["result"]["chain_root"], first_id.as_str());
+    let take = third["result"]["take"].to_string();
+    assert!(
+        take.contains(first["result"]["base"].as_str().unwrap()),
+        "{take}"
+    );
+    // Ask cannot resume a delegate session.
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "continue_from": second_id}),
+        )
+        .await;
+    assert!(
+        is_error
+            && envelope["error"]["message"]
+                .to_string()
+                .contains("secondo_delegate"),
+        "{envelope}"
+    );
+
+    // While a continuation runs at the earlier job's path, cleanup leaves
+    // that worktree alone even though the earlier job is long finished.
+    std::fs::write(
+        dir.path().join("secondo-fake-codex.script"),
+        "#version codex-cli 0.177.4\n#hang\n",
+    )
+    .unwrap();
+    let (running, _, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "slow", "continue_from": third["job"]["id"], "wait_seconds": 0}),
+        )
+        .await;
+    let running_id = running["job"]["id"].as_str().unwrap().to_string();
+    let path = dir.path().join("state/worktrees").join(&first_id);
+    for _ in 0..50 {
+        if path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(path.exists());
+    let sup = secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(
+        dir.path().join("state"),
+    ))
+    .unwrap();
+    let report = sup.cleanup_with(None, Duration::ZERO);
+    assert_eq!(report.worktrees_removed, 0, "{report:?}");
+    assert!(path.exists());
+    let (cancelled, _, _) = server
+        .call("secondo_job_cancel", json!({"job_id": running_id}))
+        .await;
+    assert_eq!(cancelled["job"]["state"], "cancelled", "{cancelled}");
+    server.close().await;
+}

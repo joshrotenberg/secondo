@@ -686,6 +686,20 @@ impl Db {
         })
     }
 
+    /// A finished delegate job that continued job `id`, if any.
+    pub fn continued_by(&self, id: &str) -> DbResult<Option<String>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT id FROM jobs WHERE json_extract(envelope, '$.result.continued_from') = ?1
+                 ORDER BY created_at DESC LIMIT 1",
+                params![id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(err)
+        })
+    }
+
     /// When a job finished, in milliseconds since the epoch.
     pub fn finished_at(&self, id: &str) -> DbResult<Option<i64>> {
         self.with(|c| {
