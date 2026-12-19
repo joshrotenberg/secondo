@@ -135,15 +135,13 @@ async fn real_main(command: Cmd) -> ExitCode {
             let probes = probe_all(&ProbeConfig::from_env()).await;
             print!("{}", doctor::render(&probes));
             let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-            let (report, config_ok) = doctor::render_config(config::user_path().as_deref(), &cwd);
-            print!("{report}");
-            let (report, state_ok) = hosts::render_setup(
+            let (report, setup_ok) = hosts::render_setup(
                 &hosts::SetupPaths::from_env(),
                 &cwd,
                 config::user_path().as_deref(),
             );
             print!("{report}");
-            if probes.iter().any(|p| p.installed) && config_ok && state_ok {
+            if probes.iter().any(|p| p.installed) && setup_ok {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE

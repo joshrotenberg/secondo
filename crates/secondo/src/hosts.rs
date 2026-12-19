@@ -1,4 +1,4 @@
-//! `secondo doctor` checks of the state directory and the host plugins,
+//! `secondo doctor` checks of the config files, the state directory and the host plugins,
 //! read from files only: no CLI is started.
 
 use std::fmt::Write as _;
@@ -51,15 +51,19 @@ impl SetupPaths {
     }
 }
 
-/// The state directory and both host plugins, as `secondo doctor` prints
-/// them. Returns the report and whether it has no problems: the state
-/// directory is usable and no plugin check printed a `problem:` line.
+/// The config files, the state directory and both host plugins, as
+/// `secondo doctor` prints them. Returns the report and whether it has no
+/// problems: the config loads, the state directory is usable and no plugin
+/// check printed a `problem:` line.
 pub fn render_setup(
     paths: &SetupPaths,
     workspace: &Path,
     user_config: Option<&Path>,
 ) -> (String, bool) {
-    let (mut out, state_ok) = render_state(paths.state_dir.as_deref().map_err(String::as_str));
+    // Config first: a file that does not load breaks every paid call.
+    let (mut out, config_ok) = crate::doctor::render_config(user_config, workspace);
+    let (state, state_ok) = render_state(paths.state_dir.as_deref().map_err(String::as_str));
+    out.push_str(&state);
     let mut plugins = render_claude(paths.claude_dir.as_deref(), workspace);
     if let Ok(c) = crate::config::load(user_config, Some(workspace)) {
         let gate = if c.stop_review() {
@@ -91,7 +95,7 @@ pub fn render_setup(
         .lines()
         .any(|l| l.trim_start().starts_with("problem:"));
     out.push_str(&plugins);
-    (out, state_ok && plugins_ok)
+    (out, config_ok && state_ok && plugins_ok)
 }
 
 /// The `problem:` and `next:` lines of a report.
@@ -586,5 +590,27 @@ trusted_hash = "sha256:z"
         assert!(out.contains("installed (v9)"), "{out}");
         let out = render_claude(Some(&claude), &link.join("proj"));
         assert!(out.contains("installed (v9)"), "{out}");
+    }
+
+    #[test]
+    fn setup_reports_config_problems_as_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        std::fs::write(&user, "wait_seconds = -5\n").unwrap();
+        let paths = SetupPaths {
+            state_dir: Ok(dir.path().join("state")),
+            claude_dir: None,
+            codex_home: None,
+        };
+        let (out, ok) = render_setup(&paths, dir.path(), Some(&user));
+        assert!(!ok, "{out}");
+        assert!(out.starts_with("config:\n"), "{out}");
+        let actions = action_lines(&out);
+        assert!(
+            actions
+                .iter()
+                .any(|a| a.starts_with("problem:") && a.contains("wait_seconds")),
+            "{actions:?}"
+        );
     }
 }

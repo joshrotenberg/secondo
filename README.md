@@ -150,7 +150,7 @@ secondo never silently starts over.
 
 | Tool | Does |
 |---|---|
-| `secondo_backends` | Lists installed backends, versions and sign-in state, and the `secondo doctor` setup report (state directory, host plugins). Free. Works today |
+| `secondo_backends` | Lists installed backends, versions and sign-in state, and the `secondo doctor` setup report (config files, state directory, host plugins). Free. Works today |
 | `secondo_ask` | Read-only question or second opinion. Works today |
 | `secondo_review` | Reviews the working tree, staged changes, a branch or a commit. Returns findings and coverage. Works today |
 | `secondo_challenge` | Argues against a plan, a decision, files or a diff. Returns a verdict, findings and the assumptions tested. Works today |
