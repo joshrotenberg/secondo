@@ -92,10 +92,44 @@ pub struct HooksConfig {
     /// Inbox hook: announces finished background jobs.
     pub inbox: Option<bool>,
     /// Stop gate: when Claude Code stops with uncommitted changes, ask it
-    /// to run secondo_review first.
-    pub stop_review: Option<bool>,
+    /// to run secondo_review first. `true` or `"block"` blocks the stop,
+    /// `"note"` suggests a review on the next prompt, `false` or `"off"`
+    /// turns it off.
+    pub stop_review: Option<StopReviewSetting>,
     /// The least time between two stop gates in one session.
     pub stop_review_interval_seconds: Option<u64>,
+}
+
+/// `hooks.stop_review` as written: a boolean or a mode name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum StopReviewSetting {
+    /// `true` blocks, `false` is off.
+    Flag(bool),
+    /// `"block"`, `"note"` or `"off"`.
+    Mode(StopReview),
+}
+
+/// What the stop review gate does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StopReview {
+    /// Off.
+    Off,
+    /// Block the stop and ask for a review.
+    Block,
+    /// Let the stop happen; suggest a review on the next prompt.
+    Note,
+}
+
+impl From<StopReviewSetting> for StopReview {
+    fn from(s: StopReviewSetting) -> Self {
+        match s {
+            StopReviewSetting::Flag(true) => StopReview::Block,
+            StopReviewSetting::Flag(false) => StopReview::Off,
+            StopReviewSetting::Mode(m) => m,
+        }
+    }
 }
 
 /// Default `stop_review_interval_seconds`.
@@ -296,9 +330,12 @@ impl Config {
         self.file.hooks.and_then(|h| h.inbox).unwrap_or(true)
     }
 
-    /// Whether the stop review gate is on. Off unless a file turns it on.
-    pub fn stop_review(&self) -> bool {
-        self.file.hooks.and_then(|h| h.stop_review).unwrap_or(false)
+    /// What the stop review gate does. Off unless a file turns it on.
+    pub fn stop_review(&self) -> StopReview {
+        self.file
+            .hooks
+            .and_then(|h| h.stop_review)
+            .map_or(StopReview::Off, StopReview::from)
     }
 
     /// The least time between two stop gates in one session.
@@ -470,6 +507,27 @@ pub fn load(user: Option<&Path>, workspace: Option<&Path>) -> Result<Config, Err
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_review_takes_a_flag_or_a_mode() {
+        let mode = |text: &str| {
+            let file: File = toml::from_str(text).unwrap();
+            Config {
+                file,
+                ..Default::default()
+            }
+            .stop_review()
+        };
+        assert_eq!(mode(""), StopReview::Off);
+        assert_eq!(mode("[hooks]\nstop_review = true\n"), StopReview::Block);
+        assert_eq!(mode("[hooks]\nstop_review = false\n"), StopReview::Off);
+        assert_eq!(mode("[hooks]\nstop_review = \"note\"\n"), StopReview::Note);
+        assert_eq!(
+            mode("[hooks]\nstop_review = \"block\"\n"),
+            StopReview::Block
+        );
+        assert!(toml::from_str::<File>("[hooks]\nstop_review = \"maybe\"\n").is_err());
+    }
 
     fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
         let path = dir.join(name);

@@ -1731,3 +1731,40 @@ async fn delegate_commits_to_a_branch_and_leaves_the_caller_alone() {
     git(&work, &["rev-parse", "--verify", &branch]);
     server.close().await;
 }
+
+#[tokio::test]
+async fn stop_review_note_mode_suggests_a_review_on_the_next_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    // The inbox is off: note mode still delivers on the next prompt.
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[hooks]\nstop_review = \"note\"\ninbox = false\n",
+    )
+    .unwrap();
+    let stop = json!({"session_id": "s-1", "cwd": work, "hook_event_name": "Stop",
+        "stop_hook_active": false});
+    let prompt = |session: &str| {
+        json!({"session_id": session, "cwd": work, "hook_event_name": "UserPromptSubmit",
+            "prompt": "next"})
+    };
+
+    let (out, ok) = hook(dir.path(), "claude", &prompt("s-1"), &[]);
+    assert!(ok && out.is_empty(), "nothing noted yet: {out}");
+    let (out, ok) = hook(dir.path(), "claude", &stop, &[]);
+    assert!(ok && out.is_empty(), "note mode never blocks: {out}");
+
+    let (out, _) = hook(dir.path(), "claude", &prompt("s-2"), &[]);
+    assert!(out.is_empty(), "another session gets nothing: {out}");
+    let (out, _) = hook(dir.path(), "claude", &prompt("s-1"), &[]);
+    assert!(out.contains("secondo_review"), "{out}");
+    let (out, _) = hook(dir.path(), "claude", &prompt("s-1"), &[]);
+    assert!(out.is_empty(), "once per note: {out}");
+
+    // The same tree is not noted again.
+    let (_, _) = hook(dir.path(), "claude", &stop, &[]);
+    let (out, _) = hook(dir.path(), "claude", &prompt("s-1"), &[]);
+    assert!(out.is_empty(), "same changes: {out}");
+    server.close().await;
+}

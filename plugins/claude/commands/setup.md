@@ -9,7 +9,8 @@ Codex hook trust and the tool timeout. List every entry of `setup.actions`
 as something to do; if it is empty, say the setup needs nothing.
 
 If the user asks to change a setting, such as turning on the stop review
-gate (`hooks.stop_review`), call `secondo_config` with
+gate (`hooks.stop_review`: `true` blocks the stop and asks for a review,
+`"note"` only suggests one on the next prompt), call `secondo_config` with
 `{"set": {"key": ..., "value": ...}}` and report the file it changed. The
 change applies to the next call without a restart.
 
