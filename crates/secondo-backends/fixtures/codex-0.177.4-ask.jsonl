@@ -1,0 +1,7 @@
+{"type": "thread.started", "thread_id": "01a28cb2-228e-7ef1-afeb-a808da87e0e6"}
+{"type": "turn.started"}
+{"type": "item.completed", "item": {"id": "item_2", "type": "agent_message", "text": "I’ll read `notes.txt` to check the number.", "phase": "commentary"}}
+{"type": "item.started", "item": {"id": "item_4", "type": "command_execution", "command": "/bin/zsh -lc 'cat notes.txt'", "aggregated_output": "", "exit_code": null, "status": "in_progress"}}
+{"type": "item.completed", "item": {"id": "item_4", "type": "command_execution", "command": "/bin/zsh -lc 'cat notes.txt'", "aggregated_output": "The answer is 42.\n", "exit_code": 0, "status": "completed"}}
+{"type": "item.completed", "item": {"id": "item_5", "type": "agent_message", "text": "The number in `notes.txt` is 42.", "phase": "final_answer"}}
+{"type": "turn.completed", "usage": {"input_tokens": 33946, "cached_input_tokens": 29806, "cache_write_input_tokens": 0, "output_tokens": 142, "reasoning_output_tokens": 0}}

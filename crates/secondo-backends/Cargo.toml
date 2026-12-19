@@ -16,6 +16,9 @@ include.workspace = true
 workspace = true
 
 [dependencies]
+secondo-core.workspace = true
+toml.workspace = true
+uuid.workspace = true
 codex-wrapper.workspace = true
 schemars.workspace = true
 serde.workspace = true

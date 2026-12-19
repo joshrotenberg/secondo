@@ -1,6 +1,7 @@
 //! The `secondo` binary: `serve`, `hook`, `doctor` and the CLI verbs.
 
 mod doctor;
+mod fake;
 mod serve;
 
 use std::process::ExitCode;
@@ -19,8 +20,23 @@ Commands:
 
 Not implemented yet: hook.";
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    if let Some(script) = fake::script() {
+        return fake::run(&script);
+    }
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(real_main()),
+        Err(e) => {
+            eprintln!("secondo: could not start the async runtime: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn real_main() -> ExitCode {
     let arg = std::env::args().nth(1);
     match arg.as_deref() {
         Some("serve") => match serve::run().await {

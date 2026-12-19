@@ -3,8 +3,9 @@
 Ask another coding agent to review your changes, challenge a plan, or take on
 a task, from Claude Code, Codex or any MCP client.
 
-> Status: in development. `secondo serve` with the `secondo_backends` tool and
-> `secondo doctor` work; the paid tools do not exist yet. This README
+> Status: in development. `secondo serve`, `secondo doctor`, `secondo_backends`,
+> `secondo_ask` and the job tools work; review and challenge do not exist yet.
+> This README
 > describes the v0.1 target and is written first, so the code can be built to
 > it. The tool table says what works today.
 
@@ -44,12 +45,24 @@ codex: 0.177.4 (tested), signed in (ChatGPT)
   path: /Users/you/.local/bin/codex
 ```
 
-secondo finds `claude` and `codex` on `PATH`. To use another executable, set
-`SECONDO_CLAUDE_BIN` or `SECONDO_CODEX_BIN` to its path.
+secondo finds `claude` and `codex` on `PATH`. Until the config file exists,
+these environment variables change its defaults:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SECONDO_CLAUDE_BIN`, `SECONDO_CODEX_BIN` | found on `PATH` | Path of the backend executable |
+| `SECONDO_STATE_DIR` | per platform, below | Job database and job logs |
+| `SECONDO_MAX_JOBS` | 4 | Running jobs allowed across every session |
+| `SECONDO_IDLE_TIMEOUT_SECONDS` | 300 | A job that prints nothing for this long is stopped |
+
+State lives in `$XDG_STATE_HOME/secondo` on Linux,
+`~/Library/Application Support/secondo` on macOS and `%LOCALAPPDATA%\secondo`
+on Windows.
 
 ## Quick start
 
-The server and `secondo_backends` work today; the other tools come with v0.1.
+`secondo_backends`, `secondo_ask` and the job tools work today; review and
+challenge come next.
 
 Claude Code:
 
@@ -66,17 +79,25 @@ args = ["serve"]
 default_tools_approval_mode = "approve"
 ```
 
-Then ask your agent for a second opinion, for example "ask Codex to review my
-uncommitted changes". It calls `secondo_review`.
+Then ask your agent for a second opinion, for example "ask Codex whether this
+retry loop can spin forever". It calls `secondo_ask`. Once review lands,
+"ask Codex to review my uncommitted changes" calls `secondo_review`.
+
+Without a `backend` argument, secondo picks the provider that is not the host:
+Codex from Claude Code, Claude Code from Codex. A call holds for up to
+`wait_seconds` (default 120). If the job is still running then, the result
+names it, and `secondo_job_result` collects it later. Every job runs in its
+own process group (a Job Object on Windows), and cancel, timeout, an inactivity
+watchdog and server exit kill the whole tree.
 
 | Tool | Does |
 |---|---|
 | `secondo_backends` | Lists installed backends, versions and sign-in state. Free. Works today |
-| `secondo_ask` | Read-only question or second opinion |
+| `secondo_ask` | Read-only question or second opinion. Works today |
 | `secondo_review` | Reviews the working tree, staged changes, a branch or a commit |
 | `secondo_challenge` | Argues against a plan, a decision, files or a diff |
 | `secondo_delegate` | Does a task in a temporary worktree and returns a diff. Comes in v0.1.x |
-| `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free |
+| `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free. Work today |
 
 ## Documentation
 

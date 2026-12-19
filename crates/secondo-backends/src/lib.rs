@@ -4,11 +4,12 @@
 //! show. The first piece is [`probe`], the free check behind the
 //! `secondo_backends` tool and `secondo doctor`.
 
+pub mod ask;
 mod claude;
 mod codex;
 mod probe;
 mod run;
 
 pub use probe::{
-    Auth, AuthState, BackendKind, Probe, ProbeConfig, VersionStatus, probe, probe_all,
+    Auth, AuthState, BackendKind, Probe, ProbeConfig, VersionStatus, executable, probe, probe_all,
 };
