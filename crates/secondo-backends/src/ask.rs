@@ -146,19 +146,41 @@ fn claude_write(
 
 /// Give a Codex job write access: `-s` for `exec`, `-c sandbox_mode=` for
 /// `exec resume`.
-fn codex_write(args: &mut Vec<String>, write: Write, write_root: Option<&Path>) {
+fn codex_write(
+    args: &mut Vec<String>,
+    write: Write,
+    write_root: Option<&Path>,
+    tmp_dir: Option<&Path>,
+) {
     let mode = match write {
         Write::None => return,
         Write::Workspace => "workspace-write",
         Write::Full => "danger-full-access",
     };
-    if let (Write::Workspace, Some(root)) = (write, write_root) {
-        // A TOML array of one string; JSON string escaping is valid TOML.
-        let root = serde_json::Value::from(root.display().to_string());
+    if write == Write::Workspace {
+        // `/tmp` and `$TMPDIR` hold other repositories and sessions; the
+        // run gets its own temporary directory instead.
         args.extend([
             "-c".to_string(),
-            format!("sandbox_workspace_write.writable_roots=[{root}]"),
+            "sandbox_workspace_write.exclude_slash_tmp=true".to_string(),
+            "-c".to_string(),
+            "sandbox_workspace_write.exclude_tmpdir_env_var=true".to_string(),
         ]);
+        let roots: Vec<serde_json::Value> = write_root
+            .into_iter()
+            .chain(tmp_dir)
+            .map(|p| serde_json::Value::from(p.display().to_string()))
+            .collect();
+        if !roots.is_empty() {
+            // A TOML array of strings; JSON string escaping is valid TOML.
+            args.extend([
+                "-c".to_string(),
+                format!(
+                    "sandbox_workspace_write.writable_roots={}",
+                    serde_json::Value::from(roots)
+                ),
+            ]);
+        }
     }
     for i in 0..args.len().saturating_sub(1) {
         if args[i] == "-s" {
@@ -167,6 +189,14 @@ fn codex_write(args: &mut Vec<String>, write: Write, write_root: Option<&Path>) 
             args[i + 1] = format!("sandbox_mode=\"{mode}\"");
         }
     }
+}
+
+/// `TMPDIR` for a run that writes and has a private temporary directory.
+fn tmp_env(req: &AskRequest) -> Option<(String, String)> {
+    (req.write != Write::None && !req.inherit_sandbox)
+        .then_some(req.tmp_dir.as_ref())
+        .flatten()
+        .map(|d| ("TMPDIR".to_string(), d.display().to_string()))
 }
 
 /// The sandbox recorded for a job.
@@ -209,6 +239,10 @@ pub struct AskRequest {
     /// Where a write job may write when that is wider than `workspace`:
     /// the worktree root when the workspace is a subdirectory of it.
     pub write_root: Option<PathBuf>,
+    /// A private temporary directory for a Codex run that writes: `TMPDIR`
+    /// points at it, and it replaces `/tmp` and `$TMPDIR`, which Codex's
+    /// `workspace-write` otherwise makes writable.
+    pub tmp_dir: Option<PathBuf>,
     /// Which backend.
     pub backend: BackendKind,
     /// The resolved executable.
@@ -607,6 +641,8 @@ pub(crate) fn claude_job(req: AskRequest) -> AskJob {
         spec: ProcessSpec {
             program: req.program.clone(),
             args,
+            // Claude Code sets its own TMPDIR inside its sandbox, which
+            // allows `/tmp/claude-<uid>`; see the README.
             env: Vec::new(),
             cwd: req.workspace.clone(),
             stdin: Some(req.prompt),
@@ -669,7 +705,12 @@ pub(crate) fn codex_job(req: AskRequest) -> AskJob {
     if req.inherit_sandbox {
         drop_pairs(&mut args, &CODEX_READ_ONLY);
     } else {
-        codex_write(&mut args, req.write, req.write_root.as_deref());
+        codex_write(
+            &mut args,
+            req.write,
+            req.write_root.as_deref(),
+            req.tmp_dir.as_deref(),
+        );
     }
     let at = args.len() - tail;
     args.splice(at..at, req.extra_args.iter().cloned());
@@ -681,6 +722,7 @@ pub(crate) fn codex_job(req: AskRequest) -> AskJob {
                 .codex_home
                 .iter()
                 .map(|h| ("CODEX_HOME".to_string(), h.display().to_string()))
+                .chain(tmp_env(&req))
                 .collect(),
             cwd: req.workspace.clone(),
             stdin: Some(req.prompt),
@@ -1670,6 +1712,7 @@ command = 'C:\tools\secondo.exe'
         let base = AskRequest {
             protect: Vec::new(),
             write_root: None,
+            tmp_dir: None,
             backend: BackendKind::Claude,
             program: PathBuf::from("claude"),
             workspace: dir.path().to_path_buf(),
@@ -1695,6 +1738,7 @@ command = 'C:\tools\secondo.exe'
         let codex = ask_job(AskRequest {
             protect: Vec::new(),
             write_root: None,
+            tmp_dir: None,
             backend: BackendKind::Codex,
             ..base
         })
@@ -1713,6 +1757,7 @@ command = 'C:\tools\secondo.exe'
         let base = AskRequest {
             protect: Vec::new(),
             write_root: None,
+            tmp_dir: None,
             backend: BackendKind::Claude,
             program: PathBuf::from("claude"),
             workspace: dir.path().to_path_buf(),
@@ -1743,6 +1788,7 @@ command = 'C:\tools\secondo.exe'
             let job = ask_job(AskRequest {
                 protect: Vec::new(),
                 write_root: None,
+                tmp_dir: None,
                 backend: BackendKind::Codex,
                 resume,
                 ..base.clone()
@@ -1754,6 +1800,7 @@ command = 'C:\tools\secondo.exe'
         let job = ask_job(AskRequest {
             protect: Vec::new(),
             write_root: None,
+            tmp_dir: None,
             inherit_sandbox: false,
             ..base
         });
@@ -1768,6 +1815,7 @@ fn write_modes_open_exactly_the_sandbox_asked_for() {
     let req = |backend, write, resume: Option<&str>| AskRequest {
         protect: Vec::new(),
         write_root: None,
+        tmp_dir: None,
         backend,
         program: PathBuf::from("cli"),
         workspace: dir.path().to_path_buf(),
@@ -1869,6 +1917,36 @@ fn write_modes_open_exactly_the_sandbox_asked_for() {
         args.contains(r#"sandbox_workspace_write.writable_roots=["/wt"]"#),
         "{args}"
     );
+    // Writes leave out /tmp and $TMPDIR; the run gets its own TMPDIR.
+    let mut tmp = req(BackendKind::Codex, Write::Workspace, None);
+    tmp.tmp_dir = Some(PathBuf::from("/job/tmp"));
+    let job = ask_job(tmp);
+    let args = job.spec.args.join(" ");
+    assert!(
+        args.contains("sandbox_workspace_write.exclude_slash_tmp=true"),
+        "{args}"
+    );
+    assert!(
+        args.contains("sandbox_workspace_write.exclude_tmpdir_env_var=true"),
+        "{args}"
+    );
+    assert!(
+        args.contains(r#"sandbox_workspace_write.writable_roots=["/job/tmp"]"#),
+        "{args}"
+    );
+    assert!(
+        job.spec
+            .env
+            .contains(&("TMPDIR".to_string(), "/job/tmp".to_string())),
+        "{:?}",
+        job.spec.env
+    );
+    // A read-only run keeps the shared temporary directory.
+    let mut ro = req(BackendKind::Codex, Write::None, None);
+    ro.tmp_dir = Some(PathBuf::from("/job/tmp"));
+    let job = ask_job(ro);
+    assert!(!job.spec.args.join(" ").contains("exclude_slash_tmp"));
+    assert!(job.spec.env.iter().all(|(k, _)| k != "TMPDIR"));
     let read_only = ask_job(req(BackendKind::Claude, Write::None, None))
         .spec
         .args

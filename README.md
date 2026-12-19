@@ -219,13 +219,18 @@ default), or at `base`. Your working tree, index and branch are not touched.
 
 Writes are limited to the worktree. When `workspace` is a subdirectory of
 the repository, the agent runs in the worktree's copy of it and may still
-write anywhere in the worktree. Codex runs with `workspace-write`.
+write anywhere in the worktree. Codex runs with `workspace-write`, with
+`/tmp` and `$TMPDIR` taken out of its writable roots; the job gets its own
+`TMPDIR` in the job directory.
 Claude Code runs with `acceptEdits` and file edits allowed only under the
 worktree (`Edit(./**)`), and Bash runs inside Claude Code's
 sandbox (with `failIfUnavailable`, so on Linux without bubblewrap or
 socat the job fails and names them) with unsandboxed commands off and no
 write access to your repository's `.git` at all. So the agent cannot stage
-or commit in the worktree; secondo commits its changes to the job branch;
+or commit in the worktree; secondo commits its changes to the job branch.
+Claude Code's sandbox also lets Bash write in its own temporary directory,
+`/tmp/claude-<uid>` (it sets `TMPDIR` there), which other Claude Code
+sessions on the machine share; secondo cannot narrow that;
 on Windows, where that sandbox does
 not exist, Bash is not allowed and the result says so. `sandbox: "inherit"`
 leaves it to the CLI's own config, and `sandbox: "full"` needs

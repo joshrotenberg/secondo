@@ -415,9 +415,14 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         .map(|rel| start.worktree.join(rel))
         .filter(|dir| dir.is_dir());
     let write_root = cwd.as_ref().map(|_| start.worktree.clone());
+    // The run's own temporary directory, in the job directory: the shared
+    // ones hold other repositories and sessions.
+    let tmp_dir = dir.join("tmp");
+    let tmp_dir = std::fs::create_dir_all(&tmp_dir).ok().map(|()| tmp_dir);
     let job = ask_job(AskRequest {
         protect,
         write_root,
+        tmp_dir,
         backend,
         program,
         workspace: cwd.unwrap_or_else(|| start.worktree.clone()),
