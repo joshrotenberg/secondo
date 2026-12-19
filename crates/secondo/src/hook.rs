@@ -60,9 +60,14 @@ fn handle(host: Host) -> Option<String> {
         .as_ref()
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())?;
-    // A broken config file leaves the hooks on; the paid tools report it.
-    let config =
-        crate::config::load(crate::config::user_path().as_deref(), Some(&cwd)).unwrap_or_default();
+    // A broken repository file falls back to the user file alone, so it
+    // cannot switch off what the user turned on (the stop gate is
+    // user-only anyway); a broken user file leaves the defaults. The paid
+    // tools and doctor report either.
+    let user = crate::config::user_path();
+    let config = crate::config::load(user.as_deref(), Some(&cwd))
+        .or_else(|_| crate::config::load(user.as_deref(), None))
+        .unwrap_or_default();
     let (session_on, inbox_on) = (config.session_hook(), config.inbox_hook());
     let wanted = match kind {
         Kind::SessionStart => session_on || inbox_on,

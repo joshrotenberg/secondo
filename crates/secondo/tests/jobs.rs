@@ -1572,6 +1572,16 @@ async fn stop_gate_asks_for_a_review_once_and_only_when_on() {
         "new edits gate again after the interval: {out}"
     );
 
+    // A repository file with an error does not turn the user's gate off.
+    std::fs::write(work.join(".secondo.toml"), "[hooks]\nstop_review = false\n").unwrap();
+    std::fs::write(work.join("notes.txt"), "edited a third time\n").unwrap();
+    let (out, _) = hook(dir.path(), "claude", &stop("s-1", false), &[]);
+    assert!(
+        out.contains("block"),
+        "user gate holds over a bad repository file: {out}"
+    );
+    std::fs::remove_file(work.join(".secondo.toml")).unwrap();
+
     git(&work, &["commit", "-q", "-am", "second"]);
     let (out, _) = hook(dir.path(), "claude", &stop("s-4", false), &[]);
     assert!(out.is_empty(), "nothing to review: {out}");
