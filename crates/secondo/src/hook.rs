@@ -191,13 +191,13 @@ fn handle(host: Host) -> Option<String> {
 /// an edit to an already changed file counts as new. `None` when `cwd` is
 /// not a git repository, has no changes, or git fails.
 fn tree_fingerprint(cwd: &std::path::Path) -> Option<String> {
+    // A hook must answer quickly; a stuck git only skips the gate.
     let git = |dir: &std::path::Path, args: &[&str]| {
-        std::process::Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
+        let mut cmd = secondo_core::git::git_command(dir);
+        cmd.args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        secondo_core::git::run_git(cmd, std::time::Duration::from_secs(20))
             .ok()
             .filter(|o| o.status.success())
             .map(|o| o.stdout)
