@@ -785,6 +785,7 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
     )?;
 
     let job = ask_job(AskRequest {
+        protect: Vec::new(),
         backend,
         program,
         workspace: workspace.clone(),

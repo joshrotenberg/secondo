@@ -47,8 +47,20 @@ impl Write {
 const CLAUDE_SANDBOX_AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 /// Claude Code settings for a workspace-write run: Bash runs only inside the
-/// sandbox, which allows writes in the working directory and temp only.
-const CLAUDE_WRITE_SETTINGS: &str = r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}"#;
+/// sandbox, which allows writes in the working directory and temp only,
+/// minus `protect`. The sandbox also allows a linked worktree's main `.git`,
+/// so the caller's git data comes in through `protect`.
+fn claude_write_settings(protect: &[PathBuf]) -> String {
+    let mut sandbox = serde_json::json!({
+        "enabled": true,
+        "autoAllowBashIfSandboxed": true,
+        "allowUnsandboxedCommands": false,
+    });
+    if !protect.is_empty() {
+        sandbox["filesystem"] = serde_json::json!({ "denyWrite": protect });
+    }
+    serde_json::json!({ "sandbox": sandbox }).to_string()
+}
 
 /// Replace the value after `flag`, or append the pair.
 fn set_pair(args: &mut Vec<String>, flag: &str, value: &str) {
@@ -65,7 +77,12 @@ fn set_pair(args: &mut Vec<String>, flag: &str, value: &str) {
 const CLAUDE_EDIT_WORKSPACE: &str = "Edit(./**)";
 
 /// Give a Claude Code job write access.
-fn claude_write(args: &mut Vec<String>, write: Write, warnings: &mut Vec<String>) {
+fn claude_write(
+    args: &mut Vec<String>,
+    write: Write,
+    protect: &[PathBuf],
+    warnings: &mut Vec<String>,
+) {
     match write {
         Write::None => {}
         Write::Workspace => {
@@ -76,7 +93,7 @@ fn claude_write(args: &mut Vec<String>, write: Write, warnings: &mut Vec<String>
                     "--allowedTools",
                     &format!("Read,Grep,Glob,{CLAUDE_EDIT_WORKSPACE},Bash"),
                 );
-                args.extend(["--settings".to_string(), CLAUDE_WRITE_SETTINGS.to_string()]);
+                args.extend(["--settings".to_string(), claude_write_settings(protect)]);
             } else {
                 set_pair(
                     args,
@@ -151,6 +168,10 @@ const CLAUDE_READ_ONLY: [(&str, &str); 2] = [
 /// An ask job to build.
 #[derive(Debug, Clone)]
 pub struct AskRequest {
+    /// Paths a write job must not change, for example the caller's git
+    /// data when the workspace is a linked worktree. Claude Code: denied
+    /// to sandboxed Bash.
+    pub protect: Vec<PathBuf>,
     /// Which backend.
     pub backend: BackendKind,
     /// The resolved executable.
@@ -536,7 +557,7 @@ pub(crate) fn claude_job(req: AskRequest) -> AskJob {
     if req.inherit_sandbox {
         drop_pairs(&mut args, &CLAUDE_READ_ONLY);
     } else {
-        claude_write(&mut args, req.write, &mut warnings);
+        claude_write(&mut args, req.write, &req.protect, &mut warnings);
     }
     args.extend(req.extra_args.iter().cloned());
     AskJob {
@@ -1344,6 +1365,7 @@ command = 'C:\tools\secondo.exe'
             check_root: None,
         };
         let base = AskRequest {
+            protect: Vec::new(),
             backend: BackendKind::Claude,
             program: PathBuf::from("claude"),
             workspace: dir.path().to_path_buf(),
@@ -1367,6 +1389,7 @@ command = 'C:\tools\secondo.exe'
         assert!(claude.ends_with("--no-session-persistence"));
 
         let codex = ask_job(AskRequest {
+            protect: Vec::new(),
             backend: BackendKind::Codex,
             ..base
         })
@@ -1383,6 +1406,7 @@ command = 'C:\tools\secondo.exe'
     fn inherit_drops_the_read_only_flags() {
         let dir = tempfile::tempdir().unwrap();
         let base = AskRequest {
+            protect: Vec::new(),
             backend: BackendKind::Claude,
             program: PathBuf::from("claude"),
             workspace: dir.path().to_path_buf(),
@@ -1411,6 +1435,7 @@ command = 'C:\tools\secondo.exe'
 
         for resume in [None, Some("t-1".to_string())] {
             let job = ask_job(AskRequest {
+                protect: Vec::new(),
                 backend: BackendKind::Codex,
                 resume,
                 ..base.clone()
@@ -1420,6 +1445,7 @@ command = 'C:\tools\secondo.exe'
             assert_eq!(job.resolved.sandbox, "inherit");
         }
         let job = ask_job(AskRequest {
+            protect: Vec::new(),
             inherit_sandbox: false,
             ..base
         });
@@ -1432,6 +1458,7 @@ command = 'C:\tools\secondo.exe'
 fn write_modes_open_exactly_the_sandbox_asked_for() {
     let dir = tempfile::tempdir().unwrap();
     let req = |backend, write, resume: Option<&str>| AskRequest {
+        protect: Vec::new(),
         backend,
         program: PathBuf::from("cli"),
         workspace: dir.path().to_path_buf(),
@@ -1490,11 +1517,24 @@ fn write_modes_open_exactly_the_sandbox_asked_for() {
     }
     if CLAUDE_SANDBOX_AVAILABLE {
         assert!(
-            rules.contains(&"Bash") && args.contains(r#""sandbox":{"enabled":true"#),
+            rules.contains(&"Bash") && args.contains(r#""enabled":true"#),
             "{args}"
         );
     } else {
         assert!(!args.contains("Bash"), "{args}");
+    }
+    // Protected paths become sandbox write denials.
+    let mut protected = req(BackendKind::Claude, Write::Workspace, None);
+    protected.protect = vec![PathBuf::from("/repo/.git/refs")];
+    let args = ask_job(protected).spec.args;
+    let settings = &args[args.iter().position(|a| a == "--settings").unwrap() + 1];
+    let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
+    if CLAUDE_SANDBOX_AVAILABLE {
+        assert_eq!(
+            settings["sandbox"]["filesystem"]["denyWrite"],
+            serde_json::json!(["/repo/.git/refs"]),
+            "{settings}"
+        );
     }
     let read_only = ask_job(req(BackendKind::Claude, Write::None, None))
         .spec
