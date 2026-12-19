@@ -21,7 +21,9 @@ Per backend it checks:
 - `secondo_review` of an uncommitted off-by-one finds a finding in `calc.py`.
 - `secondo_challenge` of a bad plan returns findings.
 
-Delegate is added once its containment fixes land.
+`live_claude_delegate_continue` runs a delegate job and two `continue_from`
+jobs on top of it, and checks that the session is resumed and the branch has
+all three edits.
 
 ## Results
 
@@ -35,3 +37,29 @@ Codex on Linux needs a host where bubblewrap runs unprivileged, such as a
 normal VM or a Linux desktop. Claude Code's Bash sandbox also uses
 bubblewrap on Linux, so delegate's write limits cannot be checked on a
 Sprite either.
+
+## Codex hooks
+
+Checked by hand on 2026-12-19, macOS 27.2.1 arm64, codex-cli 0.179.0, with
+the secondo plugin installed and its hooks approved in `/hooks`. A
+pass-through script in place of `~/.cargo/bin/secondo` saved each hook's
+stdin, output and parent process for one `codex exec` run. The real binary
+was put back after the run.
+
+- Codex ran `secondo hook --host codex` for SessionStart, UserPromptSubmit,
+  PostToolUse and SessionEnd, each as a direct child of the `codex` process
+  (the `exec` in the hook command), with the session's working directory.
+  All four exited 0 with no output, and Codex reported them `Completed`.
+- The events, with IDs and paths replaced, are the
+  `crates/secondo-hooks/fixtures/codex-0.179.0-*.json` fixtures.
+  `parses_recorded_codex_events` and
+  `codex_hooks_record_the_session_from_recorded_events` replay them.
+- A second run had the script answer UserPromptSubmit with
+  `{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"..."}}`,
+  the shape secondo prints. The model quoted the text back, so Codex adds
+  `additionalContext` to the turn.
+- Codex approves a plugin's hooks against a hash of the whole plugin
+  directory. Any change under `plugins/codex/`, a skill edit included,
+  turns the hooks off until they are approved again; `codex exec` then
+  prints only `hook: <Event> Failed` (#199).
+- Codex clamps a SessionEnd hook to 3 seconds; the plugin asks for 3 (#200).

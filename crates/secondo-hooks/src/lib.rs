@@ -253,6 +253,40 @@ mod tests {
     }
 
     #[test]
+    fn parses_recorded_codex_events() {
+        let start = include_str!("../fixtures/codex-0.179.0-session-start.json");
+        let e = Event::parse(start).unwrap();
+        assert_eq!(e.kind(), Kind::SessionStart);
+        assert_eq!(
+            e.session_id.as_deref(),
+            Some("01a29095-0000-7000-8000-000000000000")
+        );
+        assert_eq!(e.cwd.as_deref(), Some("/home/user/project"));
+        assert!(!e.reannounces());
+        for (text, kind) in [
+            (
+                include_str!("../fixtures/codex-0.179.0-user-prompt-submit.json"),
+                Kind::Inbox,
+            ),
+            (
+                include_str!("../fixtures/codex-0.179.0-post-tool-use.json"),
+                Kind::Inbox,
+            ),
+            (
+                include_str!("../fixtures/codex-0.179.0-session-end.json"),
+                Kind::SessionEnd,
+            ),
+        ] {
+            let e = Event::parse(text).unwrap();
+            assert_eq!(e.kind(), kind, "{text}");
+            assert_eq!(
+                e.session_id.as_deref(),
+                Some("01a29095-0000-7000-8000-000000000000")
+            );
+        }
+    }
+
+    #[test]
     fn lines_name_the_job_and_the_call() {
         let e = envelope(Some(json!({"findings": [{}, {}]})), None);
         assert_eq!(
