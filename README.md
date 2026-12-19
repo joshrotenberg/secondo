@@ -127,7 +127,14 @@ uncommitted changes" calls `secondo_review`, and "have Claude poke holes in
 this plan" calls `secondo_challenge`.
 
 Without a `backend` argument, secondo picks the provider that is not the host:
-Codex from Claude Code, Claude Code from Codex. A call holds for up to
+Codex from Claude Code, Claude Code from Codex. If that one is not installed,
+it uses the host's own provider; `secondo_backends` shows which are
+installed. The same provider is a supported setup in its own right: Claude
+Code reviewing Claude Code's work gets an independent view, because the
+backend is a new process with none of the session's context. To choose it,
+pass `backend`, or set `default_backend` in the config (or `backend` under a
+verb table such as `[review]` for that tool only), for example with
+`secondo_config`. A call holds for up to
 `wait_seconds` (default 120). If the job is still running then, the result
 names it, and `secondo_job_result` collects it later. Every job runs in its
 own process group (a Job Object on Windows), and cancel, timeout, an inactivity
