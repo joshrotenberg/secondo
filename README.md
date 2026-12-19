@@ -5,8 +5,7 @@ a task, from Claude Code, Codex or any MCP client.
 
 > Status: in development. `secondo serve`, `secondo doctor`, `secondo_backends`,
 > `secondo_config`, `secondo_ask`, `secondo_review`, `secondo_challenge`, `secondo_delegate`
-> and the job tools work; delegate's cleanup TTLs, `worktree_copy` and slash
-> command are still to come. This README
+> and the job tools work; delegate's slash command is still to come. This README
 > describes the v0.1 target and is written first, so the code can be built to
 > it. The tool table says what works today.
 
@@ -197,7 +196,7 @@ secondo never silently starts over.
 | `secondo_ask` | Read-only question or second opinion. Works today |
 | `secondo_review` | Reviews the working tree, staged changes, a branch or a commit. Returns findings and coverage. Works today |
 | `secondo_challenge` | Argues against a plan, a decision, files or a diff. Returns a verdict, findings and the assumptions tested. Works today |
-| `secondo_delegate` | Does a task in a temporary worktree and returns the change as a branch and a diff, never applied to your tree. Works today, without `worktree_copy` yet |
+| `secondo_delegate` | Does a task in a temporary worktree and returns the change as a branch and a diff, never applied to your tree. Works today |
 | `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free. Work today |
 
 ### Resources and prompts
@@ -230,6 +229,15 @@ on Windows, where that sandbox does
 not exist, Bash is not allowed and the result says so. `sandbox: "inherit"`
 leaves it to the CLI's own config, and `sandbox: "full"` needs
 `allow_full_access = true` in the user config.
+
+The worktree has your tracked files (and, by default, your uncommitted and
+untracked ones), but not ignored ones. List those the task needs in
+`worktree_copy`, such as `[".env", "node_modules"]`, relative to the
+workspace; `[delegate] worktree_copy` in the config adds to it. They are
+copied (cloned on APFS and on Linux filesystems with reflinks) before the
+backend starts. A path that leaves the workspace or names `.git` is refused;
+a path git does not ignore is skipped with a warning, so a copy never ends
+up in the job's commit.
 
 When the job ends, secondo commits what is left in the worktree to the branch
 `secondo/<job-id>`, removes the worktree and keeps the branch. The result adds

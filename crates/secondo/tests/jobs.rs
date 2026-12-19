@@ -2330,3 +2330,69 @@ async fn cleanup_removes_leftover_worktrees_and_expired_branches() {
     let again = sup.cleanup(None);
     assert_eq!(again.branches_deleted + again.branches_kept, 0, "{again:?}");
 }
+
+#[tokio::test]
+async fn delegate_copies_ignored_paths_into_the_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    std::fs::write(work.join(".gitignore"), ".env\nnode_modules/\n").unwrap();
+    git(&work, &["add", ".gitignore"]);
+    git(&work, &["commit", "-q", "-m", "ignore"]);
+    std::fs::write(work.join(".env"), "TOKEN=fake\n").unwrap();
+    std::fs::create_dir_all(work.join("node_modules/pkg")).unwrap();
+    std::fs::write(work.join("node_modules/pkg/index.js"), "x\n").unwrap();
+    // The run copies what it sees into tracked files, so the branch shows it.
+    let codex = format!(
+        "#version codex-cli 0.177.4\n#copy .env=seen-env.txt\n#copy node_modules/pkg/index.js=seen-pkg.txt\n{CODEX_FIXTURE}"
+    );
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+
+    // Escaping paths are refused before anything runs.
+    for bad in ["../outside", "/etc/hosts", ".git/config", ""] {
+        let (envelope, is_error, _) = server
+            .call(
+                "secondo_delegate",
+                json!({"task": "t", "workspace": work, "worktree_copy": [bad]}),
+            )
+            .await;
+        assert!(is_error, "{bad}: {envelope}");
+        assert_eq!(
+            envelope["error"]["code"], "invalid_argument",
+            "{bad}: {envelope}"
+        );
+    }
+
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({
+                "task": "use the env",
+                "workspace": work,
+                "worktree_copy": [".env", "node_modules", "notes.txt", "absent"],
+            }),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    let files = envelope["result"]["changed_files"].to_string();
+    assert!(
+        files.contains("seen-env.txt") && files.contains("seen-pkg.txt"),
+        "{envelope}"
+    );
+    // Copies of ignored paths never reach the branch.
+    assert!(
+        !files.contains(".env\"") && !files.contains("node_modules"),
+        "{envelope}"
+    );
+    let branch = envelope["result"]["branch"].as_str().unwrap();
+    assert_eq!(
+        git(&work, &["show", &format!("{branch}:seen-env.txt")]),
+        "TOKEN=fake\n"
+    );
+    let warnings = envelope["warnings"].to_string();
+    assert!(
+        warnings.contains("`notes.txt` is not ignored"),
+        "{warnings}"
+    );
+    assert!(warnings.contains("`absent` does not exist"), "{warnings}");
+    server.close().await;
+}

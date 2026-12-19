@@ -55,6 +55,9 @@ pub struct VerbDefaults {
     /// Delegate, user file only: days to keep a finished job's
     /// `secondo/<job>` branch; 0 keeps branches.
     pub branch_ttl_days: Option<u64>,
+    /// Delegate: ignored paths copied into the worktree, relative to the
+    /// workspace.
+    pub worktree_copy: Option<Vec<String>>,
     /// Overrides `[claude]` for this verb.
     pub claude: Option<BackendDefaults>,
     /// Overrides `[codex]` for this verb.
@@ -70,6 +73,7 @@ impl VerbDefaults {
             max_findings: self.max_findings.or(base.max_findings),
             native: self.native.or(base.native),
             branch_ttl_days: self.branch_ttl_days.or(base.branch_ttl_days),
+            worktree_copy: self.worktree_copy.or(base.worktree_copy),
             claude: merge_backend(self.claude, base.claude),
             codex: merge_backend(self.codex, base.codex),
         }
@@ -321,6 +325,11 @@ impl Config {
                 days.saturating_mul(24 * 60 * 60),
             )),
         }
+    }
+
+    /// Ignored paths every delegate job copies into its worktree.
+    pub fn worktree_copy(&self) -> Vec<String> {
+        self.verb(Verb::Delegate).worktree_copy.unwrap_or_default()
     }
 
     /// Default `native` for review.
@@ -597,6 +606,7 @@ mod tests {
         );
         assert_eq!(shipped.native(), defaults.native());
         assert_eq!(shipped.branch_ttl(), defaults.branch_ttl());
+        assert_eq!(shipped.worktree_copy(), defaults.worktree_copy());
         assert_eq!(shipped.allow_extra_args(), defaults.allow_extra_args());
         assert_eq!(shipped.allow_full_access(), defaults.allow_full_access());
         assert_eq!(shipped.session_hook(), defaults.session_hook());
@@ -645,11 +655,13 @@ mod tests {
                 max_findings,
                 native,
                 branch_ttl_days,
+                worktree_copy,
                 claude,
                 codex,
             } = verb.unwrap_or_else(|| panic!("[{name}] missing"));
             if name == "delegate" {
                 assert!(branch_ttl_days.is_some(), "[delegate] branch_ttl_days");
+                assert!(worktree_copy.is_some(), "[delegate] worktree_copy");
             }
             assert!(
                 backend.is_some() && wait_seconds.is_some() && timeout_seconds.is_some(),

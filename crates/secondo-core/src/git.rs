@@ -1050,6 +1050,105 @@ pub fn collect_delegate(
     })
 }
 
+/// Check `worktree_copy` paths before anything runs: each is relative to
+/// `workspace`, stays inside it after symlinks are resolved, and names no
+/// `.git` entry. Returns them relative to the repository root, with the
+/// paths that do not exist yet (copied as nothing, with a warning).
+pub fn check_worktree_copy(
+    workspace: &Path,
+    paths: &[String],
+) -> Result<(Vec<PathBuf>, Vec<String>), ErrorInfo> {
+    let invalid = |p: &str, why: &str| {
+        ErrorInfo::new(
+            ErrorCode::InvalidArgument,
+            format!("worktree_copy `{p}` {why}"),
+        )
+    };
+    let root = repo_root(workspace)?;
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let mut out = Vec::new();
+    let mut missing = Vec::new();
+    for p in paths {
+        let rel = Path::new(p);
+        if p.trim().is_empty() || rel.is_absolute() || rel.has_root() {
+            return Err(invalid(p, "must be a path relative to the workspace"));
+        }
+        if rel.components().any(|c| {
+            matches!(c, std::path::Component::ParentDir)
+                || c.as_os_str().eq_ignore_ascii_case(".git")
+        }) {
+            return Err(invalid(p, "may not contain `..` or `.git`"));
+        }
+        let full = ws.join(rel);
+        let Ok(real) = std::fs::canonicalize(&full) else {
+            missing.push(p.clone());
+            continue;
+        };
+        if !real.starts_with(&ws) {
+            return Err(invalid(p, "resolves outside the workspace"));
+        }
+        let Ok(in_repo) = real.strip_prefix(&root) else {
+            return Err(invalid(p, "is outside the repository"));
+        };
+        out.push(in_repo.to_path_buf());
+    }
+    Ok((out, missing))
+}
+
+/// Copy ignored paths (relative to the repository root) from the
+/// repository into the worktree. Paths git does not ignore are skipped: the
+/// worktree already has them, or they would end up in the job's commit.
+/// `std::fs::copy` clones where the filesystem supports it. Returns
+/// warnings.
+pub fn copy_ignored(root: &Path, worktree: &Path, paths: &[PathBuf]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for rel in paths {
+        let shown = rel.display().to_string();
+        let src = root.join(rel);
+        let ignored = git(root, &["check-ignore", "-q", "--", &shown], &[]).is_ok();
+        if !ignored {
+            warnings.push(format!(
+                "worktree_copy `{shown}` is not ignored by git, so it was not copied"
+            ));
+            continue;
+        }
+        let dst = worktree.join(rel);
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = copy_tree(&src, &dst) {
+            warnings.push(format!("worktree_copy `{shown}` was not fully copied: {e}"));
+        }
+    }
+    warnings
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        #[cfg(unix)]
+        {
+            let target = std::fs::read_link(src)?;
+            return std::os::unix::fs::symlink(target, dst);
+        }
+        #[cfg(not(unix))]
+        return Ok(());
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            if entry.file_name().eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    std::fs::copy(src, dst).map(|_| ())
+}
+
 /// What happened to a delegate branch at cleanup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BranchPrune {
@@ -1117,6 +1216,27 @@ mod tests {
         run(dir.path(), &["add", "a.txt"]);
         run(dir.path(), &["commit", "-q", "-m", "first"]);
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_copy_refuses_a_symlink_out_of_the_workspace() {
+        let repo = repo();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "x").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), repo.path().join("link"))
+            .unwrap();
+        let err = check_worktree_copy(repo.path(), &["link".to_string()]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(
+            err.message.contains("outside the workspace"),
+            "{}",
+            err.message
+        );
+        let (ok, missing) =
+            check_worktree_copy(repo.path(), &["a.txt".to_string(), "nope".to_string()]).unwrap();
+        assert_eq!(ok, vec![PathBuf::from("a.txt")]);
+        assert_eq!(missing, vec!["nope".to_string()]);
     }
 
     #[test]
