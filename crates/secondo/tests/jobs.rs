@@ -1670,3 +1670,64 @@ async fn secondo_config_changes_apply_without_a_restart() {
     );
     server.close().await;
 }
+
+#[tokio::test]
+async fn delegate_commits_to_a_branch_and_leaves_the_caller_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!(
+        "#version codex-cli 0.177.4\n#write notes.txt=The answer is 43.\n#write added.txt=new\n{CODEX_FIXTURE}"
+    );
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (envelope, is_error, _) = server
+        .call("secondo_delegate", json!({"task": "bump the answer"}))
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["kind"], "delegate");
+    assert_eq!(envelope["job"]["resolved"]["sandbox"], "workspace_write");
+    let id = envelope["job"]["id"].as_str().unwrap();
+    let result = &envelope["result"];
+    let branch = format!("secondo/{id}");
+    assert_eq!(result["branch"], branch.as_str());
+    assert_eq!(result["includes_uncommitted"], true);
+    assert_eq!(result["changed_files"], json!(["added.txt", "notes.txt"]));
+    assert_eq!(result["diff"], format!("secondo://jobs/{id}/diff"));
+    assert!(result["answer"].is_string(), "{result}");
+
+    let args = server.file("secondo-fake-codex.args").unwrap();
+    assert!(
+        args.contains("workspace-write") && !args.contains("read-only"),
+        "{args}"
+    );
+    let stdin = server.file("secondo-fake-codex.stdin").unwrap();
+    assert!(stdin.contains("bump the answer"));
+
+    // The diff is from the snapshot of the caller's changes, so it holds
+    // only the delegate's work.
+    let diff = git(&work, &["diff", result["base"].as_str().unwrap(), &branch]);
+    assert!(
+        diff.contains("+The answer is 43.") && diff.contains("-The answer is 42."),
+        "{diff}"
+    );
+    let (resource, _) = server
+        .request(
+            "resources/read",
+            json!({"uri": format!("secondo://jobs/{id}/diff")}),
+        )
+        .await;
+    let text = resource["contents"][0]["text"].as_str().unwrap();
+    assert!(text.contains("+The answer is 43."), "{text}");
+
+    // The worktree is gone; the caller's tree, index and branch are not
+    // changed, and the result branch stays.
+    assert_eq!(worktrees_left(dir.path()), 0);
+    assert_eq!(git(&work, &["worktree", "list"]).lines().count(), 1);
+    assert_eq!(git(&work, &["status", "--porcelain"]).trim(), "M notes.txt");
+    assert_eq!(git(&work, &["branch", "--show-current"]).trim(), "main");
+    assert_eq!(
+        std::fs::read_to_string(work.join("notes.txt")).unwrap(),
+        "The answer is 42.\n"
+    );
+    git(&work, &["rev-parse", "--verify", &branch]);
+    server.close().await;
+}

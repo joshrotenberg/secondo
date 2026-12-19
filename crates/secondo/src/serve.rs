@@ -23,8 +23,10 @@ secondo lets you ask another coding agent CLI (Claude Code or Codex) for a \
 second opinion. Call secondo_backends first: it is free and reports which \
 backends are installed and signed in. secondo_ask answers a read-only \
 question, secondo_review reviews git changes and returns findings, and \
-secondo_challenge argues against a plan, files or changes. Each runs as a \
-job; if it is still running when the call returns, collect it with \
+secondo_challenge argues against a plan, files or changes. \
+secondo_delegate has the other agent make a change in a temporary git \
+worktree and returns it as a branch and a diff, never applied to your tree. \
+Each runs as a job; if it is still running when the call returns, collect it with \
 secondo_job_result. A job's result, raw log and reviewed diff are also \
 resources at secondo://jobs/{id}/result, /log and /diff, and each verb has \
 a prompt of the same name. Findings are claims to check, not facts.";
@@ -438,6 +440,29 @@ pub fn router(app: Arc<App>) -> McpRouter {
         )
         .build();
 
+    let delegate = ToolBuilder::new("secondo_delegate")
+        .title("Delegate a task")
+        .description(
+            "Paid: runs a model. Has Claude Code or Codex do a task in a temporary git \
+             worktree that starts from HEAD plus your uncommitted changes (or from `base`). \
+             Writes are limited to that worktree. The result is committed to the branch \
+             secondo/<job-id> and returned with the changed files, the diff stat, the diff \
+             as a resource and the commands to take it. Nothing is applied to your working \
+             tree. Holds up to wait_seconds like secondo_ask.",
+        )
+        .output_schema_for::<Envelope>()
+        .extractor_handler(
+            Arc::clone(&app),
+            |State(app): State<Arc<App>>,
+             ctx: Context,
+             Args(args): Args<crate::delegate::DelegateInput>| async move {
+                let input = take_args!(args);
+                let envelope = crate::delegate::delegate(&app, &ctx, input).await;
+                envelope_result(&envelope)
+            },
+        )
+        .build();
+
     let challenge = ToolBuilder::new("secondo_challenge")
         .title("Challenge a plan or change")
         .description(
@@ -601,6 +626,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .tool(ask)
         .tool(review)
         .tool(challenge)
+        .tool(delegate)
         .tool(job_status)
         .tool(job_result)
         .tool(job_cancel);
@@ -777,6 +803,7 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
         persist_session: true,
         extra_args,
         inherit_sandbox,
+        write: Default::default(),
     });
     let timeout = Duration::from_secs(
         input
@@ -789,6 +816,7 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
         id: None,
         on_finish: None,
         host_session: host_session(ctx),
+        after_run: None,
         kind: "ask".to_string(),
         backend: backend.program().to_string(),
         workspace,
@@ -1191,6 +1219,7 @@ mod tests {
                 "secondo_backends",
                 "secondo_challenge",
                 "secondo_config",
+                "secondo_delegate",
                 "secondo_job_cancel",
                 "secondo_job_result",
                 "secondo_job_status",
@@ -1370,6 +1399,7 @@ mod tests {
         for (tool, field) in [
             ("secondo_ask", "question"),
             ("secondo_challenge", "subject"),
+            ("secondo_delegate", "task"),
             ("secondo_job_result", "job_id"),
             ("secondo_job_cancel", "job_id"),
         ] {

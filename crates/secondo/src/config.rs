@@ -129,6 +129,8 @@ pub struct File {
     pub review: Option<VerbDefaults>,
     /// `secondo_challenge` defaults.
     pub challenge: Option<VerbDefaults>,
+    /// `secondo_delegate` defaults.
+    pub delegate: Option<VerbDefaults>,
     /// Which hooks run.
     pub hooks: Option<HooksConfig>,
 }
@@ -178,6 +180,7 @@ impl File {
             ask: merge_verb(self.ask, base.ask),
             review: merge_verb(self.review, base.review),
             challenge: merge_verb(self.challenge, base.challenge),
+            delegate: merge_verb(self.delegate, base.delegate),
             hooks: match (self.hooks, base.hooks) {
                 (Some(t), Some(b)) => Some(HooksConfig {
                     session: t.session.or(b.session),
@@ -209,6 +212,8 @@ pub enum Verb {
     Review,
     /// `secondo_challenge`.
     Challenge,
+    /// `secondo_delegate`.
+    Delegate,
 }
 
 /// The merged config for one call.
@@ -225,6 +230,7 @@ impl Config {
             Verb::Ask => self.file.ask.clone(),
             Verb::Review => self.file.review.clone(),
             Verb::Challenge => self.file.challenge.clone(),
+            Verb::Delegate => self.file.delegate.clone(),
         }
         .unwrap_or_default()
     }

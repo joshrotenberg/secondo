@@ -3,6 +3,7 @@
 mod config;
 mod config_tool;
 mod context;
+mod delegate;
 mod doctor;
 mod fake;
 mod hook;

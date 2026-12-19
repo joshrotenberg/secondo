@@ -4,8 +4,9 @@ Ask another coding agent to review your changes, challenge a plan, or take on
 a task, from Claude Code, Codex or any MCP client.
 
 > Status: in development. `secondo serve`, `secondo doctor`, `secondo_backends`,
-> `secondo_config`, `secondo_ask`, `secondo_review`, `secondo_challenge` and the job tools work;
-> delegate does not exist yet. This README
+> `secondo_config`, `secondo_ask`, `secondo_review`, `secondo_challenge`, `secondo_delegate`
+> and the job tools work; delegate's cleanup TTLs, `worktree_copy` and slash
+> command are still to come. This README
 > describes the v0.1 target and is written first, so the code can be built to
 > it. The tool table says what works today.
 
@@ -164,7 +165,7 @@ secondo never silently starts over.
 | `secondo_ask` | Read-only question or second opinion. Works today |
 | `secondo_review` | Reviews the working tree, staged changes, a branch or a commit. Returns findings and coverage. Works today |
 | `secondo_challenge` | Argues against a plan, a decision, files or a diff. Returns a verdict, findings and the assumptions tested. Works today |
-| `secondo_delegate` | Does a task in a temporary worktree and returns a diff. Comes in v0.1.x |
+| `secondo_delegate` | Does a task in a temporary worktree and returns the change as a branch and a diff, never applied to your tree. Works today, without cleanup TTLs or `worktree_copy` yet |
 | `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free. Work today |
 
 ### Resources and prompts
@@ -175,7 +176,28 @@ For clients that read MCP resources, each job's files are available by URI:
 |---|---|
 | `secondo://jobs/{id}/result` | The result envelope as JSON: final once the job has finished, its current state while it runs |
 | `secondo://jobs/{id}/log` | The backend's raw output, one JSON event per line; the last 1 MiB |
-| `secondo://jobs/{id}/diff` | The diff a review (or a challenge of git changes) read |
+| `secondo://jobs/{id}/diff` | The diff a review (or a challenge of git changes) read, or the change a delegate job made |
+
+### Delegate
+
+`secondo_delegate` takes a `task` and runs the other agent in a temporary git
+worktree under the state directory. The worktree starts at `HEAD` plus your
+uncommitted changes and untracked files (`include_uncommitted`, on by
+default), or at `base`. Your working tree, index and branch are not touched.
+
+Writes are limited to the worktree. Codex runs with `workspace-write`.
+Claude Code runs with `acceptEdits`, and Bash runs inside Claude Code's
+sandbox with unsandboxed commands off; on Windows, where that sandbox does
+not exist, Bash is not allowed and the result says so. `sandbox: "inherit"`
+leaves it to the CLI's own config, and `sandbox: "full"` needs
+`allow_full_access = true` in the user config.
+
+When the job ends, secondo commits what is left in the worktree to the branch
+`secondo/<job-id>`, removes the worktree and keeps the branch. The result adds
+`branch`, `base`, `changed_files`, `diff_stat`, `diff` (the resource URI) and
+`take`, the commands to bring the change in: `git cherry-pick` or
+`git diff ... | git apply`. A job that changed nothing makes no branch. Work
+from a job that failed or timed out is collected the same way.
 
 Resources are read on demand; secondo does not offer resource subscriptions.
 

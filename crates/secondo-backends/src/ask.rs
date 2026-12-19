@@ -16,6 +16,102 @@ pub const ASK_SANDBOX: &str = "read_only";
 /// `job.resolved.sandbox` when the CLI's own config decides.
 pub const INHERIT_SANDBOX: &str = "inherit";
 
+/// Write access for a job. Only delegate, which runs in its own worktree,
+/// asks for any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Write {
+    /// Read-only, or the CLI's own sandbox with `inherit_sandbox`.
+    #[default]
+    None,
+    /// Writes in the working directory only. Codex: `workspace-write`.
+    /// Claude Code: `acceptEdits`, and Bash inside Claude Code's sandbox
+    /// (macOS and Linux; on Windows Bash is not allowed).
+    Workspace,
+    /// No sandbox. Codex: `danger-full-access`. Claude Code:
+    /// `bypassPermissions`.
+    Full,
+}
+
+impl Write {
+    /// `job.resolved.sandbox` for this mode, `None` for read-only.
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Write::None => None,
+            Write::Workspace => Some("workspace_write"),
+            Write::Full => Some("full"),
+        }
+    }
+}
+
+/// Whether Claude Code's Bash sandbox exists on this platform.
+const CLAUDE_SANDBOX_AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "linux"));
+
+/// Claude Code settings for a workspace-write run: Bash runs only inside the
+/// sandbox, which allows writes in the working directory and temp only.
+const CLAUDE_WRITE_SETTINGS: &str = r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}"#;
+
+/// Replace the value after `flag`, or append the pair.
+fn set_pair(args: &mut Vec<String>, flag: &str, value: &str) {
+    match args.iter().position(|a| a == flag) {
+        Some(i) if i + 1 < args.len() => args[i + 1] = value.to_string(),
+        _ => args.extend([flag.to_string(), value.to_string()]),
+    }
+}
+
+/// Give a Claude Code job write access.
+fn claude_write(args: &mut Vec<String>, write: Write, warnings: &mut Vec<String>) {
+    match write {
+        Write::None => {}
+        Write::Workspace => {
+            set_pair(args, "--permission-mode", "acceptEdits");
+            if CLAUDE_SANDBOX_AVAILABLE {
+                set_pair(
+                    args,
+                    "--allowedTools",
+                    "Read,Grep,Glob,Edit,MultiEdit,Write,Bash",
+                );
+                args.extend(["--settings".to_string(), CLAUDE_WRITE_SETTINGS.to_string()]);
+            } else {
+                set_pair(
+                    args,
+                    "--allowedTools",
+                    "Read,Grep,Glob,Edit,MultiEdit,Write",
+                );
+                warnings.push(
+                    "Claude Code has no Bash sandbox on this platform, so Bash was not allowed: \
+                     the run could edit files but not run commands or tests"
+                        .to_string(),
+                );
+            }
+        }
+        Write::Full => {
+            set_pair(args, "--permission-mode", "bypassPermissions");
+            set_pair(
+                args,
+                "--allowedTools",
+                "Read,Grep,Glob,Edit,MultiEdit,Write,Bash",
+            );
+        }
+    }
+}
+
+/// Give a Codex job write access: `-s` for `exec`, `-c sandbox_mode=` for
+/// `exec resume`.
+fn codex_write(args: &mut [String], write: Write) {
+    let mode = match write {
+        Write::None => return,
+        Write::Workspace => "workspace-write",
+        Write::Full => "danger-full-access",
+    };
+    for i in 0..args.len().saturating_sub(1) {
+        if args[i] == "-s" {
+            args[i + 1] = mode.to_string();
+        } else if args[i] == "-c" && args[i + 1].starts_with("sandbox_mode=") {
+            args[i + 1] = format!("sandbox_mode=\"{mode}\"");
+        }
+    }
+}
+
 /// The sandbox recorded for a job.
 fn sandbox_name(inherit: bool) -> String {
     if inherit {
@@ -82,6 +178,8 @@ pub struct AskRequest {
     /// Leave the sandbox and permissions to the CLI's own config instead of
     /// forcing read-only.
     pub inherit_sandbox: bool,
+    /// Write access; only delegate sets it.
+    pub write: Write,
 }
 
 /// Structured output settings for review and challenge.
@@ -390,7 +488,11 @@ fn common(req: &AskRequest) -> (Resolved, Shape, Vec<String>) {
         model: req.model.clone(),
         effort: req.effort.clone(),
         profile: req.profile.clone(),
-        sandbox: sandbox_name(req.inherit_sandbox),
+        sandbox: req
+            .write
+            .name()
+            .map(str::to_string)
+            .unwrap_or_else(|| sandbox_name(req.inherit_sandbox)),
         cli_version: req.cli_version.clone(),
     };
     (
@@ -427,6 +529,8 @@ pub(crate) fn claude_job(req: AskRequest) -> AskJob {
     }
     if req.inherit_sandbox {
         drop_pairs(&mut args, &CLAUDE_READ_ONLY);
+    } else {
+        claude_write(&mut args, req.write, &mut warnings);
     }
     args.extend(req.extra_args.iter().cloned());
     AskJob {
@@ -491,6 +595,8 @@ pub(crate) fn codex_job(req: AskRequest) -> AskJob {
     }
     if req.inherit_sandbox {
         drop_pairs(&mut args, &CODEX_READ_ONLY);
+    } else {
+        codex_write(&mut args, req.write);
     }
     let at = args.len() - tail;
     args.splice(at..at, req.extra_args.iter().cloned());
@@ -1247,6 +1353,7 @@ command = 'C:\tools\secondo.exe'
             warnings: vec![],
             extra_args: vec![],
             inherit_sandbox: false,
+            write: Write::None,
         };
         let claude = ask_job(base.clone()).spec.args.join(" ");
         assert!(claude.contains("--json-schema {"));
@@ -1285,6 +1392,7 @@ command = 'C:\tools\secondo.exe'
             warnings: vec![],
             extra_args: vec![],
             inherit_sandbox: true,
+            write: Write::None,
         };
         let job = ask_job(base.clone());
         let claude = job.spec.args.join(" ");
@@ -1312,4 +1420,68 @@ command = 'C:\tools\secondo.exe'
         assert!(job.spec.args.join(" ").contains("dontAsk"));
         assert_eq!(job.resolved.sandbox, "read_only");
     }
+}
+
+#[test]
+fn write_modes_open_exactly_the_sandbox_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let req = |backend, write, resume: Option<&str>| AskRequest {
+        backend,
+        program: PathBuf::from("cli"),
+        workspace: dir.path().to_path_buf(),
+        prompt: "p".into(),
+        model: None,
+        effort: None,
+        profile: None,
+        codex_home: Some(dir.path().join("codex-home")),
+        cli_version: None,
+        structured: None,
+        persist_session: true,
+        resume: resume.map(str::to_string),
+        warnings: vec![],
+        extra_args: vec![],
+        inherit_sandbox: false,
+        write,
+    };
+    let codex = ask_job(req(BackendKind::Codex, Write::Workspace, None));
+    let args = codex.spec.args.join(" ");
+    assert!(
+        args.contains("-s workspace-write") && !args.contains("read-only"),
+        "{args}"
+    );
+    assert_eq!(codex.resolved.sandbox, "workspace_write");
+    let resumed = ask_job(req(BackendKind::Codex, Write::Workspace, Some("t-1")))
+        .spec
+        .args
+        .join(" ");
+    assert!(
+        resumed.contains(r#"sandbox_mode="workspace-write""#),
+        "{resumed}"
+    );
+    let full = ask_job(req(BackendKind::Codex, Write::Full, None))
+        .spec
+        .args
+        .join(" ");
+    assert!(full.contains("-s danger-full-access"), "{full}");
+
+    let claude = ask_job(req(BackendKind::Claude, Write::Workspace, None));
+    let args = claude.spec.args.join(" ");
+    assert!(args.contains("--permission-mode acceptEdits"), "{args}");
+    assert!(!args.contains("dontAsk"), "{args}");
+    if CLAUDE_SANDBOX_AVAILABLE {
+        assert!(
+            args.contains("Write,Bash") && args.contains(r#""sandbox":{"enabled":true"#),
+            "{args}"
+        );
+    } else {
+        assert!(!args.contains("Bash"), "{args}");
+    }
+    let read_only = ask_job(req(BackendKind::Claude, Write::None, None))
+        .spec
+        .args
+        .join(" ");
+    assert!(
+        read_only.contains("dontAsk") && !read_only.contains("Edit"),
+        "{read_only}"
+    );
 }
