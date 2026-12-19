@@ -296,7 +296,7 @@ pub fn render_codex(codex_home: Option<&Path>, longest_wait: u64) -> String {
     // Codex runs a plugin hook only while the plugin's files hash to what
     // was approved, so an approval made before the plugin changed no
     // longer counts.
-    let content_hash = installed_plugin(home).and_then(|dir| plugin_content_hash(&dir).ok());
+    let content_hash = installed_plugin(home).map(|dir| plugin_content_hash(&dir));
     let states = config
         .as_ref()
         .and_then(|c| c.get("hooks")?.get("state")?.as_table());
@@ -312,17 +312,24 @@ pub fn render_codex(codex_home: Option<&Path>, longest_wait: u64) -> String {
         .copied()
         .filter(|event| {
             let approved = approval(event).and_then(|a| a.get("trusted_content_hash")?.as_str());
-            matches!((approved, &content_hash), (Some(a), Some(h)) if a != h)
+            matches!((approved, &content_hash), (Some(a), Some(Ok(h))) if a != h)
         })
         .collect();
+    let pinned = CODEX_HOOK_EVENTS
+        .iter()
+        .any(|e| approval(e).is_some_and(|a| a.get("trusted_content_hash").is_some()));
+    if let (true, Some(Err(e))) = (pinned, &content_hash) {
+        let _ = writeln!(
+            out,
+            "  problem: could not hash the installed plugin to check its hook approvals: {e}"
+        );
+    }
     let untrusted: Vec<&str> = CODEX_HOOK_EVENTS
         .iter()
         .copied()
         .filter(|e| approval(e).is_none())
         .collect();
-    if untrusted.is_empty() && stale.is_empty() {
-        let _ = writeln!(out, "  hooks: all {} trusted", CODEX_HOOK_EVENTS.len());
-    } else if untrusted.is_empty() {
+    if !stale.is_empty() {
         let _ = writeln!(
             out,
             "  hooks: {} approved for an earlier version of the plugin ({}); Codex skips them",
@@ -333,7 +340,10 @@ pub fn render_codex(codex_home: Option<&Path>, longest_wait: u64) -> String {
             out,
             "  next: the plugin changed since its hooks were approved; open /hooks in Codex and approve them again"
         );
-    } else {
+    }
+    if untrusted.is_empty() && stale.is_empty() {
+        let _ = writeln!(out, "  hooks: all {} trusted", CODEX_HOOK_EVENTS.len());
+    } else if !untrusted.is_empty() {
         let _ = writeln!(
             out,
             "  hooks: {} not trusted ({}); Codex skips them",
@@ -589,6 +599,16 @@ trusted_hash = "sha256:z"
             "{out}"
         );
         assert!(out.contains("approve them again"), "{out}");
+
+        // Stale and missing approvals are both reported.
+        let text = config(&current).replace(
+            "[hooks.state.\"secondo@secondo:hooks/hooks.json:session_end:0:0\"]",
+            "[hooks.state.\"other@other:hooks/hooks.json:session_end:0:0\"]",
+        );
+        write(&home.join("config.toml"), &text);
+        let out = render_codex(Some(home), 120);
+        assert!(out.contains("3 approved for an earlier version"), "{out}");
+        assert!(out.contains("1 not trusted (session_end)"), "{out}");
     }
 
     #[test]
@@ -604,7 +624,12 @@ trusted_hash = "sha256:z"
         for (name, kind, body) in [
             ("", "directory", None),
             ("a", "directory", None),
-            ("a/c.txt", "file", Some("c")),
+            // Codex hashes the path as the platform spells it.
+            (
+                Path::new("a").join("c.txt").to_str().unwrap(),
+                "file",
+                Some("c"),
+            ),
             ("b.txt", "file", Some("b")),
         ] {
             expected.update((name.len() as u64).to_le_bytes());
