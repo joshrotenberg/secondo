@@ -255,6 +255,10 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
     // Write through a symlink to its target, so the link stays.
     let target = resolve_link(path);
     let _lock = lock(lock_dir, &target)?;
+    // A read-only file is one the user does not want changed.
+    if std::fs::metadata(&target).is_ok_and(|m| m.permissions().readonly()) {
+        return Err(invalid(format!("{} is read-only", path.display())));
+    }
     let old_text = match std::fs::read_to_string(&target) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -317,11 +321,18 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
         (Some(new), _) => {
             table.insert(last, toml_edit::Item::Value(new));
         }
+        (None, Some(item)) if item.is_table_like() => {
+            return Err(invalid(format!(
+                "`{}` in {} is a table, not a setting: remove its settings one at a time",
+                req.key,
+                path.display()
+            )));
+        }
         (None, _) => {
             table.remove(last);
         }
     }
-    let new_text = doc.to_string();
+    let new_text = keep_leading_comment(&old_text, doc.to_string());
 
     let known: Vec<String> = problems_in(&old_text, repository);
     let added: Vec<String> = problems_in(&new_text, repository)
@@ -342,6 +353,34 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
         before,
         after: req.value.clone(),
     })
+}
+
+/// Keep the comment block at the top of the file (comment and blank lines
+/// before the first key or table) at the top: toml_edit writes a new key
+/// above it when nothing before it holds it.
+fn keep_leading_comment(old_text: &str, new_text: String) -> String {
+    let leading: String = old_text
+        .split_inclusive('\n')
+        .take_while(|line| {
+            let line = line.trim();
+            line.is_empty() || line.starts_with('#')
+        })
+        .collect();
+    if !leading.contains('#') || new_text.starts_with(&leading) {
+        return new_text;
+    }
+    match new_text.find(&leading) {
+        Some(at) => {
+            let mut rest = new_text;
+            rest.replace_range(at..at + leading.len(), "");
+            let mut out = leading;
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out + &rest
+        }
+        None => new_text,
+    }
 }
 
 /// A TOML value's text as JSON, for `before`.
@@ -617,6 +656,85 @@ mod tests {
         for (key, _) in &keys {
             assert!(set_keys.contains(key), "{key} missing from {set_keys:?}");
         }
+    }
+
+    #[test]
+    fn a_leading_comment_stays_on_top() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        for (before, key, value, after) in [
+            (
+                "# header comment\n",
+                "wait_seconds",
+                Value::from(3),
+                "# header comment\nwait_seconds = 3\n",
+            ),
+            (
+                "# header comment\n\n",
+                "claude.model",
+                Value::from("haiku"),
+                "# header comment\n\n[claude]\nmodel = \"haiku\"\n",
+            ),
+            (
+                "# header comment\n[claude]\nmodel=\"haiku\"\n",
+                "wait_seconds",
+                Value::from(3),
+                "# header comment\nwait_seconds = 3\n[claude]\nmodel=\"haiku\"\n",
+            ),
+            (
+                "# head\ndefault_backend = \"codex\"\n",
+                "wait_seconds",
+                Value::from(3),
+                "# head\ndefault_backend = \"codex\"\nwait_seconds = 3\n",
+            ),
+        ] {
+            std::fs::write(&user, before).unwrap();
+            let out = run(Some(&user), dir.path(), Some(&set(key, value, Scope::User)));
+            assert!(out.ok, "{before:?}: {:?}", out.error);
+            assert_eq!(std::fs::read_to_string(&user).unwrap(), after, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn removing_a_table_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        let text = "wait_seconds = 10\nhooks = { session = true }\n[claude]\nmodel = \"haiku\"\n";
+        std::fs::write(&user, text).unwrap();
+        for key in ["claude", "hooks"] {
+            let out = run(
+                Some(&user),
+                dir.path(),
+                Some(&set(key, Value::Null, Scope::User)),
+            );
+            assert!(!out.ok, "{key}");
+            assert!(out.error.unwrap().message.contains("is a table"), "{key}");
+        }
+        assert_eq!(std::fs::read_to_string(&user).unwrap(), text);
+    }
+
+    #[test]
+    fn a_read_only_file_is_not_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        std::fs::write(&user, "wait_seconds = 10\n").unwrap();
+        let mut perms = std::fs::metadata(&user).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&user, perms.clone()).unwrap();
+        let out = run(
+            Some(&user),
+            dir.path(),
+            Some(&set("wait_seconds", Value::from(11), Scope::User)),
+        );
+        assert!(!out.ok);
+        assert!(out.error.unwrap().message.contains("read-only"));
+        assert_eq!(
+            std::fs::read_to_string(&user).unwrap(),
+            "wait_seconds = 10\n"
+        );
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&user, perms).unwrap();
     }
 
     #[test]
