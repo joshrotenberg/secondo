@@ -1,6 +1,8 @@
 //! The findings schema shared by review and challenge, and the prompts that
 //! ask for it.
 
+use std::path::Path;
+
 use serde_json::{Map, Value, json};
 
 /// The JSON Schema a backend's structured output must match. It is written
@@ -42,6 +44,66 @@ pub fn schema(with_assumptions: bool) -> Value {
         "required": required,
         "properties": properties
     })
+}
+
+/// Files larger than this are not read to check line ranges.
+const MAX_CHECK_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Check each finding's line range against the file it names under
+/// `root`. A range that starts before line 1 or ends past the end of the
+/// file is cleared, with a warning; models sometimes cite lines of the diff
+/// file instead. Findings without lines, or naming files that do not exist
+/// (deleted files, text challenges), are left alone.
+pub fn check_lines(value: &mut Value, root: &Path) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let Some(findings) = value.get_mut("findings").and_then(Value::as_array_mut) else {
+        return warnings;
+    };
+    for f in findings {
+        let Some(file) = f
+            .get("file")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let start = f.get("line_start").and_then(Value::as_i64);
+        let end = f.get("line_end").and_then(Value::as_i64).or(start);
+        let Some(start) = start else {
+            continue;
+        };
+        let path = root.join(file);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_CHECK_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let lines = String::from_utf8_lossy(&bytes).lines().count() as i64;
+        let end = end.unwrap_or(start);
+        if start >= 1 && end >= start && end <= lines {
+            continue;
+        }
+        let id = f
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_string();
+        let range = if end == start {
+            start.to_string()
+        } else {
+            format!("{start}-{end}")
+        };
+        warnings.push(format!(
+            "finding {id} cited lines {range} of {file}, which has {lines} lines; its line numbers were removed"
+        ));
+        f["line_start"] = Value::Null;
+        f["line_end"] = Value::Null;
+    }
+    warnings
 }
 
 /// Add IDs and fingerprints, apply `max_findings`, and merge `extra` (such
@@ -225,7 +287,10 @@ pub fn review_prompt(
     let mut p = format!(
         "You are reviewing changes another coding agent made: {target}. Your working \
          directory is a read-only snapshot of the repository with those changes applied. \
-         The diff is in {diff_path}; read it first, then read the surrounding code as needed.\n"
+         The diff is in {diff_path}; read it first, then read the surrounding code as needed.\n\
+         Line numbers in findings are lines of the file in your working directory (the new \
+         version), never lines of the diff file. In a hunk header `@@ -a,b +c,d @@`, `c` is \
+         the file line of the hunk's first line; open the file to confirm.\n"
     );
     if truncated {
         p.push_str(
@@ -478,5 +543,35 @@ mod tests {
         assert_eq!(v["verdict"], "block");
         // A root that is only a prefix of a directory name does not match.
         assert_eq!(native_location("/rx/a.rs:1", &["/r"]).0, "/rx/a.rs");
+    }
+
+    #[test]
+    fn check_lines_clears_ranges_outside_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.py"), "1\n2\n3\n4\n5\n").unwrap();
+        let mut v = json!({"findings": [
+            {"id": "f-1", "file": "a.py", "line_start": 2, "line_end": 5},
+            {"id": "f-2", "file": "a.py", "line_start": 5, "line_end": 9},
+            {"id": "f-3", "file": "a.py", "line_start": 0, "line_end": 1},
+            {"id": "f-4", "file": "gone.py", "line_start": 50, "line_end": 60},
+            {"id": "f-5", "file": "a.py", "line_start": null, "line_end": null},
+            {"id": "f-6", "file": "a.py", "line_start": 9, "line_end": null}
+        ]});
+        let w = check_lines(&mut v, dir.path());
+        let f = &v["findings"];
+        assert_eq!(f[0]["line_start"], 2);
+        assert!(f[1]["line_start"].is_null() && f[1]["line_end"].is_null());
+        assert!(f[2]["line_start"].is_null());
+        assert_eq!(
+            f[3]["line_start"], 50,
+            "files not in the snapshot are left alone"
+        );
+        assert!(f[5]["line_start"].is_null());
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert_eq!(
+            w[0],
+            "finding f-2 cited lines 5-9 of a.py, which has 5 lines; its line numbers were removed"
+        );
+        assert!(w[2].contains("cited lines 9 of a.py"), "{w:?}");
     }
 }

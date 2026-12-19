@@ -1250,3 +1250,30 @@ async fn a_killed_servers_jobs_are_stopped_by_the_next_server() {
     assert_eq!(record.info.state.as_str(), "failed");
     second.close().await;
 }
+
+#[tokio::test]
+async fn findings_citing_lines_past_the_file_lose_their_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    // notes.txt has one line; cite diff.patch-style lines 7 to 12 instead.
+    let review = CODEX_REVIEW.replace(
+        r#"line_start\": 1,\n      \"line_end\": 1"#,
+        r#"line_start\": 7,\n      \"line_end\": 12"#,
+    );
+    assert_ne!(review, CODEX_REVIEW, "fixture shape changed");
+    let codex = format!("#version codex-cli 0.177.4\n{review}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (envelope, is_error, _) = server.call("secondo_review", json!({})).await;
+    assert!(!is_error, "{envelope}");
+    let f = &envelope["result"]["findings"][0];
+    assert_eq!(f["file"], "notes.txt");
+    assert!(f["line_start"].is_null() && f["line_end"].is_null(), "{f}");
+    let warnings = envelope["warnings"].to_string();
+    assert!(
+        warnings.contains("finding f-1 cited lines 7-12 of notes.txt, which has 1 lines"),
+        "{warnings}"
+    );
+    let stdin = server.file("secondo-fake-codex.stdin").unwrap();
+    assert!(stdin.contains("never lines of the diff file"));
+    server.close().await;
+}

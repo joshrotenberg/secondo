@@ -62,6 +62,8 @@ pub struct Structured {
     pub max_findings: Option<usize>,
     /// Merged into the result, such as `coverage`.
     pub extra: Map<String, Value>,
+    /// Where the files the findings name are, to check their line ranges.
+    pub check_root: Option<PathBuf>,
 }
 
 /// How a parser turns the final output into a result.
@@ -71,12 +73,14 @@ pub(crate) enum Shape {
     Findings {
         max_findings: Option<usize>,
         extra: Map<String, Value>,
+        check_root: Option<PathBuf>,
     },
     /// `codex exec review` prose, with paths relative to `root`.
     NativeReview {
         roots: Vec<String>,
         max_findings: Option<usize>,
         extra: Map<String, Value>,
+        check_root: Option<PathBuf>,
     },
 }
 
@@ -87,6 +91,7 @@ impl Shape {
             Some(s) => Shape::Findings {
                 max_findings: s.max_findings,
                 extra: s.extra.clone(),
+                check_root: s.check_root.clone(),
             },
         }
     }
@@ -104,11 +109,16 @@ impl Shape {
             Shape::Findings {
                 max_findings,
                 extra,
+                check_root,
             } => {
                 let value = structured.or_else(|| parse_json_text(&text));
                 match value {
                     Some(value) if value.is_object() => {
-                        let (value, warnings) = findings::normalize(value, *max_findings, extra);
+                        let (mut value, mut warnings) =
+                            findings::normalize(value, *max_findings, extra);
+                        if let Some(root) = check_root {
+                            warnings.extend(findings::check_lines(&mut value, root));
+                        }
                         (Some(value), None, warnings)
                     }
                     _ => (None, Some(text), vec!["output_unparseable".to_string()]),
@@ -118,9 +128,14 @@ impl Shape {
                 roots,
                 max_findings,
                 extra,
+                check_root,
             } => match findings::parse_native_review(&text, roots) {
                 Some(value) => {
-                    let (value, warnings) = findings::normalize(value, *max_findings, extra);
+                    let (mut value, mut warnings) =
+                        findings::normalize(value, *max_findings, extra);
+                    if let Some(root) = check_root {
+                        warnings.extend(findings::check_lines(&mut value, root));
+                    }
                     (Some(value), None, warnings)
                 }
                 None => (None, Some(text), vec!["output_unparseable".to_string()]),
@@ -226,6 +241,7 @@ pub fn native_review_job(req: NativeReviewRequest) -> AskJob {
         roots,
         max_findings: req.max_findings,
         extra: req.extra,
+        check_root: Some(req.worktree.clone()),
     };
     AskJob {
         spec: ProcessSpec {
@@ -1071,6 +1087,7 @@ command = 'C:\tools\secondo.exe'
         Shape::Findings {
             max_findings: None,
             extra,
+            check_root: None,
         }
     }
 
@@ -1125,6 +1142,7 @@ command = 'C:\tools\secondo.exe'
             read_dir: Some(dir.path().to_path_buf()),
             max_findings: None,
             extra: Map::new(),
+            check_root: None,
         };
         let base = AskRequest {
             backend: BackendKind::Claude,
