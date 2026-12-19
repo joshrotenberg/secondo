@@ -434,6 +434,162 @@ fn add_worktree(root: &Path, worktree: &Path, commit: &str) -> Result<(), ErrorI
     })
 }
 
+/// Where a delegate job starts: a detached worktree at `base`, or at a
+/// snapshot of the caller's uncommitted work on top of `HEAD`.
+#[derive(Debug, Clone)]
+pub struct DelegateStart {
+    /// The repository root.
+    pub repo_root: PathBuf,
+    /// The commit the worktree starts from; the result is the diff from it.
+    pub base: String,
+    /// The worktree.
+    pub worktree: PathBuf,
+    /// Whether `base` holds the caller's uncommitted changes.
+    pub includes_uncommitted: bool,
+}
+
+/// Prepare a delegate worktree. With no `base` the worktree starts at
+/// `HEAD`, plus the caller's uncommitted changes and untracked files when
+/// `include_uncommitted` is set. Nothing in the caller's tree, index or refs
+/// changes.
+pub fn prepare_delegate(
+    workspace: &Path,
+    base: Option<&str>,
+    include_uncommitted: bool,
+    scratch: &Path,
+    worktree: &Path,
+) -> Result<DelegateStart, ErrorInfo> {
+    let root = repo_root(workspace)?;
+    let head = resolve_commit(&root, "HEAD");
+    let (commit, includes_uncommitted) = match base {
+        Some(rev) => (
+            resolve_commit(&root, rev).ok_or_else(|| {
+                ErrorInfo::new(
+                    ErrorCode::InvalidArgument,
+                    format!("base `{rev}` does not name a commit in {}", root.display()),
+                )
+            })?,
+            false,
+        ),
+        None if include_uncommitted => {
+            let snapshot = snapshot_commit(&root, head.as_deref(), scratch, true)
+                .map_err(|e| internal(format!("could not snapshot the changes: {e}")))?;
+            let changed = head.as_deref() != Some(snapshot.as_str())
+                && match &head {
+                    Some(h) => {
+                        git_line(&root, &["rev-parse", &format!("{h}^{{tree}}")], &[]).ok()
+                            != git_line(&root, &["rev-parse", &format!("{snapshot}^{{tree}}")], &[])
+                                .ok()
+                    }
+                    None => true,
+                };
+            if changed {
+                (snapshot, true)
+            } else {
+                (head.clone().unwrap_or(snapshot), false)
+            }
+        }
+        None => (
+            head.clone().ok_or_else(|| {
+                ErrorInfo::new(
+                    ErrorCode::InvalidArgument,
+                    format!("{} has no commits yet", root.display()),
+                )
+            })?,
+            false,
+        ),
+    };
+    add_worktree(&root, worktree, &commit)?;
+    Ok(DelegateStart {
+        repo_root: root,
+        base: commit,
+        worktree: worktree.to_path_buf(),
+        includes_uncommitted,
+    })
+}
+
+/// What a delegate run changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DelegateChanges {
+    /// The branch holding the result, `None` when nothing changed.
+    pub branch: Option<String>,
+    /// The last commit on it.
+    pub head: Option<String>,
+    /// Changed paths, relative to the repository root.
+    pub changed_files: Vec<String>,
+    /// `git diff --shortstat`.
+    pub stat: String,
+    /// Size of the diff file.
+    pub diff_bytes: u64,
+}
+
+/// After a delegate run: commit everything left in the worktree, point
+/// `branch` at the result, and write the diff from `start.base` to
+/// `diff_path`. Commits the backend made itself are kept.
+pub fn collect_delegate(
+    start: &DelegateStart,
+    branch: &str,
+    message: &str,
+    diff_path: &Path,
+) -> Result<DelegateChanges, ErrorInfo> {
+    let wt = &start.worktree;
+    let fail = |what: &str, e: String| internal(format!("{what}: {e}"));
+    git(wt, &["add", "-A"], &[]).map_err(|e| fail("git add failed", e))?;
+    let staged = git(wt, &["diff", "--cached", "--name-only"], &[])
+        .map_err(|e| fail("git diff --cached failed", e))?;
+    if !staged.trim().is_empty() {
+        git(
+            wt,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--no-verify",
+                "-m",
+                message,
+            ],
+            &SNAPSHOT_IDENTITY,
+        )
+        .map_err(|e| fail("git commit failed", e))?;
+    }
+    let head = git_line(wt, &["rev-parse", "HEAD"], &[]).map_err(|e| fail("git rev-parse", e))?;
+    let names = git(
+        wt,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            &start.base,
+            &head,
+        ],
+        &[],
+    )
+    .map_err(|e| fail("git diff failed", e))?;
+    let changed_files: Vec<String> = names
+        .split('\0')
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect();
+    if changed_files.is_empty() {
+        let _ = std::fs::write(diff_path, "");
+        return Ok(DelegateChanges::default());
+    }
+    git(&start.repo_root, &["branch", "-f", branch, &head], &[])
+        .map_err(|e| fail("could not create the branch", e))?;
+    let stat = git_line(wt, &["diff", "--shortstat", &start.base, &head], &[])
+        .map_err(|e| fail("git diff --shortstat failed", e))?;
+    let diff_bytes = write_diff(wt, &start.base, &head, diff_path)?;
+    Ok(DelegateChanges {
+        branch: Some(branch.to_string()),
+        head: Some(head),
+        changed_files,
+        stat,
+        diff_bytes,
+    })
+}
+
 /// Remove a worktree made by [`prepare`]. Errors are ignored: a leftover
 /// directory is pruned on the next removal.
 pub fn remove_worktree(root: &Path, worktree: &Path) {
@@ -460,6 +616,71 @@ mod tests {
         run(dir.path(), &["add", "a.txt"]);
         run(dir.path(), &["commit", "-q", "-m", "first"]);
         dir
+    }
+
+    #[test]
+    fn delegate_starts_from_uncommitted_work_and_leaves_the_caller_alone() {
+        let repo = repo();
+        let (_s, job, wt) = scratch();
+        std::fs::write(repo.path().join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(repo.path().join("new.txt"), "untracked\n").unwrap();
+        let status_before = git(repo.path(), &["status", "--porcelain"], &[]).unwrap();
+        let start = prepare_delegate(repo.path(), None, true, &job, &wt).unwrap();
+        assert!(start.includes_uncommitted);
+        assert_eq!(
+            std::fs::read_to_string(wt.join("new.txt")).unwrap(),
+            "untracked\n"
+        );
+
+        // The backend edits one file and adds another.
+        std::fs::write(wt.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+        let diff = job.join("diff.patch");
+        let changes =
+            collect_delegate(&start, "secondo/j-test", "secondo delegate j-test", &diff).unwrap();
+        assert_eq!(changes.branch.as_deref(), Some("secondo/j-test"));
+        assert_eq!(changes.changed_files, vec!["a.txt", "b.txt"]);
+        let patch = std::fs::read_to_string(&diff).unwrap();
+        assert!(
+            patch.contains("+three") && !patch.contains("+two"),
+            "{patch}"
+        );
+        assert!(
+            !patch.contains("untracked"),
+            "the caller's own changes are not in it"
+        );
+
+        // The caller's tree, index and branch are untouched.
+        assert_eq!(
+            git(repo.path(), &["status", "--porcelain"], &[]).unwrap(),
+            status_before
+        );
+        assert_eq!(
+            git_line(repo.path(), &["branch", "--show-current"], &[]).unwrap(),
+            "main"
+        );
+        remove_worktree(&start.repo_root, &wt);
+        assert!(git(repo.path(), &["rev-parse", "secondo/j-test"], &[]).is_ok());
+    }
+
+    #[test]
+    fn a_delegate_that_changes_nothing_makes_no_branch() {
+        let repo = repo();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, true, &job, &wt).unwrap();
+        assert!(!start.includes_uncommitted);
+        let changes =
+            collect_delegate(&start, "secondo/j-none", "m", &job.join("diff.patch")).unwrap();
+        assert_eq!(changes, DelegateChanges::default());
+        assert!(
+            git(
+                repo.path(),
+                &["rev-parse", "--verify", "secondo/j-none"],
+                &[]
+            )
+            .is_err()
+        );
+        remove_worktree(&start.repo_root, &wt);
     }
 
     fn scratch() -> (tempfile::TempDir, PathBuf, PathBuf) {

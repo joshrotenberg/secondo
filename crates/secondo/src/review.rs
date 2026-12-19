@@ -115,7 +115,7 @@ pub struct Common {
 
 impl Common {
     /// Fill what the call left out from the config, and check `extra_args`.
-    fn apply(
+    pub(crate) fn apply(
         &mut self,
         config: &Config,
         verb: Verb,
@@ -367,6 +367,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
             warnings,
             extra_args: common.extra_args.clone().unwrap_or_default(),
             inherit_sandbox,
+            write: Default::default(),
         })
     };
     let timeout = Duration::from_secs(
@@ -386,6 +387,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
         parser: job.parser,
         on_finish,
         host_session: crate::serve::host_session(ctx),
+        after_run: None,
     });
     let info = match info {
         Ok(info) => info,

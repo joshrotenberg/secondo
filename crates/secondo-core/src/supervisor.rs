@@ -81,6 +81,10 @@ pub struct Parsed {
 /// Runs once when a job ends, or when it fails to start.
 pub type OnFinish = Box<dyn FnOnce() + Send + 'static>;
 
+/// Work on a finished job's envelope before it is stored, such as
+/// delegate's commit and diff. Runs before [`OnFinish`].
+pub type AfterRun = Box<dyn FnOnce(&mut Envelope) + Send + 'static>;
+
 /// A job to start.
 pub struct JobRequest {
     /// The job ID, from [`Supervisor::new_job_id`] when the caller needs the
@@ -104,6 +108,8 @@ pub struct JobRequest {
     pub on_finish: Option<OnFinish>,
     /// The host session that asked for the job, when the host says.
     pub host_session: Option<String>,
+    /// Work on the envelope before it is stored.
+    pub after_run: Option<AfterRun>,
 }
 
 /// Supervisor settings.
@@ -268,7 +274,7 @@ impl Supervisor {
 
     fn start_inner(
         self: &Arc<Self>,
-        req: JobRequest,
+        mut req: JobRequest,
         mut on_finish: Option<OnFinish>,
     ) -> Result<JobInfo, ErrorInfo> {
         let cleanup = |on_finish: &mut Option<OnFinish>| {
@@ -350,9 +356,23 @@ impl Supervisor {
         let sup = Arc::clone(self);
         let job = info.clone();
         tokio::spawn(async move {
-            let envelope = sup
+            let after_run = req.after_run.take();
+            let mut envelope = sup
                 .run(job, req, job_dir.clone(), cancel, progress_tx, session)
                 .await;
+            if let Some(f) = after_run {
+                envelope = tokio::task::spawn_blocking(move || {
+                    f(&mut envelope);
+                    envelope
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    Envelope::error(ErrorInfo::new(
+                        ErrorCode::Internal,
+                        format!("collecting the result failed: {e}"),
+                    ))
+                });
+            }
             if let Some(f) = on_finish {
                 let _ = tokio::task::spawn_blocking(f).await;
             }

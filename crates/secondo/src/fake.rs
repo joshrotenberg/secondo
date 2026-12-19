@@ -10,8 +10,10 @@
 //! - Anything else reads stdin to the end, saves it to `<file stem>.stdin`,
 //!   then plays the script: plain lines go to stdout, and directives are
 //!   `#sleep <ms>`, `#stderr <text>`, `#exit <code>`, `#hang` (sleep a long
-//!   time), and `#child` (start a grandchild that sleeps a long time and
-//!   write its PID to `<file stem>.child`).
+//!   time), `#child` (start a grandchild that sleeps a long time and
+//!   write its PID to `<file stem>.child`), and `#write <path>=<text>`
+//!   (write `<text>` and a newline to `<path>`, relative to the working
+//!   directory, as a backend editing files would).
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -80,6 +82,10 @@ pub fn run(script: &Path) -> ExitCode {
         } else if let Some(code) = line.strip_prefix("#exit ") {
             let _ = out.flush();
             return ExitCode::from(code.trim().parse::<u8>().unwrap_or(1));
+        } else if let Some(spec) = line.strip_prefix("#write ") {
+            if let Some((path, body)) = spec.split_once('=') {
+                let _ = std::fs::write(path.trim(), format!("{body}\n"));
+            }
         } else if line == "#hang" {
             let _ = out.flush();
             std::thread::sleep(Duration::from_secs(600));
