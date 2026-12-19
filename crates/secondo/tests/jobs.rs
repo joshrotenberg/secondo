@@ -125,6 +125,31 @@ impl Server {
         (message["result"].clone(), notifications)
     }
 
+    /// A request whose response may be an error: the whole response.
+    async fn raw_request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+        let read = async {
+            loop {
+                let line = self
+                    .lines
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("server closed stdout");
+                let message: Value = serde_json::from_str(&line).unwrap();
+                if message.get("id") == Some(&json!(id)) {
+                    return message;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), read)
+            .await
+            .expect("no response within 60 s")
+    }
+
     /// Call a tool with a progress token; return its structured content,
     /// `isError`, and the progress messages.
     async fn call(&mut self, tool: &str, arguments: Value) -> (Value, bool, Vec<String>) {
@@ -1366,5 +1391,83 @@ async fn sandbox_inherit_only_in_a_snapshot_and_no_write_sandboxes() {
         .call("secondo_ask", json!({"question": "q", "backend": "claude"}))
         .await;
     assert_eq!(envelope["job"]["resolved"]["sandbox"], "read_only");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn job_files_are_resources_and_verbs_are_prompts() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n{CODEX_REVIEW}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (review, is_error, _) = server.call("secondo_review", json!({})).await;
+    assert!(!is_error, "{review}");
+    let id = review["job"]["id"].as_str().unwrap().to_string();
+
+    let (templates, _) = server.request("resources/templates/list", json!({})).await;
+    let uris: Vec<_> = templates["resourceTemplates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["uriTemplate"].as_str().unwrap().to_string())
+        .collect();
+    for name in ["result", "log", "diff"] {
+        assert!(
+            uris.contains(&format!("secondo://jobs/{{id}}/{name}")),
+            "{uris:?}"
+        );
+    }
+
+    let read = |name: &str| json!({"uri": format!("secondo://jobs/{id}/{name}")});
+    let (result, _) = server.request("resources/read", read("result")).await;
+    let envelope: Value =
+        serde_json::from_str(result["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["job"]["id"], id.as_str());
+    assert_eq!(envelope["job"]["state"], "completed");
+    let (diff, _) = server.request("resources/read", read("diff")).await;
+    assert!(
+        diff["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("notes.txt"),
+        "{diff}"
+    );
+    let (log, _) = server.request("resources/read", read("log")).await;
+    assert!(!log["contents"][0]["text"].as_str().unwrap().is_empty());
+
+    for uri in [
+        "secondo://jobs/j-nope/result",
+        "secondo://jobs/..%2F..%2Fstate.db/log",
+    ] {
+        let response = server
+            .raw_request("resources/read", json!({"uri": uri}))
+            .await;
+        assert!(response.get("error").is_some(), "{uri}: {response}");
+    }
+
+    let (prompts, _) = server.request("prompts/list", json!({})).await;
+    let names: Vec<_> = prompts["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names.len(), 3, "{names:?}");
+    for name in ["secondo_ask", "secondo_review", "secondo_challenge"] {
+        assert!(names.contains(&name.to_string()), "{names:?}");
+    }
+    let (prompt, _) = server
+        .request(
+            "prompts/get",
+            json!({"name": "secondo_review", "arguments": {"target": "staged", "focus": "errors"}}),
+        )
+        .await;
+    let text = prompt["messages"][0]["content"]["text"].as_str().unwrap();
+    assert!(
+        text.contains("secondo_review")
+            && text.contains("target: staged")
+            && text.contains("focus: errors"),
+        "{text}"
+    );
     server.close().await;
 }

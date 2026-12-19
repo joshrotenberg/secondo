@@ -25,7 +25,9 @@ backends are installed and signed in. secondo_ask answers a read-only \
 question, secondo_review reviews git changes and returns findings, and \
 secondo_challenge argues against a plan, files or changes. Each runs as a \
 job; if it is still running when the call returns, collect it with \
-secondo_job_result. Findings are claims to check, not facts.";
+secondo_job_result. A job's result, raw log and reviewed diff are also \
+resources at secondo://jobs/{id}/result, /log and /diff, and each verb has \
+a prompt of the same name. Findings are claims to check, not facts.";
 
 pub(crate) const DEFAULT_WAIT_SECONDS: u64 = 120;
 const MAX_WAIT_SECONDS: u64 = 600;
@@ -386,7 +388,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
         )
         .build();
 
-    McpRouter::new()
+    let mut router = McpRouter::new()
         .server_info("secondo", env!("CARGO_PKG_VERSION"))
         .instructions(INSTRUCTIONS)
         .tool(backends)
@@ -395,7 +397,14 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .tool(challenge)
         .tool(job_status)
         .tool(job_result)
-        .tool(job_cancel)
+        .tool(job_cancel);
+    for template in crate::resources::templates(&app) {
+        router = router.resource_template(template);
+    }
+    for prompt in crate::resources::prompts() {
+        router = router.prompt(prompt);
+    }
+    router
 }
 
 /// Serve over stdio until the client closes stdin, then cancel every job.

@@ -184,6 +184,21 @@ impl Supervisor {
         Ok(dir)
     }
 
+    /// A file in the directory of a job in the state database, if it
+    /// exists. The ID is checked first, so no path escapes the jobs
+    /// directory.
+    pub fn job_file(&self, id: &str, name: &str) -> Result<Option<PathBuf>, ErrorInfo> {
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(ErrorInfo::new(
+                ErrorCode::InvalidArgument,
+                format!("{id:?} is not a job ID"),
+            ));
+        }
+        self.record(id)?;
+        let path = self.jobs_dir.join(id).join(name);
+        Ok(path.is_file().then_some(path))
+    }
+
     /// Where a job's worktree goes.
     pub fn worktree_dir(&self, id: &str) -> PathBuf {
         self.state_dir.join("worktrees").join(id)

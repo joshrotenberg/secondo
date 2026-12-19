@@ -7,6 +7,7 @@ mod fake;
 mod hook;
 mod hosts;
 mod plugin;
+mod resources;
 mod review;
 mod serve;
 
