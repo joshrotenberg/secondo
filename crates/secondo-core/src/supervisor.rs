@@ -178,6 +178,15 @@ impl Supervisor {
         }))
     }
 
+    /// The running job whose backend is one of `pids`, the caller's
+    /// ancestors: a server inside a job's process tree.
+    pub fn running_job_among(&self, pids: &[u32]) -> Option<String> {
+        self.db
+            .running_job_among(pids, crate::start_time)
+            .ok()
+            .flatten()
+    }
+
     /// Running jobs allowed across every server.
     pub fn max_jobs(&self) -> usize {
         self.max_jobs.load(std::sync::atomic::Ordering::Relaxed)

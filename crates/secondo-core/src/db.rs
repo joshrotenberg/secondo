@@ -321,6 +321,42 @@ impl Db {
         })
     }
 
+    /// The running job, if any, whose backend process is one of `pids`:
+    /// its ID, and whether the start time recorded for it matches
+    /// `start_time` of that PID now. A job without a recorded start time
+    /// matches on the PID alone.
+    pub fn running_job_among(
+        &self,
+        pids: &[u32],
+        start_time: impl Fn(u32) -> Option<String>,
+    ) -> DbResult<Option<String>> {
+        if pids.is_empty() {
+            return Ok(None);
+        }
+        let rows: Vec<(String, u32, Option<String>)> = self.with(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT id, pid, pid_started FROM jobs WHERE state = 'running' AND pid IS NOT NULL",
+                )
+                .map_err(err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(err)?;
+            Ok(rows)
+        })?;
+        Ok(rows
+            .into_iter()
+            .find(|(_, pid, started)| {
+                pids.contains(pid)
+                    && started
+                        .as_deref()
+                        .is_none_or(|s| start_time(*pid).as_deref() == Some(s))
+            })
+            .map(|(id, _, _)| id))
+    }
+
     /// Record the backend process ID.
     pub fn set_pid(&self, id: &str, pid: u32, started: Option<&str>) -> DbResult<()> {
         self.with(|c| {

@@ -133,6 +133,87 @@ pub fn quick_start_time(pid: u32) -> Option<String> {
     }
 }
 
+/// The PIDs above this process, nearest first, at most 64. Empty when the
+/// platform does not say.
+pub fn ancestors() -> Vec<u32> {
+    let parents = parent_map();
+    let mut out = Vec::new();
+    let mut pid = std::process::id();
+    while out.len() < 64 {
+        match parents(pid) {
+            Some(p) if p != 0 && p != pid && !out.contains(&p) => {
+                out.push(p);
+                pid = p;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// A lookup from PID to parent PID.
+#[cfg(target_os = "linux")]
+fn parent_map() -> impl Fn(u32) -> Option<u32> {
+    |pid| {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Field 4, counted after the command name, which may hold spaces.
+        let rest = &stat[stat.rfind(')')? + 1..];
+        rest.split_whitespace().nth(1)?.parse().ok()
+    }
+}
+
+/// A lookup from PID to parent PID, from one `ps` run.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn parent_map() -> impl Fn(u32) -> Option<u32> {
+    let table: std::collections::HashMap<u32, u32> = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid="])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+        })
+        .collect();
+    move |pid| table.get(&pid).copied()
+}
+
+/// A lookup from PID to parent PID, from one ToolHelp snapshot.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn parent_map() -> impl Fn(u32) -> Option<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut table = std::collections::HashMap::new();
+    // SAFETY: as in `parent_pid`.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap != INVALID_HANDLE_VALUE {
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut ok = Process32FirstW(snap, &mut entry) != 0;
+            while ok {
+                table.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+                ok = Process32NextW(snap, &mut entry) != 0;
+            }
+            CloseHandle(snap);
+        }
+    }
+    move |pid| table.get(&pid).copied()
+}
+
+/// No process table elsewhere.
+#[cfg(not(any(unix, windows)))]
+fn parent_map() -> impl Fn(u32) -> Option<u32> {
+    |_| None
+}
+
 /// Kill the process group led by `pid`.
 #[cfg(unix)]
 pub fn kill_group(pid: u32) {
@@ -190,6 +271,13 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(super::start_time(pid), None);
+    }
+
+    #[test]
+    fn ancestors_start_with_the_parent() {
+        let up = super::ancestors();
+        assert_eq!(up.first().copied(), super::parent_pid(), "{up:?}");
+        assert!(!up.contains(&std::process::id()));
     }
 
     #[test]

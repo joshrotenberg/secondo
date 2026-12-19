@@ -94,6 +94,11 @@ State lives in `$XDG_STATE_HOME/secondo` on Linux,
 `~/Library/Application Support/secondo` on macOS and `%LOCALAPPDATA%\secondo`
 on Windows.
 
+A secondo server started inside a secondo job does not start jobs. It knows
+from `SECONDO_DEPTH`, which secondo sets for every backend it runs, and, for a
+backend CLI that drops that variable, from its process tree: an ancestor that
+is the backend of a running job.
+
 ## Quick start
 
 Claude Code:
