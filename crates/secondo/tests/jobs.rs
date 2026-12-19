@@ -1502,6 +1502,17 @@ async fn stop_gate_sees_edits_in_new_directories_and_from_subdirectories() {
     std::fs::write(work.join("notes.txt"), "edited once more\n").unwrap();
     assert!(gates(&work), "edit to a tracked file next to it");
 
+    // A rename from a short path must not hide the next changed file.
+    std::fs::write(work.join("ab"), "1\n").unwrap();
+    git(&work, &["add", "ab"]);
+    git(&work, &["commit", "-q", "-m", "ab"]);
+    git(&work, &["mv", "ab", "renamed.txt"]);
+    assert!(gates(&work), "rename");
+    // Untracked files follow the rename in status: ud/f.txt comes right
+    // after the old path `ab`.
+    std::fs::write(work.join("ud/f.txt"), "after the rename\n").unwrap();
+    assert!(gates(&work), "edit to the file listed after a short rename");
+
     let sub = work.join("ud");
     assert!(!gates(&sub), "same changes, seen from a subdirectory");
     std::fs::write(work.join("notes.txt"), "and again\n").unwrap();

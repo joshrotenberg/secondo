@@ -189,10 +189,15 @@ fn tree_fingerprint(cwd: &std::path::Path) -> Option<String> {
     // Each changed path's contents; renames list the new path first. A path
     // that cannot be read (removed, a directory, a submodule) adds only a
     // marker, so it never hides edits to the others.
-    let mut entries = status.split(|b| *b == 0).filter(|e| e.len() > 3);
+    // Split without filtering first: a rename's old path follows it as its
+    // own field and may be as short as one byte.
+    let mut entries = status.split(|b| *b == 0).filter(|e| !e.is_empty());
     while let Some(entry) = entries.next() {
-        if entry[0] == b'R' || entry[0] == b'C' {
+        if entry.len() > 1 && (entry[0] == b'R' || entry[0] == b'C') {
             entries.next();
+        }
+        if entry.len() <= 3 {
+            continue;
         }
         let path = top.join(String::from_utf8_lossy(&entry[3..]).as_ref());
         match std::fs::read(&path) {
