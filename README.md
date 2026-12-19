@@ -203,8 +203,9 @@ config with `[hooks] session = false` or `inbox = false`.
   to call `secondo_review` and deal with the findings. The hook only returns
   that request; the review runs through the MCP server. It never blocks a stop
   that is already the result of a block (`stop_hook_active`), skips the stop
-  while a secondo review for that host is running, and fires at most once per
-  `stop_review_interval_seconds` (default 600) per session. The Codex plugin
+  while a secondo review for that host is running, fires at most once per
+  `stop_review_interval_seconds` (default 600) per session, and does not fire
+  again for the same uncommitted changes. The Codex plugin
   does not register it until Codex's block-stop output is verified.
 
 ## Configuration

@@ -133,14 +133,15 @@ fn handle(host: Host) -> Option<String> {
                     .iter()
                     .any(|r| r.info.kind == "review")
             });
-            if reviewing || !has_changes(&cwd) {
+            if reviewing {
                 return None;
             }
+            let tree = tree_fingerprint(&cwd)?;
             let interval_ms =
                 i64::try_from(config.stop_review_interval_seconds().saturating_mul(1000))
                     .unwrap_or(i64::MAX);
             if db
-                .take_stop_gate(host.as_str(), session_id, now, interval_ms)
+                .take_stop_gate(host.as_str(), session_id, now, interval_ms, &tree)
                 .ok()?
             {
                 return Some(stop_block(STOP_REVIEW_REASON));
@@ -152,16 +153,51 @@ fn handle(host: Host) -> Option<String> {
     output(&event.hook_event_name, &lines)
 }
 
-/// Whether `cwd` is in a git repository with uncommitted changes,
-/// untracked files included. Any failure counts as no changes.
-fn has_changes(cwd: &std::path::Path) -> bool {
-    std::process::Command::new("git")
-        .args(["status", "--porcelain", "--untracked-files=normal"])
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
+/// A fingerprint of the uncommitted changes in `cwd`, untracked files
+/// included: `git status` with the hash of each changed file's content, so
+/// an edit to an already changed file counts as new. `None` when `cwd` is
+/// not a git repository, has no changes, or git fails.
+fn tree_fingerprint(cwd: &std::path::Path) -> Option<String> {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+    };
+    let status = git(&["status", "--porcelain=v1", "-z", "--untracked-files=normal"])?;
+    if status.is_empty() {
+        return None;
+    }
+    // Paths of entries that still exist; renames list the new path first.
+    let mut paths = Vec::new();
+    let mut entries = status.split(|b| *b == 0).filter(|e| e.len() > 3);
+    while let Some(entry) = entries.next() {
+        if entry[0] == b'R' || entry[0] == b'C' {
+            entries.next();
+        }
+        if entry[0] != b'D' && entry[1] != b'D' {
+            paths.push(String::from_utf8_lossy(&entry[3..]).into_owned());
+        }
+    }
+    let mut args = vec!["hash-object", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let hashes = if paths.is_empty() {
+        Vec::new()
+    } else {
+        git(&args).unwrap_or_default()
+    };
+    // Only compared with the last value this binary stored, so the
+    // standard hasher is enough; an upgrade costs at most one extra gate.
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    status.hash(&mut hasher);
+    hashes.hash(&mut hasher);
+    Some(format!("{:016x}", hasher.finish()))
 }
 
 fn announce(db: &Db, host_pid: u32, now: i64, lines: &mut Vec<String>) {

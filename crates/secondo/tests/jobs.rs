@@ -1513,7 +1513,16 @@ async fn stop_gate_asks_for_a_review_once_and_only_when_on() {
     )
     .unwrap();
     let (out, _) = hook(dir.path(), "claude", &stop("s-1", false), &[]);
-    assert!(out.contains("block"), "the interval is configurable: {out}");
+    assert!(
+        out.is_empty(),
+        "the same changes are not gated twice: {out}"
+    );
+    std::fs::write(work.join("notes.txt"), "edited again\n").unwrap();
+    let (out, _) = hook(dir.path(), "claude", &stop("s-1", false), &[]);
+    assert!(
+        out.contains("block"),
+        "new edits gate again after the interval: {out}"
+    );
 
     git(&work, &["commit", "-q", "-am", "second"]);
     let (out, _) = hook(dir.path(), "claude", &stop("s-4", false), &[]);
