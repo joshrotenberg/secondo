@@ -1856,6 +1856,7 @@ async fn delegate_from_a_subdirectory_runs_there() {
     server.close().await;
 }
 
+#[tokio::test]
 async fn stop_review_note_is_dropped_when_the_changes_are_gone() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
