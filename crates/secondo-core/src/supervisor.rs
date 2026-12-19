@@ -150,6 +150,13 @@ const UNRECORDED_WORKTREE_GRACE: Duration = Duration::from_secs(600);
 /// it left.
 const FINISHED_WORKTREE_GRACE: Duration = Duration::from_secs(60 * 60);
 
+/// The claim file next to a worktree directory.
+fn claim_file(worktree: &Path) -> PathBuf {
+    let mut name = worktree.file_name().unwrap_or_default().to_os_string();
+    name.push(".claim");
+    worktree.with_file_name(name)
+}
+
 /// What [`Supervisor::cleanup`] did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Cleanup {
@@ -277,22 +284,12 @@ impl Supervisor {
         let grace_ms = i64::try_from(duration_ms(grace)).unwrap_or(i64::MAX);
         let mut report = Cleanup::default();
         let now = now_ms();
-        // Worktrees running jobs use under another job's name (a continued
-        // delegate job works at the earlier job's path).
-        let in_use: Vec<PathBuf> = self
-            .db
-            .list(true, 10_000)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|r| {
-                std::fs::read_to_string(self.jobs_dir.join(&r.info.id).join("worktree")).ok()
-            })
-            .map(|p| PathBuf::from(p.trim()))
-            .collect();
         if let Ok(entries) = std::fs::read_dir(self.state_dir.join("worktrees")) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if in_use.contains(&path) {
+                // Claim files, and worktrees a live claim holds (a continued
+                // delegate job works under the earlier job's name).
+                if !path.is_dir() || self.worktree_claimed(&path) {
                     continue;
                 }
                 let id = entry.file_name().to_string_lossy().into_owned();
@@ -362,6 +359,60 @@ impl Supervisor {
             let _ = self.db.mark_branch_pruned(&record.info.id);
         }
         report
+    }
+
+    /// Claim the worktree path `path` for job `job_id`, which will work
+    /// there under another job's name. Fails when a running job, or one
+    /// still starting, holds it. A claim left by a job that ended is taken
+    /// over. Release it with [`Supervisor::release_worktree`].
+    pub fn claim_worktree(&self, path: &Path, job_id: &str) -> Result<(), String> {
+        let claim = claim_file(path);
+        if let Some(parent) = claim.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&claim)
+            {
+                Ok(mut f) => {
+                    use std::io::Write as _;
+                    return f.write_all(job_id.as_bytes()).map_err(|e| e.to_string());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if self.worktree_claimed(path) {
+                        return Err("in use".to_string());
+                    }
+                    let _ = std::fs::remove_file(&claim);
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("in use".to_string())
+    }
+
+    /// Release a claim made by [`Supervisor::claim_worktree`].
+    pub fn release_worktree(path: &Path) {
+        let _ = std::fs::remove_file(claim_file(path));
+    }
+
+    /// Whether a live claim holds `path`: its job is running, or has no
+    /// record yet and claimed it recently.
+    pub fn worktree_claimed(&self, path: &Path) -> bool {
+        let claim = claim_file(path);
+        let Ok(id) = std::fs::read_to_string(&claim) else {
+            return false;
+        };
+        match self.db.get(id.trim()) {
+            Ok(Some(record)) => !record.info.state.is_terminal(),
+            Ok(None) => std::fs::metadata(&claim)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_none_or(|age| age < UNRECORDED_WORKTREE_GRACE),
+            Err(_) => true,
+        }
     }
 
     /// Where a job's worktree goes.
@@ -630,6 +681,11 @@ impl Supervisor {
                 }
             }
         }
+    }
+
+    /// A finished delegate job that continued job `id`, if any.
+    pub fn continued_by(&self, id: &str) -> Option<String> {
+        self.db.continued_by(id).ok().flatten()
     }
 
     /// One job's record.

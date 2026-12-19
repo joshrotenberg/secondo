@@ -2532,9 +2532,12 @@ async fn delegate_continues_an_earlier_delegate_on_its_branch() {
             "{envelope}"
         );
     }
-    // A worktree already at the earlier job's path: being continued.
-    let busy = dir.path().join("state/worktrees").join(&first_id);
-    std::fs::create_dir_all(&busy).unwrap();
+    // A live claim on the earlier job's worktree path: being continued.
+    let claim = dir
+        .path()
+        .join("state/worktrees")
+        .join(format!("{first_id}.claim"));
+    std::fs::write(&claim, "j-starting").unwrap();
     let (envelope, is_error, _) = server
         .call(
             "secondo_delegate",
@@ -2545,7 +2548,10 @@ async fn delegate_continues_an_earlier_delegate_on_its_branch() {
         is_error && envelope["error"]["message"].to_string().contains("already"),
         "{envelope}"
     );
-    std::fs::remove_dir_all(&busy).unwrap();
+    std::fs::remove_file(&claim).unwrap();
+    // A leftover directory there, without a claim, is cleared.
+    let leftover = dir.path().join("state/worktrees").join(&first_id);
+    std::fs::create_dir_all(&leftover).unwrap();
 
     std::fs::write(
         dir.path().join("secondo-fake-codex.script"),
@@ -2586,6 +2592,55 @@ async fn delegate_continues_an_earlier_delegate_on_its_branch() {
         "{stdin}"
     );
     assert_eq!(worktrees_left(dir.path()), 0);
+    let second_id = second["job"]["id"].as_str().unwrap().to_string();
+
+    // The first job now has a continuation: continue that one instead.
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "t", "continue_from": first_id}),
+        )
+        .await;
+    assert!(is_error, "{envelope}");
+    assert_eq!(
+        envelope["error"]["next_step"]["arguments"]["continue_from"],
+        second_id.as_str()
+    );
+
+    // A chain: the third job works at the first job's path and its `take`
+    // still starts where the first job started.
+    std::fs::write(
+        dir.path().join("secondo-fake-codex.script"),
+        format!("#version codex-cli 0.177.4\n#write notes.txt=third pass\n{CODEX_FIXTURE}"),
+    )
+    .unwrap();
+    let (third, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "more", "continue_from": second_id}),
+        )
+        .await;
+    assert!(!is_error, "{third}");
+    assert_eq!(third["result"]["chain_root"], first_id.as_str());
+    let take = third["result"]["take"].to_string();
+    assert!(
+        take.contains(first["result"]["base"].as_str().unwrap()),
+        "{take}"
+    );
+    // Ask cannot resume a delegate session.
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "continue_from": second_id}),
+        )
+        .await;
+    assert!(
+        is_error
+            && envelope["error"]["message"]
+                .to_string()
+                .contains("secondo_delegate"),
+        "{envelope}"
+    );
 
     // While a continuation runs at the earlier job's path, cleanup leaves
     // that worktree alone even though the earlier job is long finished.
@@ -2597,7 +2652,7 @@ async fn delegate_continues_an_earlier_delegate_on_its_branch() {
     let (running, _, _) = server
         .call(
             "secondo_delegate",
-            json!({"task": "slow", "continue_from": first_id, "wait_seconds": 0}),
+            json!({"task": "slow", "continue_from": third["job"]["id"], "wait_seconds": 0}),
         )
         .await;
     let running_id = running["job"]["id"].as_str().unwrap().to_string();

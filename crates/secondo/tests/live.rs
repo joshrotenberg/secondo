@@ -340,6 +340,28 @@ async fn delegate_continue(backend: &str) {
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("heron") && text.contains("done"), "{text}");
+
+    // A chain: the third job resumes the same session at the same path.
+    let second_id = second["job"]["id"].as_str().unwrap();
+    let third = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "Add a third line to that same file: end", "continue_from": second_id}),
+        )
+        .await;
+    report("delegate chain", &third);
+    assert_eq!(third["ok"], true, "{third}");
+    let branch = third["result"]["branch"].as_str().unwrap();
+    let out = std::process::Command::new("git")
+        .current_dir(&work)
+        .args(["show", &format!("{branch}:codeword.txt")])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("heron") && text.contains("done") && text.contains("end"),
+        "{text}"
+    );
 }
 
 #[tokio::test]

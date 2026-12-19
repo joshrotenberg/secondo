@@ -119,9 +119,20 @@ fn write_mode(config: &Config, requested: Option<SandboxMode>) -> Result<(Write,
     }
 }
 
+/// The chain a continued job belongs to, for its result.
+struct Origin {
+    job_id: String,
+    chain_root: String,
+    base: String,
+    includes_uncommitted: bool,
+}
+
 /// Where a continued delegate job starts.
 struct Continuation {
     job_id: String,
+    /// The first job of the chain: every job of it works at its worktree
+    /// path, where Claude Code finds the session.
+    chain_root: String,
     backend: BackendKind,
     session: String,
     workspace: std::path::PathBuf,
@@ -152,6 +163,16 @@ fn continuation(
         ));
     }
     let resume = crate::context::resolve_continue(sup, id, input.backend, "secondo_delegate")?;
+    if let Some(newer) = sup.continued_by(id) {
+        return Err(invalid(format!(
+            "job {id} was already continued by {newer}, whose session holds that work; continue \
+             {newer} instead"
+        ))
+        .next_step(secondo_core::NextStep::tool(
+            "secondo_delegate",
+            json!({"continue_from": newer}),
+        )));
+    }
     let record = sup.record(id)?;
     if record.info.kind != "delegate" {
         return Err(invalid(format!(
@@ -183,13 +204,24 @@ fn continuation(
             )));
         }
     }
+    // A job that continued another carries the chain's start.
+    let origin_base = result["chain_base"]
+        .as_str()
+        .or(result["base"].as_str())
+        .unwrap_or(&commit)
+        .to_string();
+    let origin_includes_uncommitted = result["chain_includes_uncommitted"]
+        .as_bool()
+        .or(result["includes_uncommitted"].as_bool())
+        .unwrap_or(false);
     Ok(Continuation {
         job_id: id.to_string(),
+        chain_root: result["chain_root"].as_str().unwrap_or(id).to_string(),
         backend: resume.backend,
         session: resume.session,
         workspace,
-        origin_base: result["base"].as_str().unwrap_or(&commit).to_string(),
-        origin_includes_uncommitted: result["includes_uncommitted"].as_bool().unwrap_or(false),
+        origin_base,
+        origin_includes_uncommitted,
         commit,
     })
 }
@@ -308,12 +340,12 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
 
     let id = sup.new_job_id();
     let dir = sup.job_dir(&id)?;
-    // A continued job works at the earlier job's worktree path: Claude Code
+    // A continued job works at the chain's first worktree path: Claude Code
     // finds a session by its working directory.
     let worktree = match &cont {
         Some(c) => {
-            let wt = sup.worktree_dir(&c.job_id);
-            if wt.exists() {
+            let wt = sup.worktree_dir(&c.chain_root);
+            if sup.claim_worktree(&wt, &id).is_err() {
                 let _ = std::fs::remove_dir_all(&dir);
                 return Err(ErrorInfo::new(
                     ErrorCode::InvalidArgument,
@@ -323,11 +355,19 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                     ),
                 ));
             }
-            // Cleanup must not take it for the earlier job's leftover.
-            let _ = std::fs::write(dir.join("worktree"), wt.display().to_string());
+            if wt.exists() {
+                // A leftover of a job that ended without removing it.
+                git::remove_worktree(&workspace, &wt);
+            }
             wt
         }
         None => sup.worktree_dir(&id),
+    };
+    let claimed = cont.as_ref().map(|_| worktree.clone());
+    let release = |claimed: &Option<std::path::PathBuf>| {
+        if let Some(wt) = claimed {
+            secondo_core::Supervisor::release_worktree(wt);
+        }
     };
     let start = {
         let (ws, base, d, wt) = (
@@ -352,6 +392,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     let (start, copy_warnings) = match start {
         Ok(s) => s,
         Err(e) => {
+            release(&claimed);
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e);
         }
@@ -423,12 +464,11 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     );
     let branch = format!("secondo/{id}");
     let collect_start = start.clone();
-    let origin = cont.as_ref().map(|c| {
-        (
-            c.job_id.clone(),
-            c.origin_base.clone(),
-            c.origin_includes_uncommitted,
-        )
+    let origin = cont.as_ref().map(|c| Origin {
+        job_id: c.job_id.clone(),
+        chain_root: c.chain_root.clone(),
+        base: c.origin_base.clone(),
+        includes_uncommitted: c.origin_includes_uncommitted,
     });
     let diff_path = dir.join("diff.patch");
     let job_id = id.clone();
@@ -446,7 +486,11 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         );
     }) as secondo_core::AfterRun;
     let (root, wt) = (start.repo_root.clone(), start.worktree.clone());
-    let on_finish = Box::new(move || git::remove_worktree(&root, &wt)) as secondo_core::OnFinish;
+    let finish_claim = claimed.clone();
+    let on_finish = Box::new(move || {
+        git::remove_worktree(&root, &wt);
+        release(&finish_claim);
+    }) as secondo_core::OnFinish;
     let info = sup.start(JobRequest {
         id: Some(id.clone()),
         kind: "delegate".to_string(),
@@ -463,6 +507,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     let info = match info {
         Ok(info) => info,
         Err(e) => {
+            release(&claimed);
             if sup.record(&id).is_err() {
                 let _ = std::fs::remove_dir_all(&dir);
             }
@@ -527,7 +572,7 @@ fn record_commands(backend: BackendKind, job_dir: &Path, job_id: &str, envelope:
 
 fn collect(
     start: &DelegateStart,
-    origin: Option<&(String, String, bool)>,
+    origin: Option<&Origin>,
     branch: &str,
     job_id: &str,
     diff_path: &Path,
@@ -560,9 +605,9 @@ fn collect(
             // `take` brings in the whole chain, from where the first job
             // started.
             let take_from = match origin {
-                Some((_, base, includes)) => DelegateStart {
-                    base: base.clone(),
-                    includes_uncommitted: *includes,
+                Some(o) => DelegateStart {
+                    base: o.base.clone(),
+                    includes_uncommitted: o.includes_uncommitted,
                     ..start.clone()
                 },
                 None => start.clone(),
@@ -578,7 +623,10 @@ fn collect(
                 "diff_bytes": changes.diff_bytes,
                 "diff": changes.branch.as_ref().map(|_| format!("secondo://jobs/{job_id}/diff")),
                 "take": take,
-                "continued_from": origin.map(|(job, _, _)| job),
+                "continued_from": origin.map(|o| &o.job_id),
+                "chain_root": origin.map(|o| &o.chain_root),
+                "chain_base": origin.map(|o| &o.base),
+                "chain_includes_uncommitted": origin.map(|o| o.includes_uncommitted),
             })
         }
         Err(e) => {
