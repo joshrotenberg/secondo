@@ -84,7 +84,7 @@ change its defaults:
 | Variable | Default | Meaning |
 |---|---|---|
 | `SECONDO_CLAUDE_BIN`, `SECONDO_CODEX_BIN` | found on `PATH` | Path of the backend executable |
-| `SECONDO_STATE_DIR` | per platform, below | Job database and job logs |
+| `SECONDO_STATE_DIR` | per platform, below | Job database and job logs (absolute path) |
 | `SECONDO_MAX_JOBS` | 4, or `max_jobs` in config | Running jobs allowed across every session |
 | `SECONDO_IDLE_TIMEOUT_SECONDS` | 300, or `idle_timeout_seconds` in config | A job that prints nothing for this long is stopped |
 | `SECONDO_CONFIG` | per platform, see Configuration | User config file |

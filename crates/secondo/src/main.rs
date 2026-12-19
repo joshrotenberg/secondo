@@ -132,7 +132,8 @@ async fn real_main(command: Cmd) -> ExitCode {
             let (report, config_ok) = doctor::render_config(config::user_path().as_deref(), &cwd);
             print!("{report}");
             let state_dir = secondo_core::default_state_dir();
-            let (report, state_ok) = hosts::render_state(state_dir.as_deref());
+            let (report, state_ok) =
+                hosts::render_state(state_dir.as_deref().map_err(String::as_str));
             print!("{report}");
             let home = secondo_core::home_dir();
             print!(
