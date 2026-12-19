@@ -3,8 +3,10 @@
 Ask another coding agent to review your changes, challenge a plan, or take on
 a task, from Claude Code, Codex or any MCP client.
 
-> Status: in development. Nothing below works yet. This README describes the
-> v0.1 target and is written first, so the code can be built to it.
+> Status: in development. `secondo serve` with the `secondo_backends` tool and
+> `secondo doctor` work; the paid tools do not exist yet. This README
+> describes the v0.1 target and is written first, so the code can be built to
+> it. The tool table says what works today.
 
 secondo is one static binary that runs as an MCP server. It drives the Claude
 Code and Codex CLIs you already have installed and signed in to, in either
@@ -32,11 +34,22 @@ secondo doctor
 ```
 
 `secondo doctor` reports which backend CLIs are installed, their versions and
-whether they are signed in.
+whether they are signed in. It runs only each CLI's `--version` and status
+command, never a model, and exits 1 when no backend is installed:
+
+```text
+claude: 2.1.353 (tested), signed in (claude.ai)
+  path: /Users/you/.local/bin/claude
+codex: 0.177.4 (tested), signed in (ChatGPT)
+  path: /Users/you/.local/bin/codex
+```
+
+secondo finds `claude` and `codex` on `PATH`. To use another executable, set
+`SECONDO_CLAUDE_BIN` or `SECONDO_CODEX_BIN` to its path.
 
 ## Quick start
 
-Planned for v0.1.
+The server and `secondo_backends` work today; the other tools come with v0.1.
 
 Claude Code:
 
@@ -58,7 +71,7 @@ uncommitted changes". It calls `secondo_review`.
 
 | Tool | Does |
 |---|---|
-| `secondo_backends` | Lists installed backends, versions and sign-in state. Free |
+| `secondo_backends` | Lists installed backends, versions and sign-in state. Free. Works today |
 | `secondo_ask` | Read-only question or second opinion |
 | `secondo_review` | Reviews the working tree, staged changes, a branch or a commit |
 | `secondo_challenge` | Argues against a plan, a decision, files or a diff |

@@ -1,0 +1,172 @@
+//! Short, bounded runs of a backend CLI for probing.
+//!
+//! No shell is involved: the program is resolved to a path first and the
+//! arguments are passed as a vector. Stdin is closed so a CLI that waits for
+//! input fails instead of hanging, and the child is killed if the timeout
+//! passes.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+/// How long one probe command may take.
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What a finished command printed.
+#[derive(Debug, Clone)]
+pub(crate) struct Output {
+    pub(crate) success: bool,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+}
+
+impl Output {
+    /// The first non-empty line of stderr, else of stdout.
+    pub(crate) fn first_line(&self) -> Option<String> {
+        first_non_empty_line(&self.stderr).or_else(|| first_non_empty_line(&self.stdout))
+    }
+}
+
+pub(crate) fn first_non_empty_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
+}
+
+/// Run `program args...` with a timeout. The error is a short message for
+/// the probe's `problems` list.
+pub(crate) async fn run(
+    program: &Path,
+    args: &[&str],
+    envs: &[(&str, OsString)],
+    timeout: Duration,
+) -> Result<Output, String> {
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .env("SECONDO_DEPTH", "1")
+        .envs(envs.iter().map(|(k, v)| (*k, v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = command
+        .spawn()
+        .map_err(|e| format!("could not start `{}`: {e}", display(program, args)))?;
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(output)) => Ok(Output {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }),
+        Ok(Err(e)) => Err(format!("`{}` failed: {e}", display(program, args))),
+        Err(_) => Err(format!(
+            "`{}` did not finish within {} seconds",
+            display(program, args),
+            timeout.as_secs()
+        )),
+    }
+}
+
+fn display(program: &Path, args: &[&str]) -> String {
+    let name = program
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| program.display().to_string());
+    std::iter::once(name)
+        .chain(args.iter().map(|a| (*a).to_string()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Where a backend executable comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Located {
+    Found(PathBuf),
+    /// The override names a path that does not exist.
+    OverrideMissing(PathBuf),
+    /// Not on `PATH`.
+    NotFound,
+}
+
+/// Resolve a backend executable without a shell. An override path is used
+/// as given and never falls back to `PATH`. `which` honours `PATHEXT` on
+/// Windows.
+pub(crate) fn locate(program: &str, override_path: Option<&Path>) -> Located {
+    match override_path {
+        Some(path) => {
+            if path.is_file() {
+                Located::Found(path.to_path_buf())
+            } else {
+                Located::OverrideMissing(path.to_path_buf())
+            }
+        }
+        None => match which::which(OsString::from(program)) {
+            Ok(path) => Located::Found(path),
+            Err(_) => Located::NotFound,
+        },
+    }
+}
+
+/// The version number in `--version` output: the first token that starts
+/// with a digit, such as `2.1.353` in `2.1.353 (Claude Code)` or `0.177.4`
+/// in `codex-cli 0.177.4`.
+pub(crate) fn parse_version(stdout: &str) -> Option<String> {
+    stdout
+        .split_whitespace()
+        .find(|token| token.starts_with(|c: char| c.is_ascii_digit()))
+        .map(|token| {
+            token
+                .trim_end_matches(|c: char| !c.is_ascii_alphanumeric())
+                .to_string()
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_claude_version() {
+        assert_eq!(
+            parse_version("2.1.353 (Claude Code)\n").as_deref(),
+            Some("2.1.353")
+        );
+    }
+
+    #[test]
+    fn parses_codex_version() {
+        assert_eq!(
+            parse_version("codex-cli 0.177.4\n").as_deref(),
+            Some("0.177.4")
+        );
+    }
+
+    #[test]
+    fn version_absent() {
+        assert_eq!(parse_version("codex-cli\n"), None);
+        assert_eq!(parse_version(""), None);
+    }
+
+    #[test]
+    fn override_that_does_not_exist_is_reported_not_searched() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-claude");
+        assert_eq!(
+            locate("claude", Some(&missing)),
+            Located::OverrideMissing(missing)
+        );
+    }
+
+    #[test]
+    fn first_line_prefers_stderr() {
+        let out = Output {
+            success: false,
+            stdout: "out\n".into(),
+            stderr: "\n  err line \nmore".into(),
+        };
+        assert_eq!(out.first_line().as_deref(), Some("err line"));
+    }
+}

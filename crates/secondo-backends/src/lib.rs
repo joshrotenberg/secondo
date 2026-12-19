@@ -1,3 +1,14 @@
-//! The backend trait and its Claude Code and Codex implementations.
+//! Backend trait and the Claude Code and Codex adapters for secondo.
 //!
-//! Empty in the scaffold.
+//! This crate drives the agent CLIs. It never prints: callers decide what to
+//! show. The first piece is [`probe`], the free check behind the
+//! `secondo_backends` tool and `secondo doctor`.
+
+mod claude;
+mod codex;
+mod probe;
+mod run;
+
+pub use probe::{
+    Auth, AuthState, BackendKind, Probe, ProbeConfig, VersionStatus, probe, probe_all,
+};

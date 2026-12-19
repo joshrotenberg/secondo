@@ -1,6 +1,11 @@
 //! The `secondo` binary: `serve`, `hook`, `doctor` and the CLI verbs.
 
+mod doctor;
+mod serve;
+
 use std::process::ExitCode;
+
+use secondo_backends::{ProbeConfig, probe_all};
 
 const USAGE: &str = "\
 secondo: ask another coding agent to review, challenge or take on work
@@ -9,15 +14,31 @@ Usage: secondo <command>
 
 Commands:
   serve     Run the MCP server over stdio
-  hook      Handle one host hook event
-  doctor    Check backend CLIs, sign-in and state
+  doctor    Check backend CLIs and sign-in
   version   Print the version
 
-Nothing is implemented yet.";
+Not implemented yet: hook.";
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let arg = std::env::args().nth(1);
     match arg.as_deref() {
+        Some("serve") => match serve::run().await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("secondo serve: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("doctor") => {
+            let probes = probe_all(&ProbeConfig::from_env()).await;
+            print!("{}", doctor::render(&probes));
+            if probes.iter().any(|p| p.installed) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Some("version" | "--version" | "-V") => {
             println!("secondo {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS

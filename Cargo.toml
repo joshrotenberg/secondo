@@ -15,7 +15,15 @@ categories = ["command-line-utilities", "development-tools"]
 include = ["/src/**", "/LICENSE-MIT", "/LICENSE-APACHE", "/README.md"]
 
 [workspace.dependencies]
-# Internal crates are added here when one first uses another.
+secondo-backends = { path = "crates/secondo-backends", version = "0.0.0" }
+
+codex-wrapper = "0.5.6"
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54", features = ["io-std", "macros", "process", "rt-multi-thread", "time"] }
+tower-mcp = "0.30.4"
+which = "8"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
