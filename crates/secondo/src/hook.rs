@@ -19,12 +19,12 @@ const MAX_EVENT_BYTES: u64 = 1024 * 1024;
 const HARD_CAP: Duration = Duration::from_secs(2);
 
 /// Run the hook. Errors are swallowed: a hook never breaks the host.
-pub fn run(args: &[String]) {
+pub fn run(host: Host) {
     std::thread::spawn(|| {
         std::thread::sleep(HARD_CAP);
         std::process::exit(0);
     });
-    if let Some(text) = handle(args) {
+    if let Some(text) = handle(host) {
         let mut out = std::io::stdout().lock();
         let _ = out.write_all(text.as_bytes());
         let _ = out.write_all(b"\n");
@@ -36,18 +36,12 @@ fn env_flag(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-fn handle(args: &[String]) -> Option<String> {
+fn handle(host: Host) -> Option<String> {
     if env_flag("SECONDO_DEPTH").is_some_and(|d| d != "0")
         || env_flag("SECONDO_DISABLE").as_deref() == Some("1")
     {
         return None;
     }
-    let host = args
-        .iter()
-        .position(|a| a == "--host")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|h| Host::parse(h))
-        .unwrap_or(Host::Claude);
     let mut text = String::new();
     std::io::stdin()
         .take(MAX_EVENT_BYTES)
