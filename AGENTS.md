@@ -93,5 +93,9 @@ builds the binaries and installers and creates the GitHub release. Publishing ne
 secret. Trusted publishing cannot create a crate, so after 0.1.0 is on
 crates.io, move to trusted publishing and delete the token.
 
+If publishing succeeded but the binary release did not start, start it by
+hand: `gh workflow run release.yml --ref v<version> -f tag=v<version>`. A
+re-run of the release job will not, since every crate is already published.
+
 The release PR is opened with `GITHUB_TOKEN`, so CI does not run on it by
 itself; push an empty commit to it, or close and reopen it, to get CI.

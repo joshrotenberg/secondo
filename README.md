@@ -53,7 +53,7 @@ Then check the setup:
 secondo doctor
 ```
 
-Until 0.1.0 is released, only the source install works.
+If the releases page lists no release yet, use the source install.
 
 `secondo doctor` reports which backend CLIs are installed, their versions and
 whether they are signed in. It runs only each CLI's `--version` and status
