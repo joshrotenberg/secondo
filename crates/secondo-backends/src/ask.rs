@@ -859,15 +859,22 @@ const SESSION_NOT_FOUND: [&str; 2] = [
 /// What fixes a failure that says the CLI has no usable sign-in. Claude
 /// Code 2.1.353 prints "Not logged in · Please run /login ..." and
 /// codex-cli 0.179.0 "Error: Not logged in. Run `codex login` ...". A
-/// rejected API key needs the key fixed, not a login. Only a line that
+/// rejected API key needs the key fixed, not a login; codex-cli reports a
+/// rejected key or token as "unexpected status 401 Unauthorized: ...", which
+/// either fixes. Only a line that
 /// starts with the message counts, so a warning or panic that mentions it
 /// elsewhere does not relabel an unrelated failure.
 fn signed_out_fix(text: &str, login: &str, key_var: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let line = line.trim();
-        let line = line.strip_prefix("Error: ").unwrap_or(line);
+        let line = ["Error: ", "ERROR: "]
+            .iter()
+            .find_map(|p| line.strip_prefix(p))
+            .unwrap_or(line);
         if line.starts_with("Invalid API key") {
             Some(format!("check or unset {key_var}"))
+        } else if line.starts_with("unexpected status 401") {
+            Some(format!("check or unset {key_var}, or run `{login}`"))
         } else if line.starts_with("Not logged in") {
             Some(format!("run `{login}`"))
         } else {
@@ -1384,6 +1391,44 @@ mod tests {
         let mut p = ClaudeParser::new(None, vec![], Shape::Answer);
         p.line(r#"{"type":"result","subtype":"error_max_turns","is_error":true,"result":"ran out of turns"}"#);
         let e = Box::new(p).finish(&ok_exit()).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendFailed, "{e:?}");
+    }
+
+    #[test]
+    fn a_rejected_codex_key_is_backend_signed_out() {
+        // From a turn.failed event.
+        let mut p = CodexParser::new(vec![], Shape::Answer);
+        p.line(r#"{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized: Incorrect API key provided"}}"#);
+        let exit = Exit {
+            code: Some(1),
+            ..ok_exit()
+        };
+        let e = Box::new(p).finish(&exit).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendSignedOut, "{e:?}");
+        assert!(
+            e.message.contains("CODEX_API_KEY") && e.message.contains("codex login"),
+            "{}",
+            e.message
+        );
+
+        // From stderr, as codex-cli 0.145.0 printed it.
+        let p = CodexParser::new(vec![], Shape::Answer);
+        let exit = Exit {
+            code: Some(1),
+            stderr_tail: "ERROR: unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: https://api.openai.com/v1/responses\n".into(),
+            ..ok_exit()
+        };
+        let e = Box::new(p).finish(&exit).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendSignedOut, "{e:?}");
+
+        // Another status stays backend_failed.
+        let p = CodexParser::new(vec![], Shape::Answer);
+        let exit = Exit {
+            code: Some(1),
+            stderr_tail: "ERROR: unexpected status 500 Internal Server Error\n".into(),
+            ..ok_exit()
+        };
+        let e = Box::new(p).finish(&exit).error.unwrap();
         assert_eq!(e.code, ErrorCode::BackendFailed, "{e:?}");
     }
 
