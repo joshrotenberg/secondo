@@ -114,8 +114,26 @@ pub struct Prepared {
 }
 
 /// Run git in `dir` without a shell. Returns stdout, or stderr as the error.
+/// `core.hooksPath` for secondo's own git commands: a path that holds no
+/// hooks, so `worktree add`, the result commit and ref updates run none of
+/// the repository's hooks (post-checkout, post-commit,
+/// reference-transaction). `/dev/null` is a file, so nothing can sit under
+/// it; Windows has no such path, so a directory name that is never created.
+fn no_hooks_path() -> String {
+    if cfg!(windows) {
+        std::env::temp_dir()
+            .join("secondo-no-hooks-never-created")
+            .display()
+            .to_string()
+    } else {
+        "/dev/null".to_string()
+    }
+}
+
 fn git(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String, String> {
     let output = Command::new("git")
+        .arg("-c")
+        .arg(format!("core.hooksPath={}", no_hooks_path()))
         .args(args)
         .current_dir(dir)
         .envs(envs.iter().copied())
@@ -671,6 +689,49 @@ mod tests {
         run(dir.path(), &["add", "a.txt"]);
         run(dir.path(), &["commit", "-q", "-m", "first"]);
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delegate_runs_none_of_the_repositorys_hooks() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = repo();
+        let hooks = repo.path().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let log = repo.path().join("hooks.log");
+        for name in [
+            "post-checkout",
+            "post-commit",
+            "pre-commit",
+            "reference-transaction",
+        ] {
+            let hook = hooks.join(name);
+            std::fs::write(
+                &hook,
+                format!("#!/bin/sh\necho {name} >> '{}'\n", log.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        run(
+            repo.path(),
+            &["config", "core.hooksPath", &hooks.to_string_lossy()],
+        );
+        std::fs::write(repo.path().join("a.txt"), "one\ntwo\n").unwrap();
+
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, true, &job, &wt).unwrap();
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+        collect_delegate(&start, "secondo/j-hooks", "m", &job.join("diff.patch")).unwrap();
+        assert!(!log.exists(), "{}", std::fs::read_to_string(&log).unwrap());
+
+        // The hooks do run for the caller's own commands.
+        let status = Command::new("git")
+            .args(["branch", "probe"])
+            .current_dir(repo.path())
+            .status()
+            .unwrap();
+        assert!(status.success() && log.exists());
     }
 
     #[test]
