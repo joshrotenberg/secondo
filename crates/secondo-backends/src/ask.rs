@@ -945,7 +945,8 @@ pub(crate) struct ClaudeParser {
     session_id: Option<String>,
     /// Whether Claude Code reported the session, so it exists.
     session_seen: bool,
-    /// The ID is the caller's `continue_from`, which exists already.
+    /// The ID is the caller's `continue_from`, kept when a sign-in failure
+    /// stopped the run before it reached the session.
     resumed: bool,
     model: Option<String>,
     result: Option<(bool, String, Option<String>)>,
@@ -1062,11 +1063,10 @@ impl OutputParser for ClaudeParser {
     }
 
     fn session(&self) -> Option<SessionInfo> {
-        // An ID assigned up front is not a session until Claude Code reports
-        // it; a resumed one is the caller's and exists already.
+        // An ID assigned up front is not a session until Claude Code reports it.
         self.session_id
             .as_ref()
-            .filter(|_| self.session_seen || self.resumed)
+            .filter(|_| self.session_seen)
             .map(|id| SessionInfo {
                 provider_id: id.clone(),
                 resume: format!("claude --resume {id}"),
@@ -1075,6 +1075,7 @@ impl OutputParser for ClaudeParser {
 
     fn finish(self: Box<Self>, exit: &Exit) -> Parsed {
         let session = self.session();
+        let kept = self.session_id.clone().filter(|_| self.resumed);
         let mut said = None;
         let no_credential = self.api_error.as_deref() == Some("no_credential");
         let mut parsed = Parsed {
@@ -1145,6 +1146,20 @@ impl OutputParser for ClaudeParser {
             "claude auth login",
             "ANTHROPIC_API_KEY",
         );
+        // A sign-in failure never reached the caller's session, so it is
+        // still there to continue from once signed in.
+        if parsed.session.is_none()
+            && parsed
+                .error
+                .as_ref()
+                .is_some_and(|e| e.code == ErrorCode::BackendSignedOut)
+            && let Some(id) = kept
+        {
+            parsed.session = Some(SessionInfo {
+                resume: format!("claude --resume {id}"),
+                provider_id: id,
+            });
+        }
         parsed
     }
 }
@@ -1428,6 +1443,14 @@ mod tests {
         );
         let session = Box::new(p).finish(&exit).session.unwrap();
         assert_eq!(session.provider_id, continued);
+
+        // Any other failure of a continued run returns no session.
+        let mut p = ClaudeParser {
+            resumed: true,
+            ..ClaudeParser::new(Some(continued), vec![], Shape::Answer)
+        };
+        p.line(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"boom"}"#);
+        assert!(Box::new(p).finish(&exit).session.is_none());
     }
 
     #[test]
