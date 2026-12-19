@@ -18,12 +18,14 @@ use tower_mcp::extract::Context;
 
 use crate::config::{Config, Verb};
 use crate::serve::{
-    App, DEFAULT_TIMEOUT_SECONDS, SandboxMode, check_extra_args, check_sandbox, choose_backend,
-    progress_reporter, refuse_inside_job, resolve_workspace, wait_duration,
+    App, DEFAULT_TIMEOUT_SECONDS, SandboxMode, Unknown, check_extra_args, check_sandbox,
+    choose_backend, progress_reporter, refuse_inside_job, refuse_unknown, resolve_workspace,
+    wait_duration,
 };
 
 /// Arguments of `secondo_review`.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
 pub struct ReviewInput {
     /// What to review: `working_tree` (default: uncommitted changes plus
     /// untracked files), `staged`, `branch` (against `base`) or `commit`.
@@ -105,6 +107,10 @@ pub struct Common {
     /// in a temporary snapshot (review, challenge of git changes).
     #[serde(default)]
     pub sandbox: Option<SandboxMode>,
+    /// Arguments this tool does not have; refused before anything runs.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub unknown: Unknown,
 }
 
 impl Common {
@@ -129,6 +135,7 @@ impl Common {
 /// What `secondo_challenge` argues against. Give exactly one of `text`,
 /// `paths` or `target`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
 pub struct SubjectInput {
     /// A plan, a decision or a claim, as text.
     #[serde(default)]
@@ -145,10 +152,15 @@ pub struct SubjectInput {
     /// The commit for `target: commit`. Defaults to `HEAD`.
     #[serde(default)]
     pub commit: Option<String>,
+    /// Arguments this tool does not have; refused before anything runs.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub unknown: Unknown,
 }
 
 /// Arguments of `secondo_challenge`.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
 pub struct ChallengeInput {
     /// What to argue against.
     pub subject: SubjectInput,
@@ -404,6 +416,7 @@ async fn start_review(
     ctx: &Context,
     mut input: ReviewInput,
 ) -> Result<Envelope, ErrorInfo> {
+    refuse_unknown(&input.common.unknown, "", "")?;
     refuse_inside_job(app)?;
     if input
         .common
@@ -528,6 +541,16 @@ async fn start_challenge(
     ctx: &Context,
     mut input: ChallengeInput,
 ) -> Result<Envelope, ErrorInfo> {
+    let misplaced = ["text", "paths", "target", "base", "commit"]
+        .iter()
+        .any(|k| input.common.unknown.contains_key(*k));
+    let hint = if misplaced {
+        "; `text`, `paths`, `target`, `base` and `commit` go inside `subject`"
+    } else {
+        ""
+    };
+    refuse_unknown(&input.common.unknown, "", hint)?;
+    refuse_unknown(&input.subject.unknown, "subject.", "")?;
     refuse_inside_job(app)?;
     let sup = Arc::clone(app.supervisor()?);
     let subject = input.subject;

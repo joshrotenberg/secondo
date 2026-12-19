@@ -124,8 +124,26 @@ pub struct Setup {
     pub actions: Vec<String>,
 }
 
+/// Arguments a call sent that its tool does not have.
+pub type Unknown = std::collections::BTreeMap<String, serde_json::Value>;
+
+/// Refuse unknown arguments, named with `prefix` (such as `subject.`), and
+/// add `hint` to the message.
+pub(crate) fn refuse_unknown(unknown: &Unknown, prefix: &str, hint: &str) -> Result<(), ErrorInfo> {
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> = unknown.keys().map(|k| format!("`{prefix}{k}`")).collect();
+    let plural = if names.len() == 1 { "" } else { "s" };
+    Err(ErrorInfo::new(
+        ErrorCode::InvalidArgument,
+        format!("unknown argument{plural} {}{hint}", names.join(", ")),
+    ))
+}
+
 /// Arguments of `secondo_ask`.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
 pub struct AskInput {
     /// The question or request for a second opinion.
     pub question: String,
@@ -177,10 +195,15 @@ pub struct AskInput {
     /// Hard limit on the whole job (default 1800).
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
+    /// Arguments this tool does not have; refused before anything runs.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub unknown: Unknown,
 }
 
 /// Arguments of `secondo_job_status`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
 pub struct JobStatusInput {
     /// One job. Omit to list recent jobs.
     #[serde(default)]
@@ -188,6 +211,10 @@ pub struct JobStatusInput {
     /// When listing, only running jobs.
     #[serde(default)]
     pub running_only: bool,
+    /// Arguments this tool does not have; refused before anything runs.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub unknown: Unknown,
 }
 
 /// One job in `secondo_job_status`.
@@ -209,19 +236,29 @@ pub struct JobStatusOutput {
 
 /// Arguments of `secondo_job_result`.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
 pub struct JobResultInput {
     /// The job.
     pub job_id: String,
     /// How long to wait for a running job (0 to 600, default 120).
     #[serde(default)]
     pub wait_seconds: Option<u64>,
+    /// Arguments this tool does not have; refused before anything runs.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub unknown: Unknown,
 }
 
 /// Arguments of `secondo_job_cancel`.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
 pub struct JobCancelInput {
     /// The job.
     pub job_id: String,
+    /// Arguments this tool does not have; refused before anything runs.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub unknown: Unknown,
 }
 
 /// The MCP router with every tool secondo serves.
@@ -345,6 +382,9 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .extractor_handler(
             Arc::clone(&app),
             |State(app): State<Arc<App>>, ctx: Context, Json(input): Json<JobResultInput>| async move {
+                if let Err(e) = refuse_unknown(&input.unknown, "", "") {
+                    return envelope_result(&Envelope::error(e));
+                }
                 let envelope = match app.supervisor() {
                     Ok(sup) => {
                         let wait = wait_duration(input.wait_seconds);
@@ -369,6 +409,9 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .extractor_handler(
             Arc::clone(&app),
             |State(app): State<Arc<App>>, Json(input): Json<JobCancelInput>| async move {
+                if let Err(e) = refuse_unknown(&input.unknown, "", "") {
+                    return envelope_result(&Envelope::error(e));
+                }
                 let mut envelope = match app.supervisor() {
                     Ok(sup) => match sup.cancel(&input.job_id).await {
                         Ok(envelope) => envelope,
@@ -492,6 +535,7 @@ pub(crate) fn refuse_inside_job(app: &App) -> Result<(), ErrorInfo> {
 }
 
 async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope, ErrorInfo> {
+    refuse_unknown(&input.unknown, "", "")?;
     refuse_inside_job(app)?;
     if input.question.trim().is_empty() {
         return Err(ErrorInfo::new(
@@ -887,6 +931,7 @@ fn code_name(code: ErrorCode) -> String {
 }
 
 fn job_status(app: &App, input: JobStatusInput) -> Result<JobStatusOutput, ErrorInfo> {
+    refuse_unknown(&input.unknown, "", "")?;
     let sup = app.supervisor()?;
     let jobs = match input.job_id {
         Some(id) => vec![sup.record(&id)?.info],
@@ -1022,6 +1067,100 @@ mod tests {
         assert_eq!(v["error"]["code"], "setup_error", "{v}");
         assert_eq!(v["error"]["retryable"], false, "{v}");
         assert_eq!(v["error"]["next_step"]["tool"], "secondo_backends", "{v}");
+    }
+
+    #[tokio::test]
+    async fn unknown_arguments_are_refused_and_schemas_are_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = TestClient::from_router(router(Arc::new(test_app(dir.path()))));
+        client.initialize().await;
+        for tool in client.list_tools().await {
+            let name = tool["name"].as_str().unwrap().to_string();
+            if name == "secondo_backends" {
+                continue;
+            }
+            assert_eq!(
+                tool["inputSchema"]["additionalProperties"], false,
+                "{name}: {}",
+                tool["inputSchema"]
+            );
+        }
+        let review = client.list_tools().await;
+        let review = review
+            .iter()
+            .find(|t| t["name"] == "secondo_review")
+            .unwrap();
+        assert!(
+            review["inputSchema"]["properties"]["backend"].is_object(),
+            "flattened arguments stay in the schema: {}",
+            review["inputSchema"]
+        );
+
+        let code_and_message = |v: serde_json::Value| {
+            (
+                v["error"]["code"].as_str().unwrap_or_default().to_string(),
+                v["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        };
+        let result = client
+            .call_tool(
+                "secondo_challenge",
+                json!({"subject": {"kind": "changes", "target": "working_tree"},
+                    "base": "main", "backend": "claude"}),
+            )
+            .await;
+        assert!(result.is_error);
+        let (code, message) = code_and_message(result.structured_content.unwrap());
+        assert_eq!(code, "invalid_argument");
+        assert!(
+            message.contains("`base`") && message.contains("inside `subject`"),
+            "{message}"
+        );
+
+        let result = client
+            .call_tool(
+                "secondo_challenge",
+                json!({"subject": {"kind": "changes", "text": "t"}, "backend": "claude"}),
+            )
+            .await;
+        let (code, message) = code_and_message(result.structured_content.unwrap());
+        assert_eq!(code, "invalid_argument");
+        assert!(message.contains("`subject.kind`"), "{message}");
+
+        for (tool, args) in [
+            (
+                "secondo_ask",
+                json!({"question": "q", "backend": "claude", "qestion": 1}),
+            ),
+            (
+                "secondo_review",
+                json!({"backend": "claude", "taget": "staged"}),
+            ),
+            (
+                "secondo_job_status",
+                json!({"job_id": "j-nope", "bogus_arg": 1}),
+            ),
+            (
+                "secondo_job_result",
+                json!({"job_id": "j-nope", "bogus_arg": 1}),
+            ),
+            (
+                "secondo_job_cancel",
+                json!({"job_id": "j-nope", "bogus_arg": 1}),
+            ),
+        ] {
+            let result = client.call_tool(tool, args).await;
+            assert!(result.is_error, "{tool}");
+            let (code, message) = code_and_message(result.structured_content.unwrap());
+            assert_eq!(code, "invalid_argument", "{tool}: {message}");
+            assert!(
+                message.starts_with("unknown argument `"),
+                "{tool}: {message}"
+            );
+        }
     }
 
     #[tokio::test]
