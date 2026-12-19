@@ -12,7 +12,7 @@ pub mod supervisor;
 pub use envelope::{
     Envelope, ErrorCode, ErrorInfo, JobInfo, JobState, NextStep, Resolved, SessionInfo, Usage,
 };
-pub use host::{alive, kill_group, parent_pid, start_time};
+pub use host::{alive, kill_group, parent_pid, quick_start_time, start_time};
 pub use process::ProcessSpec;
 pub use supervisor::{
     Exit, JobRequest, OnFinish, OutputParser, Parsed, StopReason, Supervisor, SupervisorConfig,

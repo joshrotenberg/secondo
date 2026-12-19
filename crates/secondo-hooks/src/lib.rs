@@ -214,6 +214,7 @@ mod tests {
             workspace: "/w".into(),
             resolved: Resolved::default(),
             session: None,
+            host_session: None,
             created_at: "2026-12-19T00:00:00Z".into(),
             duration_ms: None,
         }

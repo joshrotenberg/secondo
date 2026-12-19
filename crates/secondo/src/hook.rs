@@ -8,8 +8,8 @@ use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use secondo_core::db::{Db, SessionRecord};
-use secondo_core::{default_state_dir, parent_pid};
+use secondo_core::db::{Db, HostProcess, SessionRecord};
+use secondo_core::{default_state_dir, parent_pid, quick_start_time};
 use secondo_hooks::{
     Event, Host, Kind, MAX_LINES, STOP_REVIEW_REASON, finished_line, more_line, output,
     running_line, stop_block,
@@ -87,6 +87,11 @@ fn handle(host: Host) -> Option<String> {
     }
     let db = Db::open(&db_path).ok()?;
     let host_pid = parent_pid();
+    let host_started = host_pid.and_then(quick_start_time);
+    let host_process = host_pid.map(|pid| HostProcess {
+        pid,
+        started: host_started.as_deref(),
+    });
     let now = now_ms();
     let mut lines = Vec::new();
     match kind {
@@ -103,7 +108,7 @@ fn handle(host: Host) -> Option<String> {
                     now,
                 );
             }
-            if let Some(pid) = host_pid {
+            if let Some(pid) = host_process {
                 if session_on && event.reannounces() {
                     for r in db.running_for_host(pid, now).unwrap_or_default() {
                         lines.push(running_line(&r.info));
@@ -120,14 +125,14 @@ fn handle(host: Host) -> Option<String> {
             }
         }
         Kind::Inbox => {
-            if let Some(pid) = host_pid {
+            if let Some(pid) = host_process {
                 announce(&db, pid, now, &mut lines);
             }
         }
         Kind::Stop => {
             let session_id = event.session_id.as_deref()?;
             // A review this host already started will report on its own.
-            let reviewing = host_pid.is_some_and(|pid| {
+            let reviewing = host_process.is_some_and(|pid| {
                 db.running_for_host(pid, now)
                     .unwrap_or_default()
                     .iter()
@@ -203,8 +208,8 @@ fn tree_fingerprint(cwd: &std::path::Path) -> Option<String> {
     Some(format!("{:016x}", hasher.finish()))
 }
 
-fn announce(db: &Db, host_pid: u32, now: i64, lines: &mut Vec<String>) {
-    let Ok((jobs, rest)) = db.take_announcements(host_pid, MAX_LINES, now) else {
+fn announce(db: &Db, host: HostProcess<'_>, now: i64, lines: &mut Vec<String>) {
+    let Ok((jobs, rest)) = db.take_announcements(host, MAX_LINES, now) else {
         return;
     };
     for r in &jobs {

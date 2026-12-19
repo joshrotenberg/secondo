@@ -1566,3 +1566,36 @@ async fn stop_gate_asks_for_a_review_once_and_only_when_on() {
     assert!(out.is_empty(), "nothing to review: {out}");
     server.close().await;
 }
+
+#[tokio::test]
+async fn jobs_record_the_host_session_codex_sends() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    // The shape Codex 0.179 sends on tools/call.
+    let reply = server
+        .raw_request(
+            "tools/call",
+            json!({"name": "secondo_ask", "arguments": {"question": "q", "backend": "codex"},
+                "_meta": {"callId": "exec-1", "sessionId": "01a28fa4-session",
+                    "threadId": "01a28fa4-session",
+                    "x-codex-turn-metadata": {"session_id": "01a28fa4-session"}}}),
+        )
+        .await;
+    let envelope = &reply["result"]["structuredContent"];
+    assert_eq!(
+        envelope["job"]["host_session"], "01a28fa4-session",
+        "{reply}"
+    );
+    let id = envelope["job"]["id"].as_str().unwrap();
+    let (status, _, _) = server
+        .call("secondo_job_status", json!({"job_id": id}))
+        .await;
+    assert_eq!(status["jobs"][0]["job"]["host_session"], "01a28fa4-session");
+
+    // Claude Code sends no session; the field is left out.
+    let (envelope, _, _) = server
+        .call("secondo_ask", json!({"question": "q", "backend": "codex"}))
+        .await;
+    assert!(envelope["job"].get("host_session").is_none(), "{envelope}");
+    server.close().await;
+}

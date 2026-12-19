@@ -195,6 +195,10 @@ plugins register it.
   A result the agent already got from a tool is not announced.
 
 A hook finds its server through the host process: both are children of it.
+On Linux and Windows the hook also checks the host's start time, so a new
+process that reuses the PID of an old host does not get its announcements.
+When Codex sends its session ID with a tool call, the job records it as
+`host_session`.
 Hooks never start a model process, never write the host's env file, exit 0
 on any error and print nothing when there is nothing to say. They do nothing
 when `SECONDO_DEPTH` is 1 or more or `SECONDO_DISABLE=1`. Turn one off in
