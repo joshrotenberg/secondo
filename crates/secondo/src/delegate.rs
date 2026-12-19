@@ -391,8 +391,8 @@ fn collect(
             }
             if !changes.removed_symlinks.is_empty() {
                 envelope.warnings.push(format!(
-                    "removed symlinks the run made that point outside the worktree, which \
-                     secondo does not collect: {}",
+                    "left out symlink changes that could point outside the repository, or \
+                     make an existing link do so; these paths keep their base version: {}",
                     changes.removed_symlinks.join(", ")
                 ));
             }
