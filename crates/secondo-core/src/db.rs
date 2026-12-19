@@ -34,7 +34,39 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state);
 CREATE INDEX IF NOT EXISTS jobs_created ON jobs (created_at);
+CREATE TABLE IF NOT EXISTS sessions (
+    host TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    host_pid INTEGER,
+    transcript_path TEXT,
+    cwd TEXT,
+    started_at INTEGER NOT NULL,
+    seen_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    PRIMARY KEY (host, session_id)
+);
 ";
+
+/// Columns added after the first release, as (table, column, type).
+const ADDED_COLUMNS: [(&str, &str, &str); 2] = [
+    ("servers", "host_pid", "INTEGER"),
+    ("jobs", "announced_at", "INTEGER"),
+];
+
+/// A host session as the Session hook records it.
+#[derive(Debug, Clone, Default)]
+pub struct SessionRecord {
+    /// `claude` or `codex`.
+    pub host: String,
+    /// The host's session ID.
+    pub session_id: String,
+    /// The host process.
+    pub host_pid: Option<u32>,
+    /// The host's transcript file.
+    pub transcript_path: Option<String>,
+    /// The session's working directory.
+    pub cwd: Option<String>,
+}
 
 /// Errors from the state database, as messages.
 pub type DbResult<T> = Result<T, String>;
@@ -71,6 +103,20 @@ impl Db {
         conn.pragma_update(None, "synchronous", "NORMAL")
             .map_err(err)?;
         conn.execute_batch(SCHEMA).map_err(err)?;
+        for (table, column, ty) in ADDED_COLUMNS {
+            let present: bool = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"),
+                    params![column],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(err)?
+                > 0;
+            if !present {
+                // Another process may add it first; a duplicate column is fine.
+                let _ = conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"), []);
+            }
+        }
         Ok(Db {
             conn: Mutex::new(conn),
         })
@@ -85,11 +131,17 @@ impl Db {
     }
 
     /// Record this server and its first heartbeat.
-    pub fn register_server(&self, id: &str, pid: u32, now: i64) -> DbResult<()> {
+    pub fn register_server(
+        &self,
+        id: &str,
+        pid: u32,
+        host_pid: Option<u32>,
+        now: i64,
+    ) -> DbResult<()> {
         self.with(|c| {
             c.execute(
-                "INSERT OR REPLACE INTO servers (id, pid, started_at, heartbeat_at) VALUES (?1, ?2, ?3, ?3)",
-                params![id, pid, now],
+                "INSERT OR REPLACE INTO servers (id, pid, host_pid, started_at, heartbeat_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+                params![id, pid, host_pid, now],
             )
             .map_err(err)?;
             Ok(())
@@ -245,6 +297,156 @@ impl Db {
         })
     }
 
+    /// Mark a job's result as seen by the agent, so the Inbox hook does not
+    /// announce it.
+    pub fn mark_announced(&self, id: &str, now: i64) -> DbResult<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE jobs SET announced_at = ?2 WHERE id = ?1 AND announced_at IS NULL",
+                params![id, now],
+            )
+            .map_err(err)?;
+            Ok(())
+        })
+    }
+
+    /// Record a session start (or a later event of the same session).
+    pub fn record_session(&self, s: &SessionRecord, now: i64) -> DbResult<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO sessions (host, session_id, host_pid, transcript_path, cwd, started_at, seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+                 ON CONFLICT (host, session_id) DO UPDATE SET
+                   host_pid = COALESCE(excluded.host_pid, host_pid),
+                   transcript_path = COALESCE(excluded.transcript_path, transcript_path),
+                   cwd = COALESCE(excluded.cwd, cwd),
+                   seen_at = excluded.seen_at,
+                   ended_at = NULL",
+                params![s.host, s.session_id, s.host_pid, s.transcript_path, s.cwd, now],
+            )
+            .map_err(err)?;
+            Ok(())
+        })
+    }
+
+    /// Record a session end.
+    pub fn end_session(&self, host: &str, session_id: &str, now: i64) -> DbResult<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE sessions SET ended_at = ?3, seen_at = ?3 WHERE host = ?1 AND session_id = ?2",
+                params![host, session_id, now],
+            )
+            .map_err(err)?;
+            Ok(())
+        })
+    }
+
+    /// One session, for tests and `secondo doctor`.
+    pub fn session(
+        &self,
+        host: &str,
+        session_id: &str,
+    ) -> DbResult<Option<(SessionRecord, Option<i64>)>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT host_pid, transcript_path, cwd, ended_at FROM sessions WHERE host = ?1 AND session_id = ?2",
+                params![host, session_id],
+                |row| {
+                    Ok((
+                        SessionRecord {
+                            host: host.to_string(),
+                            session_id: session_id.to_string(),
+                            host_pid: row.get(0)?,
+                            transcript_path: row.get(1)?,
+                            cwd: row.get(2)?,
+                        },
+                        row.get(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(err)
+        })
+    }
+
+    /// Finished jobs of live servers started by `host_pid` that the agent
+    /// has not seen, oldest first. Up to `limit` are returned and marked
+    /// announced in the same transaction; the count of the rest comes back
+    /// too.
+    pub fn take_announcements(
+        &self,
+        host_pid: u32,
+        limit: usize,
+        now: i64,
+    ) -> DbResult<(Vec<JobRecord>, usize)> {
+        self.with(|c| {
+            let tx = c
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(err)?;
+            let mut out = Vec::new();
+            let mut ids = Vec::new();
+            let mut rest = 0usize;
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT j.info, j.server_id, j.pid, j.envelope, j.id FROM jobs j
+                         JOIN servers s ON s.id = j.server_id
+                         WHERE s.host_pid = ?1 AND s.heartbeat_at >= ?2
+                           AND j.state != 'running' AND j.announced_at IS NULL
+                         ORDER BY j.finished_at, j.created_at",
+                    )
+                    .map_err(err)?;
+                let mut rows = stmt
+                    .query(params![host_pid, now - SERVER_STALE_MS])
+                    .map_err(err)?;
+                while let Some(row) = rows.next().map_err(err)? {
+                    let id: String = row.get(4).map_err(err)?;
+                    if out.len() < limit {
+                        if let Some(record) = row_to_record(row).map_err(err)? {
+                            out.push(record);
+                        }
+                        ids.push(id);
+                    } else {
+                        rest += 1;
+                    }
+                }
+            }
+            for id in &ids {
+                tx.execute(
+                    "UPDATE jobs SET announced_at = ?2 WHERE id = ?1",
+                    params![id, now],
+                )
+                .map_err(err)?;
+            }
+            tx.commit().map_err(err)?;
+            Ok((out, rest))
+        })
+    }
+
+    /// Running jobs of live servers started by `host_pid`, oldest first.
+    pub fn running_for_host(&self, host_pid: u32, now: i64) -> DbResult<Vec<JobRecord>> {
+        self.with(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT j.info, j.server_id, j.pid, j.envelope FROM jobs j
+                     JOIN servers s ON s.id = j.server_id
+                     WHERE s.host_pid = ?1 AND s.heartbeat_at >= ?2 AND j.state = 'running'
+                     ORDER BY j.created_at",
+                )
+                .map_err(err)?;
+            let rows = stmt
+                .query_map(params![host_pid, now - SERVER_STALE_MS], row_to_record)
+                .map_err(err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                if let Some(record) = row.map_err(err)? {
+                    out.push(record);
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// One job.
     pub fn get(&self, id: &str) -> DbResult<Option<JobRecord>> {
         self.with(|c| {
@@ -328,8 +530,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("state.db")).unwrap();
         let now = 1_000_000;
-        db.register_server("a", 1, now).unwrap();
-        db.register_server("dead", 2, now - SERVER_STALE_MS - 1)
+        db.register_server("a", 1, None, now).unwrap();
+        db.register_server("dead", 2, None, now - SERVER_STALE_MS - 1)
             .unwrap();
         assert!(
             db.insert_job_within_limit(&job("j-1"), "a", 2, now)
@@ -356,8 +558,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("state.db")).unwrap();
         let now = 5_000_000;
-        db.register_server("live", 1, now).unwrap();
-        db.register_server("gone", 2, now - SERVER_STALE_MS - 1)
+        db.register_server("live", 1, None, now).unwrap();
+        db.register_server("gone", 2, None, now - SERVER_STALE_MS - 1)
             .unwrap();
         db.insert_job_within_limit(&job("j-live"), "live", 9, now)
             .unwrap();
@@ -386,5 +588,72 @@ mod tests {
             JobState::Running
         );
         assert_eq!(db.list(true, 10).unwrap().len(), 1);
+    }
+
+    fn finished(id: &str) -> Envelope {
+        let mut info = job(id);
+        info.state = JobState::Completed;
+        Envelope {
+            ok: true,
+            job: Some(info),
+            result: None,
+            raw: None,
+            usage: None,
+            warnings: vec![],
+            error: None,
+            next_step: None,
+        }
+    }
+
+    #[test]
+    fn announcements_are_per_host_capped_and_taken_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        let now = 1_000_000;
+        db.register_server("mine", 1, Some(77), now).unwrap();
+        db.register_server("other", 2, Some(88), now).unwrap();
+        db.register_server("old", 3, Some(77), now - SERVER_STALE_MS - 1)
+            .unwrap();
+        for (id, server) in [
+            ("j-1", "mine"),
+            ("j-2", "mine"),
+            ("j-3", "mine"),
+            ("j-o", "other"),
+            ("j-x", "old"),
+        ] {
+            assert!(
+                db.insert_job_within_limit(&job(id), server, 99, now)
+                    .unwrap()
+            );
+            db.finish(&finished(id), now).unwrap();
+        }
+        db.mark_announced("j-3", now).unwrap();
+        let (jobs, rest) = db.take_announcements(77, 1, now).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(rest, 1, "j-2 waits; j-3 was seen; j-x's server is gone");
+        let (jobs, rest) = db.take_announcements(77, 5, now).unwrap();
+        assert_eq!((jobs.len(), rest), (1, 0));
+        assert_eq!(db.take_announcements(77, 5, now).unwrap().0.len(), 0);
+        assert_eq!(db.take_announcements(88, 5, now).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn an_older_database_gains_the_new_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE servers (id TEXT PRIMARY KEY, pid INTEGER NOT NULL, started_at INTEGER NOT NULL, heartbeat_at INTEGER NOT NULL);
+                 CREATE TABLE jobs (id TEXT PRIMARY KEY, server_id TEXT NOT NULL, state TEXT NOT NULL, pid INTEGER, created_at INTEGER NOT NULL, finished_at INTEGER, info TEXT NOT NULL, envelope TEXT);",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        db.register_server("s", 1, Some(5), 10).unwrap();
+        db.insert_job_within_limit(&job("j-1"), "s", 9, 10).unwrap();
+        db.mark_announced("j-1", 10).unwrap();
+        // Opening again leaves the columns alone.
+        Db::open(&path).unwrap();
     }
 }

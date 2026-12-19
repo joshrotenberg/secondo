@@ -951,3 +951,196 @@ async fn extra_args_need_the_user_opt_in() {
     assert_eq!(&args[args.len() - 2..], &["--oss", "-"]);
     server.close().await;
 }
+
+/// Run `secondo hook` as the host would: a child of this test process, like
+/// the server. Returns stdout and the exit status.
+fn hook(dir: &Path, host: &str, event: &Value, extra_env: &[(&str, &str)]) -> (String, bool) {
+    use std::io::Write as _;
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_secondo"));
+    command
+        .args(["hook", "--host", host])
+        .env("SECONDO_STATE_DIR", dir.join("state"))
+        .env("SECONDO_CONFIG", dir.join("config.toml"))
+        .env_remove("SECONDO_DEPTH")
+        .env_remove("SECONDO_DISABLE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        command.env(k, v);
+    }
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(event.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (String::from_utf8(out.stdout).unwrap(), out.status.success())
+}
+
+fn prompt_event(dir: &Path) -> Value {
+    json!({
+        "session_id": "s-1",
+        "transcript_path": "/t.jsonl",
+        "cwd": dir.join("work"),
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "hi"
+    })
+}
+
+fn context(out: &str) -> String {
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+async fn wait_finished(server: &mut Server, id: &str) {
+    for _ in 0..100 {
+        let (status, _, _) = server
+            .call("secondo_job_status", json!({"job_id": id}))
+            .await;
+        if status["jobs"][0]["job"]["state"] != "running" {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("job {id} did not finish");
+}
+
+#[tokio::test]
+async fn inbox_announces_each_background_job_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let slow = format!("#sleep 800\n{}", codex_script());
+    let mut server = Server::start(dir.path(), &claude_script(), &slow, &[]).await;
+    let event = prompt_event(dir.path());
+
+    let (envelope, _, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "codex", "wait_seconds": 0}),
+        )
+        .await;
+    assert_eq!(envelope["job"]["state"], "running");
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    let (out, ok) = hook(dir.path(), "claude", &event, &[]);
+    assert!(ok && out.is_empty(), "nothing while it runs: {out}");
+
+    // After compaction the Session hook re-announces the running job.
+    let start = json!({"session_id": "s-1", "cwd": dir.path().join("work"),
+        "hook_event_name": "SessionStart", "source": "compact"});
+    let (out, _) = hook(dir.path(), "claude", &start, &[]);
+    assert!(
+        context(&out).contains(&format!("{id} ask on codex is running")),
+        "{out}"
+    );
+
+    wait_finished(&mut server, &id).await;
+    // A disabled Inbox hook says nothing and leaves the job for later.
+    std::fs::write(dir.path().join("config.toml"), "[hooks]\ninbox = false\n").unwrap();
+    let (out, _) = hook(dir.path(), "claude", &event, &[]);
+    assert!(out.is_empty(), "{out}");
+    std::fs::remove_file(dir.path().join("config.toml")).unwrap();
+    // So does a hook inside a secondo job.
+    let (out, _) = hook(dir.path(), "claude", &event, &[("SECONDO_DEPTH", "1")]);
+    assert!(out.is_empty(), "{out}");
+
+    let mut post = event.clone();
+    post["hook_event_name"] = json!("PostToolUse");
+    let (out, _) = hook(dir.path(), "codex", &post, &[]);
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+    assert_eq!(
+        context(&out),
+        format!("[secondo] {id} ask on codex completed (secondo_job_result {id})")
+    );
+    let (out, _) = hook(dir.path(), "claude", &event, &[]);
+    assert!(out.is_empty(), "announced once: {out}");
+
+    // A result the agent already got from the tool is not announced.
+    let (envelope, _, _) = server
+        .call("secondo_ask", json!({"question": "q", "backend": "codex"}))
+        .await;
+    assert_eq!(envelope["job"]["state"], "completed");
+    let (out, _) = hook(dir.path(), "claude", &event, &[]);
+    assert!(out.is_empty(), "{out}");
+    server.close().await;
+
+    // With the server gone, its jobs belong to no one.
+    let (out, _) = hook(dir.path(), "claude", &event, &[]);
+    assert!(out.is_empty(), "{out}");
+}
+
+#[tokio::test]
+async fn session_hook_records_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let start: Value = serde_json::from_str(include_str!(
+        "../../secondo-hooks/fixtures/claude-2.1.353-session-start.json"
+    ))
+    .unwrap();
+    let (out, ok) = hook(dir.path(), "claude", &start, &[]);
+    assert!(ok && out.is_empty(), "{out}");
+    let db = secondo_core::db::Db::open(&dir.path().join("state").join("state.db")).unwrap();
+    let sid = "f0020602-9252-4fb7-9c1c-ab44170e2191";
+    let (session, ended) = db.session("claude", sid).unwrap().unwrap();
+    assert_eq!(session.host_pid, Some(std::process::id()));
+    assert_eq!(session.cwd.as_deref(), Some("/home/user/project"));
+    assert!(ended.is_none());
+    let mut end = start.clone();
+    end["hook_event_name"] = json!("SessionEnd");
+    hook(dir.path(), "claude", &end, &[]);
+    assert!(db.session("claude", sid).unwrap().unwrap().1.is_some());
+    server.close().await;
+}
+
+#[test]
+fn hooks_exit_zero_and_never_create_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let event = prompt_event(dir.path());
+    std::fs::create_dir_all(dir.path().join("work")).unwrap();
+    let (out, ok) = hook(dir.path(), "claude", &event, &[]);
+    assert!(ok && out.is_empty());
+    assert!(!dir.path().join("state").exists(), "the hook created state");
+    // Garbage in, nothing out, exit 0.
+    use std::io::Write as _;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_secondo"))
+        .args(["hook", "--host", "claude"])
+        .env("SECONDO_STATE_DIR", dir.path().join("state"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"{not json").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success() && out.stdout.is_empty());
+}
+
+#[tokio::test]
+async fn hooks_are_fast() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let event = prompt_event(dir.path());
+    let mut times: Vec<Duration> = (0..20)
+        .map(|_| {
+            let t = std::time::Instant::now();
+            hook(dir.path(), "claude", &event, &[]);
+            t.elapsed()
+        })
+        .collect();
+    times.sort();
+    let p95 = times[18];
+    eprintln!("hook p95: {p95:?}");
+    // The target is 50 ms in a release build; debug builds on CI runners
+    // get room.
+    assert!(p95 < Duration::from_millis(500), "hook p95 {p95:?}");
+    server.close().await;
+}

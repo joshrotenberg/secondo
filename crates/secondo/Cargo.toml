@@ -18,6 +18,7 @@ workspace = true
 [dependencies]
 secondo-core.workspace = true
 secondo-backends.workspace = true
+secondo-hooks.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

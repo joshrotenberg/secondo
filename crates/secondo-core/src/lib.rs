@@ -5,12 +5,14 @@
 pub mod db;
 pub mod envelope;
 pub mod git;
+mod host;
 mod process;
 pub mod supervisor;
 
 pub use envelope::{
     Envelope, ErrorCode, ErrorInfo, JobInfo, JobState, NextStep, Resolved, SessionInfo, Usage,
 };
+pub use host::parent_pid;
 pub use process::ProcessSpec;
 pub use supervisor::{
     Exit, JobRequest, OnFinish, OutputParser, Parsed, StopReason, Supervisor, SupervisorConfig,
