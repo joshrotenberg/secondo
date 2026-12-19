@@ -55,13 +55,23 @@ CREATE TABLE IF NOT EXISTS stop_gates (
 ";
 
 /// Columns added after the first release, as (table, column, type).
-const ADDED_COLUMNS: [(&str, &str, &str); 5] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 6] = [
     ("servers", "host_pid", "INTEGER"),
     ("jobs", "announced_at", "INTEGER"),
     ("jobs", "pid_started", "TEXT"),
     ("stop_gates", "tree", "TEXT NOT NULL DEFAULT ''"),
     ("servers", "host_started", "TEXT"),
+    ("servers", "stopped_at", "INTEGER"),
 ];
+
+/// How long the record of a server that shut down cleanly is kept, so its
+/// host can still be told about its finished jobs.
+pub const STOPPED_SERVER_KEEP_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// How long after a clean stop a host known only by its PID (no start time,
+/// as on macOS) is still told about the stopped server's jobs. Longer, and a
+/// new process that reused the PID could get them.
+pub const STOPPED_SERVER_PID_ONLY_MS: i64 = 10 * 60 * 1000;
 
 /// The host process a hook belongs to: its PID and, where the OS reports
 /// it cheaply, its start time, so a later process that reused the PID does
@@ -195,11 +205,21 @@ impl Db {
         })
     }
 
-    /// Remove this server's record at shutdown.
-    pub fn unregister_server(&self, id: &str) -> DbResult<()> {
+    /// Mark this server stopped at shutdown. The record stays, so a later
+    /// server of the same host still announces this server's finished jobs;
+    /// records stopped longer than [`STOPPED_SERVER_KEEP_MS`] are removed.
+    pub fn stop_server(&self, id: &str, now: i64) -> DbResult<()> {
         self.with(|c| {
-            c.execute("DELETE FROM servers WHERE id = ?1", params![id])
-                .map_err(err)?;
+            c.execute(
+                "UPDATE servers SET stopped_at = ?2 WHERE id = ?1",
+                params![id, now],
+            )
+            .map_err(err)?;
+            c.execute(
+                "DELETE FROM servers WHERE stopped_at IS NOT NULL AND stopped_at < ?1",
+                params![now - STOPPED_SERVER_KEEP_MS],
+            )
+            .map_err(err)?;
             Ok(())
         })
     }
@@ -219,7 +239,8 @@ impl Db {
             let orphans = {
                 let mut stmt = tx
                     .prepare(
-                        "SELECT j.id, j.server_id, j.pid, j.info, j.pid_started, s.pid, s.heartbeat_at
+                        "SELECT j.id, j.server_id, j.pid, j.info, j.pid_started, s.pid,
+                                CASE WHEN s.stopped_at IS NULL THEN s.heartbeat_at ELSE 0 END
                          FROM jobs j LEFT JOIN servers s ON s.id = j.server_id
                          WHERE j.state = 'running'",
                     )
@@ -303,7 +324,7 @@ impl Db {
             let running: i64 = tx
                 .query_row(
                     "SELECT COUNT(*) FROM jobs j JOIN servers s ON s.id = j.server_id
-                     WHERE j.state = 'running' AND s.heartbeat_at >= ?1",
+                     WHERE j.state = 'running' AND s.heartbeat_at >= ?1 AND s.stopped_at IS NULL",
                     params![now - SERVER_STALE_MS],
                     |row| row.get(0),
                 )
@@ -448,8 +469,11 @@ impl Db {
         })
     }
 
-    /// Finished jobs of live servers started by `host_pid` that the agent
-    /// has not seen, oldest first. Up to `limit` are returned and marked
+    /// Finished jobs of servers started by `host_pid` that the agent has
+    /// not seen: servers that are live, or that shut down cleanly (any time
+    /// when the host's start time matches, otherwise for
+    /// [`STOPPED_SERVER_PID_ONLY_MS`], since the PID alone may have been
+    /// reused), oldest first. Up to `limit` are returned and marked
     /// announced in the same transaction; the count of the rest comes back
     /// too.
     pub fn take_announcements(
@@ -470,14 +494,22 @@ impl Db {
                     .prepare(
                         "SELECT j.info, j.server_id, j.pid, j.envelope, j.id FROM jobs j
                          JOIN servers s ON s.id = j.server_id
-                         WHERE s.host_pid = ?1 AND s.heartbeat_at >= ?2
+                         WHERE s.host_pid = ?1
                            AND (?3 IS NULL OR s.host_started IS NULL OR s.host_started = ?3)
+                           AND (CASE WHEN s.stopped_at IS NULL THEN s.heartbeat_at >= ?2
+                                     ELSE (?3 IS NOT NULL AND s.host_started = ?3) OR s.stopped_at >= ?4
+                                END)
                            AND j.state != 'running' AND j.announced_at IS NULL
                          ORDER BY j.finished_at, j.created_at",
                     )
                     .map_err(err)?;
                 let mut rows = stmt
-                    .query(params![host.pid, now - SERVER_STALE_MS, host.started])
+                    .query(params![
+                        host.pid,
+                        now - SERVER_STALE_MS,
+                        host.started,
+                        now - STOPPED_SERVER_PID_ONLY_MS
+                    ])
                     .map_err(err)?;
                 while let Some(row) = rows.next().map_err(err)? {
                     let id: String = row.get(4).map_err(err)?;
@@ -511,6 +543,7 @@ impl Db {
                     "SELECT j.info, j.server_id, j.pid, j.envelope FROM jobs j
                      JOIN servers s ON s.id = j.server_id
                      WHERE s.host_pid = ?1 AND s.heartbeat_at >= ?2 AND j.state = 'running'
+                       AND s.stopped_at IS NULL
                        AND (?3 IS NULL OR s.host_started IS NULL OR s.host_started = ?3)
                      ORDER BY j.created_at",
                 )
@@ -761,6 +794,101 @@ mod tests {
             1,
             "without a start time the PID alone decides"
         );
+    }
+
+    #[test]
+    fn a_cleanly_stopped_server_still_announces_to_its_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        let now = 1_000_000;
+        db.register_server("known", 1, Some(77), Some("t-1"), now)
+            .unwrap();
+        db.register_server("bare", 2, Some(88), None, now).unwrap();
+        for (id, server) in [("j-k", "known"), ("j-b", "bare")] {
+            assert!(
+                db.insert_job_within_limit(&job(id), server, 99, now)
+                    .unwrap()
+            );
+            db.finish(&finished(id), now).unwrap();
+        }
+        // Left running at the stop (shutdown normally cancels it first).
+        assert!(
+            db.insert_job_within_limit(&job("j-run"), "known", 99, now)
+                .unwrap()
+        );
+        db.stop_server("known", now).unwrap();
+        db.stop_server("bare", now).unwrap();
+
+        // A stopped server's running job does not count toward the limit,
+        // is not listed as running, and is failed as an orphan.
+        db.register_server("live", 4, Some(77), Some("t-1"), now)
+            .unwrap();
+        assert!(
+            db.insert_job_within_limit(&job("j-new"), "live", 1, now)
+                .unwrap()
+        );
+        let ids: Vec<String> = db
+            .running_for_host(
+                HostProcess {
+                    pid: 77,
+                    started: Some("t-1"),
+                },
+                now,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|r| r.info.id)
+            .collect();
+        assert_eq!(ids, ["j-new"]);
+        let orphans = db
+            .fail_orphans(now, |r| finished(&r.info.id), |_| true)
+            .unwrap();
+        assert_eq!(
+            orphans.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            ["j-run"]
+        );
+        db.mark_announced("j-run", now).unwrap();
+        db.mark_announced("j-new", now).unwrap();
+
+        // Long after the stop, the matching host start time still finds it.
+        let later = now + STOPPED_SERVER_PID_ONLY_MS + 1;
+        let host = HostProcess {
+            pid: 77,
+            started: Some("t-1"),
+        };
+        let other = HostProcess {
+            pid: 77,
+            started: Some("t-2"),
+        };
+        assert_eq!(db.take_announcements(other, 5, later).unwrap().0.len(), 0);
+        assert_eq!(db.take_announcements(host, 5, later).unwrap().0.len(), 1);
+
+        // Without a start time, only for a while after the stop.
+        let bare = HostProcess {
+            pid: 88,
+            started: None,
+        };
+        assert_eq!(db.take_announcements(bare, 5, later).unwrap().0.len(), 0);
+        assert_eq!(
+            db.take_announcements(bare, 5, now + SERVER_STALE_MS * 2)
+                .unwrap()
+                .0
+                .len(),
+            1
+        );
+
+        // Old stopped records are removed at the next stop.
+        db.register_server("next", 3, Some(77), Some("t-1"), now)
+            .unwrap();
+        db.stop_server("next", now + STOPPED_SERVER_KEEP_MS + 1)
+            .unwrap();
+        let left: i64 = db
+            .with(|c| {
+                c.query_row("SELECT COUNT(*) FROM servers", [], |r| r.get(0))
+                    .map_err(err)
+            })
+            .unwrap();
+        assert_eq!(left, 2, "the live server and the one stopped last are kept");
     }
 
     #[test]

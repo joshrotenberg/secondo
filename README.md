@@ -198,6 +198,10 @@ plugins register it.
 A hook finds its server through the host process: both are children of it.
 On Linux and Windows the hook also checks the host's start time, so a new
 process that reuses the PID of an old host does not get its announcements.
+A server that the host restarts cleanly (a reconnect or plugin reload) keeps
+its record, so its finished jobs, including jobs cancelled at shutdown, are
+still announced to the same host. Without a host start time (macOS) that
+holds for 10 minutes after the stop.
 When Codex sends its session ID with a tool call, the job records it as
 `host_session`.
 Hooks never start a model process, never write the host's env file, exit 0
