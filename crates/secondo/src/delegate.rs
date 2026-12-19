@@ -209,8 +209,9 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         );
         let include = input.include_uncommitted.unwrap_or(true);
         tokio::task::spawn_blocking(move || {
-            let start = git::prepare_delegate(&ws, base.as_deref(), include, &d, &wt)?;
-            let warnings = git::copy_ignored(&start.repo_root, &start.worktree, &copy);
+            let mut start = git::prepare_delegate(&ws, base.as_deref(), include, &d, &wt)?;
+            let (copied, warnings) = git::copy_ignored(&start, &copy);
+            start.copied = copied;
             Ok((start, warnings))
         })
         .await

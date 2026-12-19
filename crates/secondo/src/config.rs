@@ -73,7 +73,19 @@ impl VerbDefaults {
             max_findings: self.max_findings.or(base.max_findings),
             native: self.native.or(base.native),
             branch_ttl_days: self.branch_ttl_days.or(base.branch_ttl_days),
-            worktree_copy: self.worktree_copy.or(base.worktree_copy),
+            // Lists add up: a repository file adds paths, it does not
+            // replace the user's.
+            worktree_copy: match (self.worktree_copy, base.worktree_copy) {
+                (Some(mut a), Some(b)) => {
+                    for p in b {
+                        if !a.contains(&p) {
+                            a.push(p);
+                        }
+                    }
+                    Some(a)
+                }
+                (a, b) => a.or(b),
+            },
             claude: merge_backend(self.claude, base.claude),
             codex: merge_backend(self.codex, base.codex),
         }

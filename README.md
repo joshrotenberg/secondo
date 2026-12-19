@@ -235,9 +235,12 @@ untracked ones), but not ignored ones. List those the task needs in
 `worktree_copy`, such as `[".env", "node_modules"]`, relative to the
 workspace; `[delegate] worktree_copy` in the config adds to it. They are
 copied (cloned on APFS and on Linux filesystems with reflinks) before the
-backend starts. A path that leaves the workspace or names `.git` is refused;
-a path git does not ignore is skipped with a warning, so a copy never ends
-up in the job's commit.
+backend starts, up to 200,000 files or 120 seconds. A path that leaves the
+workspace or names `.git` is refused. A path that the job's base commit does
+not ignore, that has tracked files, or whose place in the worktree is taken
+is skipped with a warning. Copies never go in the job's commit, even if the
+run edits `.gitignore`. Inside a copied directory only files, directories
+and, on Unix, symlinks are copied.
 
 When the job ends, secondo commits what is left in the worktree to the branch
 `secondo/<job-id>`, removes the worktree and keeps the branch. The result adds

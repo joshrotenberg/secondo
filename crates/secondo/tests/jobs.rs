@@ -2343,7 +2343,7 @@ async fn delegate_copies_ignored_paths_into_the_worktree() {
     std::fs::write(work.join("node_modules/pkg/index.js"), "x\n").unwrap();
     // The run copies what it sees into tracked files, so the branch shows it.
     let codex = format!(
-        "#version codex-cli 0.177.4\n#copy .env=seen-env.txt\n#copy node_modules/pkg/index.js=seen-pkg.txt\n{CODEX_FIXTURE}"
+        "#version codex-cli 0.177.4\n#copy .env=seen-env.txt\n#copy node_modules/pkg/index.js=seen-pkg.txt\n#write .gitignore=# emptied by the run\n{CODEX_FIXTURE}"
     );
     let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
 
@@ -2394,5 +2394,28 @@ async fn delegate_copies_ignored_paths_into_the_worktree() {
         "{warnings}"
     );
     assert!(warnings.contains("`absent` does not exist"), "{warnings}");
+    // The run emptied .gitignore; the copies still stay out of the commit.
+    assert!(files.contains(".gitignore"), "{envelope}");
+
+    // From a base whose .gitignore does not ignore .env, it is not copied.
+    let first = git(&work, &["rev-list", "--max-parents=0", "HEAD"]);
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "t", "workspace": work, "base": first.trim(), "worktree_copy": [".env"]}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    let warnings = envelope["warnings"].to_string();
+    assert!(
+        warnings.contains("`.env` is not ignored at the job's base"),
+        "{warnings}"
+    );
+    assert!(
+        !envelope["result"]["changed_files"]
+            .to_string()
+            .contains("seen-env"),
+        "{envelope}"
+    );
     server.close().await;
 }
