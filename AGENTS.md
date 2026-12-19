@@ -27,6 +27,9 @@ cargo test
   fake backend: the secondo binary copied as `secondo-fake-<name>`, which
   plays `secondo-fake-<name>.script` (see `crates/secondo/src/fake.rs`).
   Live runs are a separate, opt-in job.
+- A new error code or MCP tool needs a test that asserts it, and
+  `docs/testing.md` maps each bug class to its tests;
+  `crates/secondo/tests/coverage.rs` fails when either falls behind.
 
 ## Architecture
 

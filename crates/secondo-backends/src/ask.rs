@@ -853,6 +853,34 @@ const SESSION_NOT_FOUND: [&str; 2] = [
     "no rollout found for thread id",
 ];
 
+/// What fixes a failure that says the CLI has no usable sign-in. Claude
+/// Code 2.1.353 prints "Not logged in · Please run /login ..." and
+/// codex-cli 0.179.0 "Error: Not logged in. Run `codex login` ...". A
+/// rejected API key needs the key fixed, not a login.
+fn signed_out_fix(text: &str, login: &str, key_var: &str) -> Option<String> {
+    if text.contains("Invalid API key") {
+        Some(format!("check or unset {key_var}"))
+    } else if text.contains("Not logged in") {
+        Some(format!("run `{login}`"))
+    } else {
+        None
+    }
+}
+
+/// Turn a failure that says the CLI is not signed in into
+/// `backend_signed_out`, naming what fixes it.
+fn mark_signed_out(parsed: &mut Parsed, exit: &Exit, login: &str, key_var: &str) {
+    if let Some(error) = parsed.error.as_mut()
+        && error.code == ErrorCode::BackendFailed
+        && let Some(fix) = signed_out_fix(&error.message, login, key_var)
+            .or_else(|| signed_out_fix(&exit.stderr_tail, login, key_var))
+    {
+        error.code = ErrorCode::BackendSignedOut;
+        error.retryable = false;
+        error.message = format!("{} ({fix})", error.message);
+    }
+}
+
 /// Turn a failure that says the resumed session does not exist into
 /// `session_not_found`.
 fn mark_session_not_found(parsed: &mut Parsed, exit: &Exit) {
@@ -1062,6 +1090,7 @@ impl OutputParser for ClaudeParser {
             parsed.error = Some(backend_failed(exit, "claude"));
         }
         mark_session_not_found(&mut parsed, exit);
+        mark_signed_out(&mut parsed, exit, "claude auth login", "ANTHROPIC_API_KEY");
         parsed
     }
 }
@@ -1201,6 +1230,7 @@ impl OutputParser for CodexParser {
             }
         }
         mark_session_not_found(&mut parsed, exit);
+        mark_signed_out(&mut parsed, exit, "codex login", "CODEX_API_KEY");
         parsed
     }
 }
@@ -1240,6 +1270,45 @@ mod tests {
         assert_eq!(session.provider_id, "11111111-2222-4333-8444-555555555555");
         assert!(session.resume.starts_with("claude --resume "));
         assert!(parsed.usage.unwrap().input_tokens > 0);
+    }
+
+    #[test]
+    fn a_signed_out_cli_is_backend_signed_out() {
+        let mut p = ClaudeParser::new(None, vec![], Shape::Answer);
+        feed(
+            &mut p,
+            include_str!("../fixtures/claude-2.1.353-signed-out.jsonl"),
+        );
+        let exit = Exit {
+            code: Some(1),
+            ..ok_exit()
+        };
+        let e = Box::new(p).finish(&exit).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendSignedOut, "{e:?}");
+        assert!(!e.retryable);
+        assert!(e.message.contains("claude auth login"), "{}", e.message);
+
+        let p = CodexParser::new(vec![], Shape::Answer);
+        let exit = Exit {
+            code: Some(1),
+            stderr_tail: include_str!("../fixtures/codex-0.179.0-signed-out.stderr").into(),
+            stopped: None,
+        };
+        let e = Box::new(p).finish(&exit).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendSignedOut, "{e:?}");
+        assert!(e.message.contains("codex login"), "{}", e.message);
+
+        // A rejected key is fixed by the key, not a login.
+        let mut p = ClaudeParser::new(None, vec![], Shape::Answer);
+        p.line(r#"{"type":"result","subtype":"success","is_error":true,"result":"Invalid API key · Fix external API key"}"#);
+        let e = Box::new(p).finish(&ok_exit()).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendSignedOut, "{e:?}");
+        assert!(e.message.contains("ANTHROPIC_API_KEY"), "{}", e.message);
+        // Other failures stay backend_failed.
+        let mut p = ClaudeParser::new(None, vec![], Shape::Answer);
+        p.line(r#"{"type":"result","subtype":"error_max_turns","is_error":true,"result":"ran out of turns"}"#);
+        let e = Box::new(p).finish(&ok_exit()).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendFailed, "{e:?}");
     }
 
     #[test]
