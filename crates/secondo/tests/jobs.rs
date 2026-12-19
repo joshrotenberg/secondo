@@ -14,6 +14,8 @@ const CLAUDE_FIXTURE: &str =
 const CODEX_FIXTURE: &str = include_str!("../../secondo-backends/fixtures/codex-0.177.4-ask.jsonl");
 const CLAUDE_REVIEW: &str =
     include_str!("../../secondo-backends/fixtures/claude-2.1.353-review.jsonl");
+const CODEX_NATIVE: &str =
+    include_str!("../../secondo-backends/fixtures/codex-0.177.4-native-review.jsonl");
 const CODEX_REVIEW: &str =
     include_str!("../../secondo-backends/fixtures/codex-0.177.4-review.jsonl");
 
@@ -626,5 +628,74 @@ async fn challenge_text_with_claude_returns_a_verdict() {
         )
         .await;
     assert_eq!(envelope["error"]["code"], "invalid_argument");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn native_review_runs_codex_exec_review_on_the_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n{CODEX_NATIVE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_review",
+            json!({"native": true, "focus": "x", "profile": "fast"}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["backend"], "codex");
+    let result = &envelope["result"];
+    assert_eq!(result["reviewer"], "codex exec review");
+    assert_eq!(result["verdict"], "needs_attention");
+    assert_eq!(result["findings"].as_array().unwrap().len(), 3);
+    assert_eq!(result["findings"][0]["severity"], "high");
+    assert_eq!(result["coverage"]["files_reviewed"], json!(["notes.txt"]));
+    let warnings = envelope["warnings"].to_string();
+    assert!(warnings.contains("`focus` was not passed"), "{warnings}");
+
+    let args = server.file("secondo-fake-codex.args").unwrap();
+    assert!(args.contains("review"), "{args}");
+    assert!(args.contains("--commit"), "{args}");
+    assert!(
+        args.contains("profile=\\\"fast\\\"") || args.contains("profile=\"fast\""),
+        "{args}"
+    );
+    assert!(!args.contains("--output-schema"), "{args}");
+    assert_eq!(worktrees_left(dir.path()), 0);
+    assert_eq!(git(&work, &["status", "--porcelain"]).trim(), "M notes.txt");
+
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_review",
+            json!({"native": true, "backend": "claude"}),
+        )
+        .await;
+    assert!(is_error);
+    assert_eq!(envelope["error"]["code"], "invalid_argument");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn native_branch_review_uses_the_merge_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let base = git(&work, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&work, &["checkout", "-q", "-b", "feature"]);
+    git(&work, &["commit", "-q", "-am", "change"]);
+    let codex = format!("#version codex-cli 0.177.4\n{CODEX_NATIVE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_review",
+            json!({"native": true, "target": "branch", "base": "main"}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    let args = server.file("secondo-fake-codex.args").unwrap();
+    assert!(
+        args.contains(&format!("--base\n{base}")) || args.contains(&format!("--base {base}")),
+        "{args}"
+    );
     server.close().await;
 }

@@ -102,6 +102,11 @@ findings schema: `verdict`, `summary`, and findings with `severity`
 (`critical`, `high`, `medium`, `low`), `confidence`, `file`, lines, `body` and
 `recommendation`, each with an `id` and a `fingerprint` that secondo adds.
 
+With the Codex backend, `native: true` runs Codex's built-in reviewer
+(`codex exec review`) on the same snapshot and maps its findings into the same
+schema. Codex's reviewer reports no confidence or recommendation field, and it
+takes no `focus` instructions together with a commit or base.
+
 | Tool | Does |
 |---|---|
 | `secondo_backends` | Lists installed backends, versions and sign-in state. Free. Works today |

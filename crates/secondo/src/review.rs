@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use schemars::JsonSchema;
 use secondo_backends::BackendKind;
-use secondo_backends::ask::{AskRequest, Structured, ask_job};
+use secondo_backends::ask::{
+    AskRequest, NativeReviewRequest, NativeTarget, Structured, ask_job, native_review_job,
+};
 use secondo_backends::findings::{self, Subject};
 use secondo_core::git::{self, DEFAULT_MAX_DIFF_BYTES, Prepared, Target, TargetKind};
 use secondo_core::{Envelope, ErrorCode, ErrorInfo, JobRequest, Supervisor};
@@ -38,6 +40,12 @@ pub struct ReviewInput {
     /// Keep at most this many findings. No limit by default.
     #[serde(default)]
     pub max_findings: Option<usize>,
+    /// Codex only: run Codex's built-in reviewer (`codex exec review`) on the
+    /// snapshot instead of secondo's review prompt. Its findings are mapped
+    /// into the same schema, without confidence or recommendation. `focus`
+    /// cannot be passed to it.
+    #[serde(default)]
+    pub native: bool,
     /// Diff size limit in bytes (default 1 MiB). Past it the diff is cut and
     /// `coverage.truncated` is set.
     #[serde(default)]
@@ -188,6 +196,10 @@ struct Run {
     extra: Map<String, Value>,
     /// The worktree to remove when the job ends.
     cleanup: Option<(PathBuf, PathBuf)>,
+    /// Run `codex exec review` on this target instead of the prompt.
+    native: Option<NativeTarget>,
+    /// Warnings for a native review's result.
+    native_warnings: Vec<String>,
 }
 
 async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Envelope, ErrorInfo> {
@@ -204,29 +216,46 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
         max_findings,
         extra,
         cleanup,
+        native,
+        native_warnings,
     } = run;
     let on_finish = cleanup.map(|(root, wt)| {
         Box::new(move || git::remove_worktree(&root, &wt)) as secondo_core::OnFinish
     });
-    let job = ask_job(AskRequest {
-        backend,
-        program,
-        workspace: cwd,
-        prompt,
-        model: common.model,
-        effort: common.effort,
-        profile: common.profile,
-        codex_home: app.probe.codex_home.clone(),
-        cli_version: None,
-        structured: Some(Structured {
-            schema: findings::schema(with_assumptions),
-            schema_file: slot.dir.join("schema.json"),
-            read_dir: Some(slot.dir.clone()),
+    let job = if let Some(target) = native {
+        native_review_job(NativeReviewRequest {
+            program,
+            worktree: cwd,
+            target,
+            model: common.model,
+            effort: common.effort,
+            profile: common.profile,
+            codex_home: app.probe.codex_home.clone(),
             max_findings,
             extra,
-        }),
-        persist_session: false,
-    });
+            warnings: native_warnings,
+        })
+    } else {
+        ask_job(AskRequest {
+            backend,
+            program,
+            workspace: cwd,
+            prompt,
+            model: common.model,
+            effort: common.effort,
+            profile: common.profile,
+            codex_home: app.probe.codex_home.clone(),
+            cli_version: None,
+            structured: Some(Structured {
+                schema: findings::schema(with_assumptions),
+                schema_file: slot.dir.join("schema.json"),
+                read_dir: Some(slot.dir.clone()),
+                max_findings,
+                extra,
+            }),
+            persist_session: false,
+        })
+    };
     let timeout = Duration::from_secs(
         common
             .timeout_seconds
@@ -280,7 +309,23 @@ async fn start_review(app: &App, ctx: &Context, input: ReviewInput) -> Result<En
     let sup = Arc::clone(app.supervisor()?);
     let workspace = resolve_workspace(input.common.workspace.as_deref(), &app.default_workspace)?;
     let host = ctx.client_info().map(|i| i.name);
-    let (backend, program) = choose_backend(input.common.backend, host.as_deref(), &app.probe)?;
+    let requested = if input.native {
+        match input.common.backend {
+            None | Some(BackendKind::Codex) => Some(BackendKind::Codex),
+            Some(other) => {
+                return Err(ErrorInfo::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "`native` is Codex's built-in reviewer; it does not apply to `{}`",
+                        other.program()
+                    ),
+                ));
+            }
+        }
+    } else {
+        input.common.backend
+    };
+    let (backend, program) = choose_backend(requested, host.as_deref(), &app.probe)?;
     let target = target_from(input.target, input.base, input.commit)?;
     let slot = slot(&sup)?;
     let prepared = prepare(
@@ -300,7 +345,7 @@ async fn start_review(app: &App, ctx: &Context, input: ReviewInput) -> Result<En
         prepared.coverage.truncated,
         input.focus.as_deref(),
     );
-    let run = Run {
+    let mut run = Run {
         kind: "review",
         backend,
         program,
@@ -312,7 +357,22 @@ async fn start_review(app: &App, ctx: &Context, input: ReviewInput) -> Result<En
         max_findings: input.max_findings,
         extra: coverage_extra(&target, &prepared),
         cleanup: Some((prepared.repo_root.clone(), prepared.worktree.clone())),
+        native_warnings: Vec::new(),
+        native: input.native.then(|| match target {
+            Target::Branch { .. } => NativeTarget::Base(prepared.base.clone()),
+            _ => NativeTarget::Commit(prepared.snapshot.clone()),
+        }),
     };
+    if input.native {
+        run.extra
+            .insert("reviewer".into(), json!("codex exec review"));
+    }
+    if input.native && input.focus.as_deref().is_some_and(|f| !f.trim().is_empty()) {
+        run.native_warnings.push(
+            "`focus` was not passed: codex exec review takes no instructions together with a commit or base"
+                .to_string(),
+        );
+    }
     let result = start(app, ctx, input.common, run).await;
     if result.is_err() && prepared.worktree.exists() {
         discard(&prepared);
@@ -368,6 +428,8 @@ async fn start_challenge(
         max_findings: input.max_findings,
         extra: Map::new(),
         cleanup: None,
+        native: None,
+        native_warnings: Vec::new(),
     };
 
     let mut prepared = None;

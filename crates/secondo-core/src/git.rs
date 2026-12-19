@@ -92,6 +92,8 @@ pub struct Prepared {
     pub repo_root: PathBuf,
     /// The snapshot commit the worktree is checked out at.
     pub snapshot: String,
+    /// What the diff is taken against: a commit, or the empty tree.
+    pub base: String,
     /// The detached worktree.
     pub worktree: PathBuf,
     /// The diff file.
@@ -299,6 +301,7 @@ pub fn prepare(
 
     Ok(Prepared {
         repo_root: root,
+        base: from,
         snapshot,
         worktree: worktree.to_path_buf(),
         diff_path,
