@@ -142,6 +142,21 @@ struct Handle {
 }
 
 /// Owns this server's jobs.
+/// How old a worktree directory with no job record must be before cleanup
+/// removes it.
+const UNRECORDED_WORKTREE_GRACE: Duration = Duration::from_secs(600);
+
+/// What [`Supervisor::cleanup`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Cleanup {
+    /// Worktree directories removed.
+    pub worktrees_removed: usize,
+    /// `secondo/*` branches deleted.
+    pub branches_deleted: usize,
+    /// Branches past their TTL kept because they moved or are checked out.
+    pub branches_kept: usize,
+}
+
 pub struct Supervisor {
     state_dir: PathBuf,
     db: Arc<Db>,
@@ -241,6 +256,70 @@ impl Supervisor {
         self.record(id)?;
         let path = self.jobs_dir.join(id).join(name);
         Ok(path.is_file().then_some(path))
+    }
+
+    /// Remove what finished delegate and review jobs left behind: worktree
+    /// directories of jobs that are no longer running, and, with
+    /// `branch_ttl`, the `secondo/<job>` branches of delegate jobs that
+    /// finished longer ago than that and still point at the commit secondo
+    /// made. Blocking; run it off the request path.
+    pub fn cleanup(&self, branch_ttl: Option<Duration>) -> Cleanup {
+        let mut report = Cleanup::default();
+        let now = now_ms();
+        if let Ok(entries) = std::fs::read_dir(self.state_dir.join("worktrees")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let id = entry.file_name().to_string_lossy().into_owned();
+                let stale = match self.db.get(&id) {
+                    Ok(Some(record)) => record.info.state.is_terminal(),
+                    // A job being started has its worktree before its
+                    // record: leave young directories alone.
+                    Ok(None) => entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > UNRECORDED_WORKTREE_GRACE),
+                    Err(_) => false,
+                };
+                if !stale {
+                    continue;
+                }
+                match crate::git::worktree_repository(&path) {
+                    Some(repo) => crate::git::remove_worktree(&repo, &path),
+                    None => {
+                        let _ = std::fs::remove_dir_all(&path);
+                    }
+                }
+                report.worktrees_removed += 1;
+            }
+        }
+        let Some(ttl) = branch_ttl else {
+            return report;
+        };
+        let before = now - duration_ms(ttl) as i64;
+        for record in self.db.delegates_to_prune(before).unwrap_or_default() {
+            let result = record.envelope.as_ref().and_then(|e| e.result.as_ref());
+            let branch = result.and_then(|r| r["branch"].as_str());
+            let commit = result.and_then(|r| r["commit"].as_str());
+            let outcome = match (branch, commit) {
+                (Some(branch), Some(commit)) => {
+                    crate::git::prune_branch(Path::new(&record.info.workspace), branch, commit)
+                }
+                // No branch was made, or the job predates `commit`.
+                _ => crate::git::BranchPrune::Missing,
+            };
+            match outcome {
+                crate::git::BranchPrune::Deleted => report.branches_deleted += 1,
+                crate::git::BranchPrune::Kept => {
+                    report.branches_kept += 1;
+                    continue;
+                }
+                crate::git::BranchPrune::Missing => {}
+            }
+            let _ = self.db.mark_branch_pruned(&record.info.id);
+        }
+        report
     }
 
     /// Where a job's worktree goes.

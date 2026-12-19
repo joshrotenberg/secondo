@@ -2277,3 +2277,52 @@ async fn a_timeout_kills_the_whole_process_tree() {
     assert!(gone(child).await, "grandchild {child} survived the timeout");
     server.close().await;
 }
+
+#[tokio::test]
+async fn cleanup_removes_leftover_worktrees_and_expired_branches() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=changed\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let mut ids = Vec::new();
+    for task in ["first", "second"] {
+        let (envelope, is_error, _) = server
+            .call("secondo_delegate", json!({"task": task, "workspace": work}))
+            .await;
+        assert!(!is_error, "{envelope}");
+        let result = &envelope["result"];
+        let id = envelope["job"]["id"].as_str().unwrap().to_string();
+        let branch = format!("secondo/{id}");
+        assert_eq!(result["branch"], branch.as_str());
+        let tip = git(&work, &["rev-parse", &branch]);
+        assert_eq!(result["commit"], tip.trim(), "{result}");
+        ids.push(id);
+    }
+    server.close().await;
+
+    // The second branch moved on: the user built on it.
+    let second = format!("secondo/{}", ids[1]);
+    git(&work, &["branch", "-f", &second, "HEAD"]);
+    // A leftover worktree directory of a finished job, and a fresh one with
+    // no job record (a job another server is starting).
+    let state = dir.path().join("state");
+    let leftover = state.join("worktrees").join(&ids[0]);
+    let starting = state.join("worktrees").join("j-starting");
+    std::fs::create_dir_all(&leftover).unwrap();
+    std::fs::create_dir_all(&starting).unwrap();
+
+    let sup = secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state)).unwrap();
+    let report = sup.cleanup(Some(Duration::ZERO));
+    assert_eq!(report.worktrees_removed, 1, "{report:?}");
+    assert!(!leftover.exists());
+    assert!(starting.exists());
+    assert_eq!(report.branches_deleted, 1, "{report:?}");
+    assert_eq!(report.branches_kept, 1, "{report:?}");
+    let first = format!("secondo/{}", ids[0]);
+    assert!(git(&work, &["branch", "--list", &first]).trim().is_empty());
+    assert!(!git(&work, &["branch", "--list", &second]).trim().is_empty());
+
+    // Without a TTL, branches stay.
+    let again = sup.cleanup(None);
+    assert_eq!(again.branches_deleted + again.branches_kept, 0, "{again:?}");
+}

@@ -1050,6 +1050,61 @@ pub fn collect_delegate(
     })
 }
 
+/// What happened to a delegate branch at cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchPrune {
+    /// Deleted.
+    Deleted,
+    /// Gone already, or the repository is gone.
+    Missing,
+    /// Kept: it moved past the commit secondo made, or a worktree has it
+    /// checked out.
+    Kept,
+}
+
+/// Delete `branch` in the repository at `workspace` if it still points at
+/// `commit` and no worktree has it checked out. `git update-ref -d` with the
+/// expected value refuses a branch that moved since.
+pub fn prune_branch(workspace: &Path, branch: &str, commit: &str) -> BranchPrune {
+    if !workspace.is_dir() {
+        return BranchPrune::Missing;
+    }
+    let reference = format!("refs/heads/{branch}");
+    let Ok(tip) = git(
+        workspace,
+        &["rev-parse", "--verify", "--quiet", &reference],
+        &[],
+    ) else {
+        return BranchPrune::Missing;
+    };
+    if tip.trim() != commit {
+        return BranchPrune::Kept;
+    }
+    let checked_out = git(workspace, &["worktree", "list", "--porcelain"], &[])
+        .map(|list| {
+            list.lines()
+                .any(|l| l.strip_prefix("branch ") == Some(reference.as_str()))
+        })
+        .unwrap_or(true);
+    if checked_out {
+        return BranchPrune::Kept;
+    }
+    match git(workspace, &["update-ref", "-d", &reference, commit], &[]) {
+        Ok(_) => BranchPrune::Deleted,
+        Err(_) => BranchPrune::Kept,
+    }
+}
+
+/// The repository a linked worktree belongs to, from its `.git` file
+/// (`gitdir: <repo>/.git/worktrees/<name>`).
+pub fn worktree_repository(worktree: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(worktree.join(".git")).ok()?;
+    let gitdir = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+    // <common>/worktrees/<name> -> <common>
+    let common = gitdir.parent()?.parent()?;
+    Some(common.to_path_buf())
+}
+
 /// Remove a worktree made by [`prepare`]. Errors are ignored: a leftover
 /// directory is pruned on the next removal.
 pub fn remove_worktree(root: &Path, worktree: &Path) {
@@ -1078,6 +1133,65 @@ mod tests {
         run(dir.path(), &["add", "a.txt"]);
         run(dir.path(), &["commit", "-q", "-m", "first"]);
         dir
+    }
+
+    #[test]
+    fn a_branch_is_pruned_only_where_secondo_left_it() {
+        let repo = repo();
+        let head = git(repo.path(), &["rev-parse", "HEAD"], &[]).unwrap();
+        let head = head.trim();
+        run(repo.path(), &["branch", "secondo/j-1"]);
+        assert_eq!(
+            prune_branch(repo.path(), "secondo/j-1", head),
+            BranchPrune::Deleted
+        );
+        assert_eq!(
+            prune_branch(repo.path(), "secondo/j-1", head),
+            BranchPrune::Missing
+        );
+
+        // Moved past secondo's commit: kept.
+        run(repo.path(), &["branch", "secondo/j-2"]);
+        let other = repo.path().join("b.txt");
+        std::fs::write(&other, "two\n").unwrap();
+        run(repo.path(), &["checkout", "-q", "secondo/j-2"]);
+        run(repo.path(), &["add", "b.txt"]);
+        run(repo.path(), &["commit", "-q", "-m", "mine"]);
+        run(repo.path(), &["checkout", "-q", "main"]);
+        assert_eq!(
+            prune_branch(repo.path(), "secondo/j-2", head),
+            BranchPrune::Kept
+        );
+
+        // Checked out in a worktree: kept.
+        run(repo.path(), &["branch", "secondo/j-3"]);
+        let wt = tempfile::tempdir().unwrap();
+        let wt_path = wt.path().join("wt");
+        run(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                wt_path.to_str().unwrap(),
+                "secondo/j-3",
+            ],
+        );
+        assert_eq!(
+            prune_branch(repo.path(), "secondo/j-3", head),
+            BranchPrune::Kept
+        );
+        // The worktree's .git file names the repository.
+        let common = worktree_repository(&wt_path).unwrap();
+        assert_eq!(
+            common.canonicalize().unwrap(),
+            repo.path().join(".git").canonicalize().unwrap()
+        );
+
+        assert_eq!(
+            prune_branch(&repo.path().join("gone"), "secondo/j-1", head),
+            BranchPrune::Missing
+        );
     }
 
     #[test]

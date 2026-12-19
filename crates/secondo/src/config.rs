@@ -52,6 +52,9 @@ pub struct VerbDefaults {
     pub max_findings: Option<usize>,
     /// Review: use Codex's built-in reviewer.
     pub native: Option<bool>,
+    /// Delegate, user file only: days to keep a finished job's
+    /// `secondo/<job>` branch; 0 keeps branches.
+    pub branch_ttl_days: Option<u64>,
     /// Overrides `[claude]` for this verb.
     pub claude: Option<BackendDefaults>,
     /// Overrides `[codex]` for this verb.
@@ -66,6 +69,7 @@ impl VerbDefaults {
             timeout_seconds: self.timeout_seconds.or(base.timeout_seconds),
             max_findings: self.max_findings.or(base.max_findings),
             native: self.native.or(base.native),
+            branch_ttl_days: self.branch_ttl_days.or(base.branch_ttl_days),
             claude: merge_backend(self.claude, base.claude),
             codex: merge_backend(self.codex, base.codex),
         }
@@ -172,13 +176,14 @@ pub struct File {
 /// Keys a repository file may not set, as `table.key` for a table's keys.
 /// The stop gate is here because each gate asks for a paid review: a cloned
 /// repository must not turn it on.
-pub const USER_ONLY: [&str; 6] = [
+pub const USER_ONLY: [&str; 7] = [
     "max_jobs",
     "idle_timeout_seconds",
     "allow_extra_args",
     "allow_full_access",
     "hooks.stop_review",
     "hooks.stop_review_interval_seconds",
+    "delegate.branch_ttl_days",
 ];
 
 impl File {
@@ -191,6 +196,9 @@ impl File {
             self.allow_full_access.is_some(),
             hooks.stop_review.is_some(),
             hooks.stop_review_interval_seconds.is_some(),
+            self.delegate
+                .as_ref()
+                .is_some_and(|d| d.branch_ttl_days.is_some()),
         ];
         USER_ONLY
             .iter()
@@ -303,6 +311,16 @@ impl Config {
     /// Default `max_findings`.
     pub fn max_findings(&self, verb: Verb) -> Option<usize> {
         self.verb(verb).max_findings
+    }
+
+    /// How long a finished delegate job's branch is kept; `None` keeps it.
+    pub fn branch_ttl(&self) -> Option<std::time::Duration> {
+        match self.verb(Verb::Delegate).branch_ttl_days.unwrap_or(7) {
+            0 => None,
+            days => Some(std::time::Duration::from_secs(
+                days.saturating_mul(24 * 60 * 60),
+            )),
+        }
     }
 
     /// Default `native` for review.
@@ -578,6 +596,7 @@ mod tests {
             Some(sup.idle_timeout.as_secs())
         );
         assert_eq!(shipped.native(), defaults.native());
+        assert_eq!(shipped.branch_ttl(), defaults.branch_ttl());
         assert_eq!(shipped.allow_extra_args(), defaults.allow_extra_args());
         assert_eq!(shipped.allow_full_access(), defaults.allow_full_access());
         assert_eq!(shipped.session_hook(), defaults.session_hook());
@@ -625,9 +644,13 @@ mod tests {
                 timeout_seconds,
                 max_findings,
                 native,
+                branch_ttl_days,
                 claude,
                 codex,
             } = verb.unwrap_or_else(|| panic!("[{name}] missing"));
+            if name == "delegate" {
+                assert!(branch_ttl_days.is_some(), "[delegate] branch_ttl_days");
+            }
             assert!(
                 backend.is_some() && wait_seconds.is_some() && timeout_seconds.is_some(),
                 "[{name}]"
