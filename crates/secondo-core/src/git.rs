@@ -824,6 +824,9 @@ struct UnsafeLink {
     in_base: bool,
 }
 
+/// Runs a git command in the job worktree and returns its stdout.
+type RunRaw<'a> = &'a dyn Fn(&[&str]) -> Result<Vec<u8>, String>;
+
 /// Staged symlinks that are new or changed since `base` and are refused by
 /// [`link_path`] or pass through another link: one in the index (compared
 /// without case, as macOS and Windows resolve paths), or one in the
@@ -832,9 +835,6 @@ struct UnsafeLink {
 /// delete, or a placeholder file standing in for a link where
 /// `core.symlinks` is off, is judged as git will commit it. A path or
 /// target that is not UTF-8 is an error: it cannot be checked or named.
-/// Runs a git command in the job worktree and returns its stdout.
-type RunRaw<'a> = &'a dyn Fn(&[&str]) -> Result<Vec<u8>, String>;
-
 fn unsafe_symlinks(run: RunRaw<'_>, base: &str, caller: &Path) -> Result<Vec<UnsafeLink>, String> {
     let utf8 = |b: &[u8]| {
         std::str::from_utf8(b)
