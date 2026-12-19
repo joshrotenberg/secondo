@@ -82,6 +82,12 @@ pub struct DelegateInput {
     /// backend starts, added to `[delegate] worktree_copy`.
     #[serde(default)]
     pub worktree_copy: Option<Vec<String>>,
+    /// An earlier delegate job (`j-...`) to continue: its backend session
+    /// is resumed in a worktree that starts from its result, and the new
+    /// work lands on a new branch on top of it. Takes the backend and
+    /// workspace from that job.
+    #[serde(default)]
+    pub continue_from: Option<String>,
     /// Arguments this tool does not have; refused before anything runs.
     #[serde(flatten)]
     #[schemars(skip)]
@@ -111,6 +117,99 @@ fn write_mode(config: &Config, requested: Option<SandboxMode>) -> Result<(Write,
             "a delegate job writes; for a read-only answer call secondo_ask",
         )),
     }
+}
+
+/// Where a continued delegate job starts.
+struct Continuation {
+    job_id: String,
+    backend: BackendKind,
+    session: String,
+    workspace: std::path::PathBuf,
+    /// The commit the new worktree starts from: the earlier job's result.
+    commit: String,
+    /// The earlier job's own start, for `take`.
+    origin_base: String,
+    origin_includes_uncommitted: bool,
+}
+
+fn continuation(
+    sup: &secondo_core::Supervisor,
+    input: &DelegateInput,
+    continue_from: &str,
+) -> Result<Continuation, ErrorInfo> {
+    let invalid = |m: String| ErrorInfo::new(ErrorCode::InvalidArgument, m);
+    let id = continue_from.trim();
+    if !id.starts_with("j-") {
+        return Err(invalid(
+            "`continue_from` on secondo_delegate takes a delegate job ID (j-...)".to_string(),
+        ));
+    }
+    if input.base.is_some() || input.include_uncommitted.is_some() {
+        return Err(invalid(
+            "`base` and `include_uncommitted` do not apply with `continue_from`: the job starts \
+             from the earlier job's result"
+                .to_string(),
+        ));
+    }
+    let resume = crate::context::resolve_continue(sup, id, input.backend, "secondo_delegate")?;
+    let record = sup.record(id)?;
+    if record.info.kind != "delegate" {
+        return Err(invalid(format!(
+            "job {id} is a {} job; `continue_from` here takes a delegate job (for others use \
+             `from_job`)",
+            record.info.kind
+        )));
+    }
+    let result = record
+        .envelope
+        .as_ref()
+        .and_then(|e| e.result.as_ref())
+        .cloned()
+        .unwrap_or_default();
+    let commit = result["commit"]
+        .as_str()
+        .or(result["base"].as_str())
+        .ok_or_else(|| invalid(format!("job {id} left no commit to continue from")))?
+        .to_string();
+    let workspace = resume
+        .workspace
+        .unwrap_or_else(|| std::path::PathBuf::from(&record.info.workspace));
+    if let Some(given) = input.workspace.as_deref() {
+        let same = std::fs::canonicalize(given).ok() == std::fs::canonicalize(&workspace).ok();
+        if !same {
+            return Err(invalid(format!(
+                "job {id} ran in {}; leave `workspace` out to continue it",
+                workspace.display()
+            )));
+        }
+    }
+    Ok(Continuation {
+        job_id: id.to_string(),
+        backend: resume.backend,
+        session: resume.session,
+        workspace,
+        origin_base: result["base"].as_str().unwrap_or(&commit).to_string(),
+        origin_includes_uncommitted: result["includes_uncommitted"].as_bool().unwrap_or(false),
+        commit,
+    })
+}
+
+fn continue_prompt(job_id: &str, task: &str, context: Option<&str>) -> String {
+    let mut p = format!(
+        "This continues secondo job {job_id}. You are in a fresh temporary git worktree at the \
+         same path, holding your earlier changes as committed. Ignored files you made earlier \
+         are not here. Make the change described below. Do not commit, push or create \
+         branches. End with a short summary of what you changed and what you checked.\n\n\
+         ## Task\n\n"
+    );
+    p.push_str(task.trim());
+    p.push('\n');
+    if let Some(c) = context.filter(|c| !c.trim().is_empty()) {
+        p.push_str("\n## Context\n\n");
+        p.push_str(c.trim());
+        p.push('\n');
+    }
+    p
 }
 
 fn prompt(task: &str, context: Option<&str>) -> String {
@@ -169,13 +268,23 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         ));
     }
     let sup = Arc::clone(app.supervisor()?);
-    let workspace = resolve_workspace(input.workspace.as_deref(), &app.default_workspace)?;
+    let cont = match input.continue_from.as_deref() {
+        Some(c) => Some(continuation(&sup, &input, c)?),
+        None => None,
+    };
+    let workspace = match &cont {
+        Some(c) => c.workspace.clone(),
+        None => resolve_workspace(input.workspace.as_deref(), &app.default_workspace)?,
+    };
     let config = app.config(&workspace)?;
     let extra_args = check_extra_args(&config, input.extra_args)?;
     let (write, inherit_sandbox) = write_mode(&config, input.sandbox)?;
     let host = ctx.client_info().map(|i| i.name);
     let (backend, program) = choose_backend(
-        input.backend.or(config.backend(Verb::Delegate)),
+        cont.as_ref()
+            .map(|c| c.backend)
+            .or(input.backend)
+            .or(config.backend(Verb::Delegate)),
         host.as_deref(),
         &app.probe,
     )?;
@@ -199,15 +308,37 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
 
     let id = sup.new_job_id();
     let dir = sup.job_dir(&id)?;
-    let worktree = sup.worktree_dir(&id);
+    // A continued job works at the earlier job's worktree path: Claude Code
+    // finds a session by its working directory.
+    let worktree = match &cont {
+        Some(c) => {
+            let wt = sup.worktree_dir(&c.job_id);
+            if wt.exists() {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(ErrorInfo::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "job {} is already being continued; wait for that job",
+                        c.job_id
+                    ),
+                ));
+            }
+            // Cleanup must not take it for the earlier job's leftover.
+            let _ = std::fs::write(dir.join("worktree"), wt.display().to_string());
+            wt
+        }
+        None => sup.worktree_dir(&id),
+    };
     let start = {
         let (ws, base, d, wt) = (
             workspace.clone(),
-            input.base.clone(),
+            cont.as_ref()
+                .map(|c| c.commit.clone())
+                .or(input.base.clone()),
             dir.clone(),
             worktree.clone(),
         );
-        let include = input.include_uncommitted.unwrap_or(true);
+        let include = cont.is_none() && input.include_uncommitted.unwrap_or(true);
         tokio::task::spawn_blocking(move || {
             let mut start = git::prepare_delegate(&ws, base.as_deref(), include, &d, &wt)?;
             let (copied, warnings) = git::copy_ignored(&start, &copy);
@@ -249,11 +380,18 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         backend,
         program,
         workspace: cwd.unwrap_or_else(|| start.worktree.clone()),
-        prompt: prompt(
-            &input.task,
-            packed.with_context(input.context.as_deref()).as_deref(),
-        ),
-        resume: None,
+        prompt: match &cont {
+            Some(c) => continue_prompt(
+                &c.job_id,
+                &input.task,
+                packed.with_context(input.context.as_deref()).as_deref(),
+            ),
+            None => prompt(
+                &input.task,
+                packed.with_context(input.context.as_deref()).as_deref(),
+            ),
+        },
+        resume: cont.as_ref().map(|c| c.session.clone()),
         warnings: packed
             .warnings
             .into_iter()
@@ -270,7 +408,8 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         codex_home: app.probe.codex_home.clone(),
         cli_version: None,
         structured: None,
-        persist_session: false,
+        // Kept, so `continue_from` can resume it.
+        persist_session: true,
         extra_args,
         inherit_sandbox,
         write,
@@ -284,13 +423,27 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     );
     let branch = format!("secondo/{id}");
     let collect_start = start.clone();
+    let origin = cont.as_ref().map(|c| {
+        (
+            c.job_id.clone(),
+            c.origin_base.clone(),
+            c.origin_includes_uncommitted,
+        )
+    });
     let diff_path = dir.join("diff.patch");
     let job_id = id.clone();
     let after_run = Box::new(move |envelope: &mut Envelope| {
         if let Some(job_dir) = diff_path.parent() {
             record_commands(backend, job_dir, &job_id, envelope);
         }
-        collect(&collect_start, &branch, &job_id, &diff_path, envelope);
+        collect(
+            &collect_start,
+            origin.as_ref(),
+            &branch,
+            &job_id,
+            &diff_path,
+            envelope,
+        );
     }) as secondo_core::AfterRun;
     let (root, wt) = (start.repo_root.clone(), start.worktree.clone());
     let on_finish = Box::new(move || git::remove_worktree(&root, &wt)) as secondo_core::OnFinish;
@@ -374,6 +527,7 @@ fn record_commands(backend: BackendKind, job_dir: &Path, job_id: &str, envelope:
 
 fn collect(
     start: &DelegateStart,
+    origin: Option<&(String, String, bool)>,
     branch: &str,
     job_id: &str,
     diff_path: &Path,
@@ -403,7 +557,17 @@ fn collect(
                         .to_string(),
                 );
             }
-            let take = changes.branch.as_ref().map(|b| take_steps(start, b));
+            // `take` brings in the whole chain, from where the first job
+            // started.
+            let take_from = match origin {
+                Some((_, base, includes)) => DelegateStart {
+                    base: base.clone(),
+                    includes_uncommitted: *includes,
+                    ..start.clone()
+                },
+                None => start.clone(),
+            };
+            let take = changes.branch.as_ref().map(|b| take_steps(&take_from, b));
             json!({
                 "branch": changes.branch,
                 "commit": changes.head,
@@ -414,6 +578,7 @@ fn collect(
                 "diff_bytes": changes.diff_bytes,
                 "diff": changes.branch.as_ref().map(|_| format!("secondo://jobs/{job_id}/diff")),
                 "take": take,
+                "continued_from": origin.map(|(job, _, _)| job),
             })
         }
         Err(e) => {

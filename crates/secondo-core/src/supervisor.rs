@@ -277,9 +277,24 @@ impl Supervisor {
         let grace_ms = i64::try_from(duration_ms(grace)).unwrap_or(i64::MAX);
         let mut report = Cleanup::default();
         let now = now_ms();
+        // Worktrees running jobs use under another job's name (a continued
+        // delegate job works at the earlier job's path).
+        let in_use: Vec<PathBuf> = self
+            .db
+            .list(true, 10_000)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| {
+                std::fs::read_to_string(self.jobs_dir.join(&r.info.id).join("worktree")).ok()
+            })
+            .map(|p| PathBuf::from(p.trim()))
+            .collect();
         if let Ok(entries) = std::fs::read_dir(self.state_dir.join("worktrees")) {
             for entry in entries.flatten() {
                 let path = entry.path();
+                if in_use.contains(&path) {
+                    continue;
+                }
                 let id = entry.file_name().to_string_lossy().into_owned();
                 let record = self.db.get(&id);
                 let stale = match &record {

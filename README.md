@@ -5,7 +5,7 @@ a task, from Claude Code, Codex or any MCP client.
 
 > Status: in development. `secondo serve`, `secondo doctor`, `secondo_backends`,
 > `secondo_config`, `secondo_ask`, `secondo_review`, `secondo_challenge`, `secondo_delegate`
-> and the job tools work; resuming a delegate job (`continue_from`) is still to come. This README
+> and the job tools work. This README
 > describes the v0.1 target and is written first, so the code can be built to
 > it. The tool table says what works today.
 
@@ -250,6 +250,15 @@ When the job ends, secondo commits what is left in the worktree to the branch
 `take`, the commands to bring the change in: `git cherry-pick` or
 `git diff ... | git apply`. A job that changed nothing makes no branch. Work
 from a job that failed or timed out is collected the same way.
+
+To build on a delegate job, pass its ID as `continue_from`. secondo
+resumes that job's backend session in a fresh worktree at the same path
+(Claude Code finds a session by its directory), starting from the earlier
+result. The new work goes on a new branch on top of the earlier one; the
+result names `continued_from`, and its `take` brings in the whole chain.
+The backend and workspace come from the earlier job, and `base` and
+`include_uncommitted` do not apply. Delegate jobs keep their backend
+session for this, so they show up in the CLI's own session list.
 
 The result also lists the shell commands the backend ran: `commands` (the
 first 100, each with `command` cut to 300 characters, `exit_code` and

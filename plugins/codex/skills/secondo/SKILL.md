@@ -32,7 +32,8 @@ Useful arguments on every paid tool:
 - `focus`: what to look at hardest (review and challenge).
 - `context` and `context_paths`: what the other agent needs and cannot see.
 - `from_job`: pass an earlier job's result, for example a review to discuss.
-- `continue_from`: resume the session of an earlier ask or challenge.
+- `continue_from`: resume the session of an earlier ask, challenge or
+  delegate job (a delegate continues on top of its branch).
 - `backend`, `model`, `effort`: passed to the CLI as given.
 
 ## Background jobs
