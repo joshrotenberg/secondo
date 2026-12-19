@@ -253,6 +253,21 @@ fn stop(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// [`git`] with stdout as bytes, for paths that need not be UTF-8.
+fn git_raw(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+    let mut cmd = git_command(dir);
+    cmd.args(args)
+        .envs(envs.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = run_git(cmd, GIT_TIMEOUT)?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
 fn git(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String, String> {
     let mut cmd = git_command(dir);
     cmd.args(args)
@@ -760,24 +775,32 @@ fn remove_nested_git(wt: &Path) -> Vec<String> {
 }
 
 /// The repository paths a symlink at `link` with text `target` passes
-/// through, its destination last, or `None` when it leaves the
-/// repository: an absolute or drive path, `..` above the root, or any
-/// `.git` component (case-insensitive; on macOS and Windows `.GIT` is the
-/// same directory). Lexical only; [`unsafe_symlinks`] checks each path
-/// for a link, since the OS resolves a link before the `..` after it.
+/// through, its destination last, or `None` when the link is refused. The
+/// rule is strict rather than clever, so no spelling of a path can slip by:
+/// refused are absolute or drive targets, backslashes, non-ASCII text, any
+/// `.git` component (also `.GIT`, `.git.` and `git~1`), `..` after a named
+/// component (the OS resolves a link before the `..` that follows it), and
+/// `..` above the repository root.
 fn link_path(link: &str, target: &str) -> Option<Vec<String>> {
-    let target = target.replace('\\', "/");
     let bytes = target.as_bytes();
-    if target.starts_with('/') || (bytes.len() > 1 && bytes[1] == b':') {
+    if !target.is_ascii()
+        || target.starts_with('/')
+        || target.contains('\\')
+        || (bytes.len() > 1 && bytes[1] == b':')
+    {
         return None;
     }
     let mut parts: Vec<String> = link.split('/').map(str::to_string).collect();
     parts.pop();
     let mut visited = Vec::new();
+    let mut named = false;
     for part in target.split('/') {
         match part {
             "" | "." => {}
             ".." => {
+                if named {
+                    return None;
+                }
                 parts.pop()?;
             }
             name => {
@@ -785,6 +808,7 @@ fn link_path(link: &str, target: &str) -> Option<Vec<String>> {
                 if trimmed.eq_ignore_ascii_case(".git") || trimmed.eq_ignore_ascii_case("git~1") {
                     return None;
                 }
+                named = true;
                 parts.push(name.to_string());
                 visited.push(parts.join("/"));
             }
@@ -793,44 +817,67 @@ fn link_path(link: &str, target: &str) -> Option<Vec<String>> {
     Some(visited)
 }
 
-/// Staged symlinks that are new or changed since `base` and point outside
-/// the repository, directly or through another symlink in the index (a
-/// chain such as `p -> .` and `q -> p/p/../..`, or a new link through a
-/// tracked outside link). Read from the index, not the filesystem, so a
-/// link the run made hard to delete, or a placeholder file standing in for
-/// a link where `core.symlinks` is off, is judged as git will commit it.
+/// A staged symlink [`collect_delegate`] leaves out of the result.
+struct UnsafeLink {
+    path: String,
+    /// The base commit has an entry at `path`, restored instead of removed.
+    in_base: bool,
+}
+
+/// Staged symlinks that are new or changed since `base` and are refused by
+/// [`link_path`] or pass through another link: one in the index (compared
+/// without case, as macOS and Windows resolve paths), or one in the
+/// caller's tree at `caller`, which holds ignored links the run never saw.
+/// Read from the index, not the filesystem, so a link the run made hard to
+/// delete, or a placeholder file standing in for a link where
+/// `core.symlinks` is off, is judged as git will commit it. A path or
+/// target that is not UTF-8 is an error: it cannot be checked or named.
 fn unsafe_symlinks(
-    run: &dyn Fn(&[&str]) -> Result<String, String>,
+    run: &dyn Fn(&[&str]) -> Result<Vec<u8>, String>,
     base: &str,
-) -> Result<Vec<String>, String> {
+    caller: &Path,
+) -> Result<Vec<UnsafeLink>, String> {
+    let utf8 = |b: &[u8]| {
+        std::str::from_utf8(b)
+            .map(str::to_string)
+            .map_err(|_| "a staged symlink has a name or target that is not UTF-8".to_string())
+    };
     let raw = run(&["diff", "--cached", "--raw", "-z", "--no-renames", base])?;
-    let mut fields = raw.split('\0');
-    let mut links = Vec::new();
+    let mut fields = raw.split(|b| *b == 0);
+    let mut candidates = Vec::new();
     while let Some(meta) = fields.next() {
         let Some(path) = fields.next() else { break };
+        let meta = String::from_utf8_lossy(meta);
         let cols: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
         if cols.len() >= 5 && cols[1] == "120000" && !cols[4].starts_with('D') {
-            links.push((path.to_string(), cols[3].to_string()));
+            candidates.push((utf8(path)?, cols[3].to_string(), cols[0] != "000000"));
         }
     }
-    let is_link = |path: &str| -> bool {
-        run(&["ls-files", "-s", "-z", "--", &format!(":(literal){path}")])
-            .map(|out| {
-                out.split('\0')
-                    .any(|e| e.starts_with("120000 ") && e.ends_with(&format!("\t{path}")))
-            })
-            .unwrap_or(true)
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut index_links = std::collections::HashSet::new();
+    for entry in run(&["ls-files", "-s", "-z"])?.split(|b| *b == 0) {
+        if entry.starts_with(b"120000 ")
+            && let Some(tab) = entry.iter().position(|b| *b == b'\t')
+        {
+            index_links.insert(String::from_utf8_lossy(&entry[tab + 1..]).to_lowercase());
+        }
+    }
+    let through_link = |p: &str| {
+        index_links.contains(&p.to_lowercase())
+            || std::fs::symlink_metadata(caller.join(p)).is_ok_and(|m| m.file_type().is_symlink())
     };
     let mut flagged = Vec::new();
-    for (path, blob) in links {
-        let target = run(&["cat-file", "blob", &blob])?;
-        let safe =
-            link_path(&path, &target).is_some_and(|visited| visited.iter().all(|p| !is_link(p)));
+    for (path, blob, in_base) in candidates {
+        let target = utf8(&run(&["cat-file", "blob", &blob])?)?;
+        let safe = link_path(&path, &target)
+            .is_some_and(|visited| visited.iter().all(|p| !through_link(p)));
         if !safe {
-            flagged.push(path);
+            flagged.push(UnsafeLink { path, in_base });
         }
     }
-    flagged.sort();
+    flagged.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(flagged)
 }
 
@@ -869,16 +916,49 @@ pub fn collect_delegate(
     let fail = |what: &str, e: String| internal(format!("{what}: {e}"));
     let removed_git_entries = remove_nested_git(wt);
     run_wt(&["add", "-A"], &[]).map_err(|e| fail("git add failed", e))?;
-    // Unstage links into the caller's .git, home directory and so on, so
-    // taking the result cannot create them. Fails closed: an error stops
-    // the collection.
-    let removed_symlinks = unsafe_symlinks(&|args| run_wt(args, &[]), &start.base)
-        .map_err(|e| fail("could not check the symlinks", e))?;
-    for path in &removed_symlinks {
-        run_wt(&["rm", "--cached", "-q", "--", path], &[])
-            .map_err(|e| fail("could not drop a symlink", e))?;
-        let _ = std::fs::remove_file(wt.join(path));
+    // Leave out links into the caller's .git, home directory and so on, so
+    // taking the result cannot create them: a new one is unstaged, a
+    // changed tracked entry goes back to its base version. Fails closed: an
+    // error, or a link still staged afterwards, stops the collection.
+    let run_raw = |args: &[&str]| -> Result<Vec<u8>, String> {
+        let envs = in_wt(&[]);
+        let envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        git_raw(wt, args, &envs)
+    };
+    let check = || {
+        unsafe_symlinks(&run_raw, &start.base, root)
+            .map_err(|e| fail("could not check the symlinks", e))
+    };
+    let unsafe_links = check()?;
+    for link in &unsafe_links {
+        let args: Vec<&str> = if link.in_base {
+            vec![
+                "--literal-pathspecs",
+                "reset",
+                "-q",
+                &start.base,
+                "--",
+                &link.path,
+            ]
+        } else {
+            vec![
+                "--literal-pathspecs",
+                "rm",
+                "--cached",
+                "-q",
+                "--",
+                &link.path,
+            ]
+        };
+        run_wt(&args, &[]).map_err(|e| fail("could not leave out a symlink", e))?;
     }
+    if !unsafe_links.is_empty() && !check()?.is_empty() {
+        return Err(fail(
+            "could not leave out a symlink",
+            "it was still staged".to_string(),
+        ));
+    }
+    let removed_symlinks: Vec<String> = unsafe_links.into_iter().map(|l| l.path).collect();
     let staged = run_wt(&["diff", "--cached", "--name-only"], &[])
         .map_err(|e| fail("git diff --cached failed", e))?;
     if !staged.trim().is_empty() {
@@ -1174,15 +1254,21 @@ mod tests {
     fn collect_removes_new_symlinks_that_point_outside() {
         use std::os::unix::fs::symlink;
         let repo = repo();
-        // The base already tracks one outside link; it stays.
+        // The base tracks an outside link and an inside one.
         symlink("/usr", repo.path().join("kept")).unwrap();
-        run(repo.path(), &["add", "kept"]);
-        run(repo.path(), &["commit", "-q", "-m", "link"]);
+        symlink("a.txt", repo.path().join("tracked")).unwrap();
+        run(repo.path(), &["add", "kept", "tracked"]);
+        run(repo.path(), &["commit", "-q", "-m", "links"]);
+        // An ignored link in the caller's tree that the run never sees.
+        std::fs::write(repo.path().join(".git/info/exclude"), ".venv\n").unwrap();
+        symlink("/usr", repo.path().join(".venv")).unwrap();
         let (_s, job, wt) = scratch();
         let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
         std::fs::create_dir_all(wt.join("sub")).unwrap();
         std::fs::create_dir_all(wt.join("venv")).unwrap();
         std::fs::write(wt.join(".gitignore"), "venv/\n").unwrap();
+        std::fs::write(wt.join("foo"), "decoy\n").unwrap();
+        std::fs::remove_file(wt.join("tracked")).unwrap();
         for (target, link) in [
             ("/etc", "abs"),
             ("../../outside", "rel"),
@@ -1191,8 +1277,14 @@ mod tests {
             ("../.GIT", "sub/gitcase"),
             (".", "p"),
             ("p/p/p/../../..", "chain"),
+            ("P/..", "case_chain"),
+            ("d\\e/..", "backslash"),
             ("kept/bin", "through_kept"),
+            ("KEPT/bin", "through_kept_case"),
             ("kept", "to_kept"),
+            (".venv/bin", "through_caller"),
+            ("/etc", ":(icase)FOO"),
+            ("/etc", "tracked"),
             ("a.txt", "inside"),
             ("../a.txt", "sub/parent"),
             ("/usr", "venv/python"),
@@ -1211,20 +1303,27 @@ mod tests {
         assert_eq!(
             changes.removed_symlinks,
             vec![
+                ":(icase)FOO",
                 "abs",
+                "backslash",
+                "case_chain",
                 "chain",
                 "gitlink",
                 "locked/evil",
                 "rel",
                 "sub/gitcase",
                 "sub/up",
+                "through_caller",
                 "through_kept",
-                "to_kept"
+                "through_kept_case",
+                "to_kept",
+                "tracked",
             ]
         );
+        // The decoy and the tracked link's base version are kept.
         assert_eq!(
             changes.changed_files,
-            vec![".gitignore", "inside", "p", "sub/parent"]
+            vec![".gitignore", "foo", "inside", "p", "sub/parent"]
         );
     }
 
