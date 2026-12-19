@@ -1523,13 +1523,14 @@ fn write_modes_open_exactly_the_sandbox_asked_for() {
     } else {
         assert!(!args.contains("Bash"), "{args}");
     }
-    // Protected paths become sandbox write denials.
+    // Protected paths become sandbox write denials (where there is a
+    // sandbox; on Windows Bash is not allowed and no settings are passed).
     let mut protected = req(BackendKind::Claude, Write::Workspace, None);
     protected.protect = vec![PathBuf::from("/repo/.git/refs")];
     let args = ask_job(protected).spec.args;
-    let settings = &args[args.iter().position(|a| a == "--settings").unwrap() + 1];
-    let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
     if CLAUDE_SANDBOX_AVAILABLE {
+        let settings = &args[args.iter().position(|a| a == "--settings").unwrap() + 1];
+        let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
         assert_eq!(
             settings["sandbox"]["filesystem"]["denyWrite"],
             serde_json::json!(["/repo/.git/refs"]),
