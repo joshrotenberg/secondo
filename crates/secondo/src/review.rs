@@ -19,8 +19,8 @@ use tower_mcp::extract::Context;
 use crate::config::{Config, Verb};
 use crate::serve::{
     App, DEFAULT_TIMEOUT_SECONDS, SandboxMode, Unknown, check_extra_args, check_sandbox,
-    choose_backend, progress_reporter, refuse_inside_job, refuse_unknown, resolve_workspace,
-    wait_duration,
+    choose_backend, progress_reporter, refuse_inside_job, refuse_unknown, refuse_unknown_names,
+    resolve_workspace, unknown_names, wait_duration,
 };
 
 /// Arguments of `secondo_review`.
@@ -160,10 +160,14 @@ pub struct SubjectInput {
 
 /// Arguments of `secondo_challenge`.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(extend("additionalProperties" = false))]
+#[schemars(extend("additionalProperties" = false, "required" = ["subject"]))]
 pub struct ChallengeInput {
     /// What to argue against.
-    pub subject: SubjectInput,
+    // Optional to serde so a missing subject reaches the hint in
+    // start_challenge; the container attribute keeps it required in the
+    // schema.
+    #[serde(default)]
+    pub subject: Option<SubjectInput>,
     /// What to press on hardest.
     #[serde(default)]
     pub focus: Option<String>,
@@ -541,19 +545,24 @@ async fn start_challenge(
     ctx: &Context,
     mut input: ChallengeInput,
 ) -> Result<Envelope, ErrorInfo> {
+    const INSIDE: &str = "; `text`, `paths`, `target`, `base` and `commit` go inside `subject`";
     let misplaced = ["text", "paths", "target", "base", "commit"]
         .iter()
         .any(|k| input.common.unknown.contains_key(*k));
-    let hint = if misplaced {
-        "; `text`, `paths`, `target`, `base` and `commit` go inside `subject`"
-    } else {
-        ""
+    let hint = if misplaced { INSIDE } else { "" };
+    let mut names = unknown_names(&input.common.unknown, "");
+    if let Some(subject) = &input.subject {
+        names.extend(unknown_names(&subject.unknown, "subject."));
+    }
+    refuse_unknown_names(names, hint)?;
+    let Some(subject) = input.subject.take() else {
+        return Err(ErrorInfo::new(
+            ErrorCode::InvalidArgument,
+            "`subject` is required: give `text`, `paths` or `target` inside it",
+        ));
     };
-    refuse_unknown(&input.common.unknown, "", hint)?;
-    refuse_unknown(&input.subject.unknown, "subject.", "")?;
     refuse_inside_job(app)?;
     let sup = Arc::clone(app.supervisor()?);
-    let subject = input.subject;
     let resume = match input
         .common
         .continue_from
