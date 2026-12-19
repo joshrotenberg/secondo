@@ -1302,3 +1302,65 @@ async fn findings_citing_lines_past_the_file_lose_their_lines() {
     assert!(stdin.contains("never lines of the diff file"));
     server.close().await;
 }
+
+#[tokio::test]
+async fn sandbox_inherit_only_in_a_snapshot_and_no_write_sandboxes() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n{CODEX_REVIEW}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+
+    let (envelope, is_error, _) = server
+        .call("secondo_review", json!({"sandbox": "inherit"}))
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["resolved"]["sandbox"], "inherit");
+    let args = server.file("secondo-fake-codex.args").unwrap();
+    assert!(!args.contains("read-only"), "{args}");
+
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "sandbox": "inherit"}),
+        )
+        .await;
+    assert!(is_error);
+    assert_eq!(envelope["error"]["code"], "invalid_argument");
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("temporary snapshot")
+    );
+
+    let (envelope, _, _) = server
+        .call(
+            "secondo_challenge",
+            json!({"subject": {"text": "t"}, "sandbox": "inherit"}),
+        )
+        .await;
+    assert_eq!(envelope["error"]["code"], "invalid_argument");
+
+    for (sandbox, words) in [
+        ("workspace_write", "secondo_delegate"),
+        ("full", "allow_full_access"),
+    ] {
+        let (envelope, _, _) = server
+            .call("secondo_review", json!({"sandbox": sandbox}))
+            .await;
+        assert_eq!(envelope["error"]["code"], "invalid_argument", "{sandbox}");
+        let message = envelope["error"]["message"].as_str().unwrap();
+        assert!(message.contains(words), "{message}");
+    }
+    assert_eq!(
+        worktrees_left(dir.path()),
+        0,
+        "refused reviews leave no worktree"
+    );
+
+    let (envelope, _, _) = server
+        .call("secondo_ask", json!({"question": "q", "backend": "claude"}))
+        .await;
+    assert_eq!(envelope["job"]["resolved"]["sandbox"], "read_only");
+    server.close().await;
+}

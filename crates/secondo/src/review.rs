@@ -18,8 +18,8 @@ use tower_mcp::extract::Context;
 
 use crate::config::{Config, Verb};
 use crate::serve::{
-    App, DEFAULT_TIMEOUT_SECONDS, check_extra_args, choose_backend, progress_reporter,
-    refuse_inside_job, resolve_workspace, wait_duration,
+    App, DEFAULT_TIMEOUT_SECONDS, SandboxMode, check_extra_args, check_sandbox, choose_backend,
+    progress_reporter, refuse_inside_job, resolve_workspace, wait_duration,
 };
 
 /// Arguments of `secondo_review`.
@@ -100,6 +100,11 @@ pub struct Common {
     /// config sets `allow_extra_args = true`.
     #[serde(default)]
     pub extra_args: Option<Vec<String>>,
+    /// `read_only` (default) or `inherit`, which leaves the sandbox to the
+    /// CLI's own config. `inherit` is accepted only where the backend runs
+    /// in a temporary snapshot (review, challenge of git changes).
+    #[serde(default)]
+    pub sandbox: Option<SandboxMode>,
 }
 
 impl Common {
@@ -261,6 +266,8 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
         persist_session,
         resume,
     } = run;
+    let inherit_sandbox =
+        check_sandbox(&app.config(&workspace)?, common.sandbox, cleanup.is_some())?;
     let on_finish = cleanup.map(|(root, wt)| {
         Box::new(move || git::remove_worktree(&root, &wt)) as secondo_core::OnFinish
     });
@@ -277,6 +284,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
             extra,
             warnings,
             extra_args: common.extra_args.clone().unwrap_or_default(),
+            inherit_sandbox,
         })
     } else {
         ask_job(AskRequest {
@@ -301,6 +309,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
             resume,
             warnings,
             extra_args: common.extra_args.clone().unwrap_or_default(),
+            inherit_sandbox,
         })
     };
     let timeout = Duration::from_secs(
