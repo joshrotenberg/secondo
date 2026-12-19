@@ -168,10 +168,13 @@ pub fn more_line(n: usize) -> String {
 /// when there is nothing to say. The text is cut to fit
 /// [`MAX_OUTPUT_BYTES`].
 /// What the stop gate asks the agent to do.
-pub const STOP_REVIEW_REASON: &str = "secondo stop review is on and this turn left uncommitted \
-changes. Before ending the turn, call the secondo_review tool (target working_tree) and wait for \
-its result. Fix each finding that holds up, and say briefly why you leave any you do not fix. \
-This happens at most once per stop.";
+pub const STOP_REVIEW_REASON: &str = "secondo stop review: this turn left uncommitted changes. \
+Call secondo_review (target working_tree) and wait for it, then fix the findings that hold up \
+and say why you leave any others.";
+
+/// The line note mode adds to the next prompt's context.
+pub const STOP_REVIEW_NOTE: &str = "secondo: the last turn left uncommitted changes that were not \
+reviewed. Consider calling secondo_review (target working_tree) before going on.";
 
 /// Claude Code's block-stop response.
 pub fn stop_block(reason: &str) -> String {

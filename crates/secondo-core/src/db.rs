@@ -50,18 +50,20 @@ CREATE TABLE IF NOT EXISTS stop_gates (
     session_id TEXT NOT NULL,
     at INTEGER NOT NULL,
     tree TEXT NOT NULL DEFAULT '',
+    note_pending INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (host, session_id)
 );
 ";
 
 /// Columns added after the first release, as (table, column, type).
-const ADDED_COLUMNS: [(&str, &str, &str); 6] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 7] = [
     ("servers", "host_pid", "INTEGER"),
     ("jobs", "announced_at", "INTEGER"),
     ("jobs", "pid_started", "TEXT"),
     ("stop_gates", "tree", "TEXT NOT NULL DEFAULT ''"),
     ("servers", "host_started", "TEXT"),
     ("servers", "stopped_at", "INTEGER"),
+    ("stop_gates", "note_pending", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// How long the record of a server that shut down cleanly is kept, so its
@@ -471,6 +473,32 @@ impl Db {
                      SET at = excluded.at, tree = excluded.tree
                      WHERE stop_gates.at <= ?3 - ?4 AND stop_gates.tree <> excluded.tree",
                     params![host, session_id, now, interval_ms, tree],
+                )
+                .map_err(err)?;
+            Ok(changed == 1)
+        })
+    }
+
+    /// Leave a review suggestion for the session's next prompt (note mode).
+    pub fn set_stop_note(&self, host: &str, session_id: &str) -> DbResult<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE stop_gates SET note_pending = 1 WHERE host = ?1 AND session_id = ?2",
+                params![host, session_id],
+            )
+            .map(|_| ())
+            .map_err(err)
+        })
+    }
+
+    /// Take the session's pending review suggestion: true once per note.
+    pub fn take_stop_note(&self, host: &str, session_id: &str) -> DbResult<bool> {
+        self.with(|c| {
+            let changed = c
+                .execute(
+                    "UPDATE stop_gates SET note_pending = 0
+                     WHERE host = ?1 AND session_id = ?2 AND note_pending = 1",
+                    params![host, session_id],
                 )
                 .map_err(err)?;
             Ok(changed == 1)

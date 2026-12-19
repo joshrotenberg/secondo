@@ -245,8 +245,11 @@ config with `[hooks] session = false` or `inbox = false`.
   that is already the result of a block (`stop_hook_active`), skips the stop
   while a secondo review for that host is running, fires at most once per
   `stop_review_interval_seconds` (default 600) per session, and does not fire
-  again for the same uncommitted changes. The Codex plugin
-  does not register it until Codex's block-stop output is verified.
+  again for the same uncommitted changes. With `stop_review = "note"` the
+  stop is not blocked: the next prompt in that session gets one line
+  suggesting `secondo_review`, under the same rules, even with the inbox
+  hook off. The Codex plugin does not register it until Codex's block-stop
+  output is verified.
 
 ## Configuration
 
@@ -284,7 +287,7 @@ allow_full_access = false   # accept full access for delegate
 [hooks]                     # session and inbox: either file
 session = true
 inbox = true
-stop_review = false         # user file only: the stop review gate (Claude Code)
+stop_review = false         # user file only: the stop review gate (Claude Code): true, "note" or false
 stop_review_interval_seconds = 600  # user file only
 ```
 

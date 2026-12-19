@@ -66,10 +66,17 @@ pub fn render_setup(
     out.push_str(&state);
     let mut plugins = render_claude(paths.claude_dir.as_deref(), workspace);
     if let Ok(c) = crate::config::load(user_config, Some(workspace)) {
-        let gate = if c.stop_review() {
-            format!("on, at most every {} s", c.stop_review_interval_seconds())
-        } else {
-            "off (`[hooks] stop_review = true` turns it on)".to_string()
+        let every = c.stop_review_interval_seconds();
+        let gate = match c.stop_review() {
+            crate::config::StopReview::Block => {
+                format!("on, blocks the stop, at most every {every} s")
+            }
+            crate::config::StopReview::Note => {
+                format!("on, suggests a review on the next prompt, at most every {every} s")
+            }
+            crate::config::StopReview::Off => {
+                "off (`[hooks] stop_review = true`, or `\"note\"`, turns it on)".to_string()
+            }
         };
         plugins.push_str(&format!("  stop review gate: {gate}\n"));
     }

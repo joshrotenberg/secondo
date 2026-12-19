@@ -8,11 +8,12 @@ use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::config::StopReview;
 use secondo_core::db::{Db, HostProcess, SessionRecord};
 use secondo_core::{default_state_dir, parent_pid, quick_start_time};
 use secondo_hooks::{
-    Event, Host, Kind, MAX_LINES, STOP_REVIEW_REASON, finished_line, more_line, output,
-    running_line, stop_block,
+    Event, Host, Kind, MAX_LINES, STOP_REVIEW_NOTE, STOP_REVIEW_REASON, finished_line, more_line,
+    output, running_line, stop_block,
 };
 
 /// The most event JSON read from stdin.
@@ -69,13 +70,17 @@ fn handle(host: Host) -> Option<String> {
         .or_else(|_| crate::config::load(user.as_deref(), None))
         .unwrap_or_default();
     let (session_on, inbox_on) = (config.session_hook(), config.inbox_hook());
+    let stop_mode = config.stop_review();
+    // Note mode delivers through UserPromptSubmit even with the inbox off.
+    let noting = stop_mode == StopReview::Note && host == Host::Claude;
     let wanted = match kind {
         Kind::SessionStart => session_on || inbox_on,
         Kind::SessionEnd => session_on,
-        Kind::Inbox => inbox_on,
-        // Codex's block-stop output is unverified, so the gate is Claude only.
+        Kind::Inbox => inbox_on || noting,
+        // Codex's block-stop output is unverified, and its plugin registers
+        // no Stop hook, so the gate is Claude only.
         Kind::Stop => {
-            config.stop_review()
+            stop_mode != StopReview::Off
                 && host == Host::Claude
                 && event.stop_hook_active != Some(true)
                 && event.session_id.is_some()
@@ -130,7 +135,14 @@ fn handle(host: Host) -> Option<String> {
             }
         }
         Kind::Inbox => {
-            if let Some(pid) = host_process {
+            if noting
+                && event.hook_event_name == "UserPromptSubmit"
+                && let Some(id) = &event.session_id
+                && db.take_stop_note(host.as_str(), id).unwrap_or(false)
+            {
+                lines.push(STOP_REVIEW_NOTE.to_string());
+            }
+            if inbox_on && let Some(pid) = host_process {
                 announce(&db, pid, now, &mut lines);
             }
         }
@@ -154,6 +166,10 @@ fn handle(host: Host) -> Option<String> {
                 .take_stop_gate(host.as_str(), session_id, now, interval_ms, &tree)
                 .ok()?
             {
+                if stop_mode == StopReview::Note {
+                    let _ = db.set_stop_note(host.as_str(), session_id);
+                    return None;
+                }
                 return Some(stop_block(STOP_REVIEW_REASON));
             }
             return None;
