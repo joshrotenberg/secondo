@@ -419,7 +419,7 @@ fn snapshot_commit(
     };
     let tmp_index = scratch.join("snapshot.index");
     if index.is_file() {
-        std::fs::copy(&index, &tmp_index).map_err(|e| format!("could not copy the index: {e}"))?;
+        copy_index(&index, &tmp_index).map_err(|e| format!("could not copy the index: {e}"))?;
     }
     let tmp = tmp_index.display().to_string();
     let env = [("GIT_INDEX_FILE", tmp.as_str())];
@@ -434,6 +434,21 @@ fn snapshot_commit(
     let commit = git_line(root, &args, &SNAPSHOT_IDENTITY)?;
     let _ = std::fs::remove_file(&tmp_index);
     Ok(commit)
+}
+
+/// Copy an index file with its modification time. git trusts an entry
+/// whose stat matches only when it is older than the index file itself;
+/// a copy with a new time would make a same-size edit from the second of
+/// the last index write look clean, and leave it out of the snapshot.
+/// The time and bytes come from one open file, so an index git replaces
+/// meanwhile cannot pair old entries with a newer time; the copy is a new
+/// file, writable whatever the original's mode.
+fn copy_index(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut src = std::fs::File::open(from)?;
+    let modified = src.metadata()?.modified()?;
+    let mut dst = std::fs::File::create(to)?;
+    std::io::copy(&mut src, &mut dst)?;
+    dst.set_modified(modified)
 }
 
 /// Prepare a target: snapshot, diff file and coverage, and a detached
@@ -2661,6 +2676,24 @@ mod tests {
         std::fs::create_dir_all(&job).unwrap();
         let wt = dir.path().join("worktrees").join("j-1");
         (dir, job, wt)
+    }
+
+    #[test]
+    fn a_copied_index_keeps_the_original_modification_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("index");
+        std::fs::write(&from, "index").unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&from)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let to = dir.path().join("copy");
+        super::copy_index(&from, &to).unwrap();
+        assert_eq!(std::fs::metadata(&to).unwrap().modified().unwrap(), old);
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "index");
     }
 
     #[test]
