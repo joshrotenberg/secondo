@@ -1975,6 +1975,7 @@ async fn an_empty_continue_from_is_refused() {
     server.close().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn delegate_refuses_a_claude_code_too_old_to_require_its_sandbox() {
     let dir = tempfile::tempdir().unwrap();
@@ -2009,5 +2010,38 @@ async fn delegate_refuses_a_claude_code_too_old_to_require_its_sandbox() {
         .unwrap();
     assert_eq!(claude["version_status"], "too_old", "{claude}");
     assert_eq!(claude["next_step"], "claude update", "{claude}");
+    server.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delegate_checks_the_claude_code_version_before_starting() {
+    // At the minimum or later, the job starts.
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "t", "backend": "claude", "workspace": work}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["backend"], "claude", "{envelope}");
+    server.close().await;
+
+    // A version that cannot be read is refused too.
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let claude = format!("#version Claude Code\n{CLAUDE_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude, &codex_script(), &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "t", "backend": "claude", "workspace": work}),
+        )
+        .await;
+    assert!(is_error, "{envelope}");
+    assert_eq!(envelope["error"]["code"], "setup_error", "{envelope}");
     server.close().await;
 }

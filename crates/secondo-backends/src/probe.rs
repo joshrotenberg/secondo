@@ -64,6 +64,15 @@ impl BackendKind {
         }
     }
 
+    /// Whether secondo relies on this backend's own sandbox for delegate
+    /// work on this platform, and so needs `minimum_version`.
+    pub fn sandbox_needs_minimum(self) -> bool {
+        match self {
+            BackendKind::Claude => crate::ask::CLAUDE_SANDBOX_AVAILABLE,
+            BackendKind::Codex => false,
+        }
+    }
+
     /// What the user runs to update the CLI.
     pub fn update_hint(self) -> &'static str {
         match self {
@@ -176,6 +185,20 @@ pub struct Probe {
 }
 
 impl Probe {
+    /// Installed, but `secondo_delegate` will refuse sandboxed work on it
+    /// here: its version is below the minimum, or could not be read or
+    /// compared.
+    pub fn blocks_sandboxed_delegate(&self) -> bool {
+        self.installed
+            && self.backend.minimum_version().is_some()
+            && self.backend.sandbox_needs_minimum()
+            && self
+                .version
+                .as_deref()
+                .and_then(|v| self.backend.below_minimum(v))
+                != Some(false)
+    }
+
     /// Installed and signed in or configured with an API key.
     pub fn is_usable(&self) -> bool {
         self.installed && matches!(self.auth.state, AuthState::SignedIn | AuthState::Configured)
@@ -356,6 +379,13 @@ pub async fn probe(kind: BackendKind, config: &ProbeConfig) -> Probe {
                 probe.problems.push(problem);
                 probe.next_step = Some(kind.update_hint().to_string());
                 VersionStatus::TooOld
+            } else if kind.minimum_version().is_some() && kind.below_minimum(&version).is_none() {
+                probe.problems.push(format!(
+                    "could not compare {} version {version:?} with the minimum {}",
+                    kind.program(),
+                    kind.minimum_version().map(|(m, _)| m).unwrap_or_default()
+                ));
+                VersionStatus::Unknown
             } else if version == kind.tested_version() {
                 VersionStatus::Tested
             } else {

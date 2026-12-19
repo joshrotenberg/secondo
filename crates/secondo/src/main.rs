@@ -169,9 +169,7 @@ async fn real_main(command: Cmd) -> ExitCode {
                 config::user_path().as_deref(),
             );
             print!("{report}");
-            let too_old = probes
-                .iter()
-                .any(|p| p.version_status == secondo_backends::VersionStatus::TooOld);
+            let too_old = probes.iter().any(|p| p.blocks_sandboxed_delegate());
             if probes.iter().any(|p| p.installed) && setup_ok && !too_old {
                 ExitCode::SUCCESS
             } else {

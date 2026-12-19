@@ -44,7 +44,7 @@ impl Write {
 }
 
 /// Whether Claude Code's Bash sandbox exists on this platform.
-const CLAUDE_SANDBOX_AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "linux"));
+pub const CLAUDE_SANDBOX_AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 /// Claude Code settings for a workspace-write run: Bash runs only inside the
 /// sandbox, which allows writes in the working directory and temp only,

@@ -58,8 +58,9 @@ If the releases page lists no release yet, use the source install.
 `secondo doctor` reports which backend CLIs are installed, their versions and
 whether they are signed in. It runs only each CLI's `--version` and status
 command, never a model. It exits 1 when no backend is installed, when a
-backend is older than secondo's minimum (Claude Code 2.1.83, the first
-release that refuses to run Bash when its sandbox cannot start), or when a
+backend is older than secondo's minimum (Claude Code 2.1.83 on macOS and
+Linux, the first release that refuses to run Bash when its sandbox cannot
+start) or its version cannot be read, or when a
 setup check prints a `problem:` line (config files, state directory, host
 plugins). `secondo_delegate` refuses sandboxed work on a Claude Code below
 the minimum:

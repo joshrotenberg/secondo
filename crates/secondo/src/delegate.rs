@@ -130,7 +130,7 @@ fn prompt(task: &str, context: Option<&str>) -> String {
 /// `failIfUnavailable` and runs Bash unsandboxed where the sandbox cannot
 /// start.
 async fn check_sandbox_version(backend: BackendKind, program: &Path) -> Result<(), ErrorInfo> {
-    if backend.minimum_version().is_none() {
+    if backend.minimum_version().is_none() || !backend.sandbox_needs_minimum() {
         return Ok(());
     }
     let version = secondo_backends::read_version(backend, program)
