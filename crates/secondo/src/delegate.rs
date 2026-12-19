@@ -183,11 +183,25 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         Write::Workspace => secondo_core::git::protected_git_paths(&start.worktree),
         _ => Vec::new(),
     };
+    // Run the backend in the worktree's copy of the workspace directory, so
+    // a task given from a package of a monorepo runs there; writes stay
+    // allowed in the whole worktree.
+    let cwd = std::fs::canonicalize(&workspace)
+        .ok()
+        .and_then(|ws| {
+            let root = std::fs::canonicalize(&start.repo_root).ok()?;
+            ws.strip_prefix(root).ok().map(Path::to_path_buf)
+        })
+        .filter(|rel| !rel.as_os_str().is_empty())
+        .map(|rel| start.worktree.join(rel))
+        .filter(|dir| dir.is_dir());
+    let write_root = cwd.as_ref().map(|_| start.worktree.clone());
     let job = ask_job(AskRequest {
         protect,
+        write_root,
         backend,
         program,
-        workspace: start.worktree.clone(),
+        workspace: cwd.unwrap_or_else(|| start.worktree.clone()),
         prompt: prompt(
             &input.task,
             packed.with_context(input.context.as_deref()).as_deref(),
@@ -225,7 +239,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         id: Some(id.clone()),
         kind: "delegate".to_string(),
         backend: backend.program().to_string(),
-        workspace,
+        workspace: std::fs::canonicalize(&workspace).unwrap_or(workspace),
         resolved: job.resolved,
         spec: job.spec,
         timeout,

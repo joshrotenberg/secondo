@@ -185,7 +185,9 @@ worktree under the state directory. The worktree starts at `HEAD` plus your
 uncommitted changes and untracked files (`include_uncommitted`, on by
 default), or at `base`. Your working tree, index and branch are not touched.
 
-Writes are limited to the worktree. Codex runs with `workspace-write`.
+Writes are limited to the worktree. When `workspace` is a subdirectory of
+the repository, the agent runs in the worktree's copy of it and may still
+write anywhere in the worktree. Codex runs with `workspace-write`.
 Claude Code runs with `acceptEdits` and file edits allowed only under the
 worktree (`Edit(./**)`), and Bash runs inside Claude Code's
 sandbox with unsandboxed commands off and no write access to your
