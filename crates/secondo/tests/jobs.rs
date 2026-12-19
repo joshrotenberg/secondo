@@ -214,23 +214,11 @@ fn alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+/// On Windows, `start_time` opens the process and checks it has not
+/// exited.
 #[cfg(windows)]
 fn alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    // SAFETY: plain Win32 calls on a handle this function opens and closes.
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return false;
-        }
-        let mut code = 0u32;
-        let ok = GetExitCodeProcess(handle, &mut code) != 0;
-        CloseHandle(handle);
-        ok && code == STILL_ACTIVE as u32
-    }
+    secondo_core::start_time(pid).is_some()
 }
 
 /// Wait up to five seconds for a process to exit.
@@ -2269,7 +2257,7 @@ async fn a_timeout_kills_the_whole_process_tree() {
     let (envelope, _, _) = server
         .call(
             "secondo_ask",
-            json!({"question": "q", "backend": "claude", "wait_seconds": 0, "timeout_seconds": 1}),
+            json!({"question": "q", "backend": "claude", "wait_seconds": 0, "timeout_seconds": 5}),
         )
         .await;
     let id = envelope["job"]["id"].as_str().unwrap().to_string();

@@ -31,6 +31,3 @@ tower-mcp.workspace = true
 [dev-dependencies]
 tower-mcp = { workspace = true, features = ["testing"] }
 tempfile = "3"
-
-[target.'cfg(windows)'.dev-dependencies]
-windows-sys.workspace = true

@@ -853,27 +853,31 @@ const SESSION_NOT_FOUND: [&str; 2] = [
     "no rollout found for thread id",
 ];
 
-/// What each CLI prints when it has no usable sign-in.
-const SIGNED_OUT: [&str; 2] = [
-    // Claude Code 2.1.353 ("Not logged in · Please run /login ...") and
-    // codex-cli 0.179.0 ("Error: Not logged in. Run `codex login` ...")
-    "Not logged in",
-    // Claude Code with a rejected ANTHROPIC_API_KEY
-    "Invalid API key",
-];
+/// What fixes a failure that says the CLI has no usable sign-in. Claude
+/// Code 2.1.353 prints "Not logged in · Please run /login ..." and
+/// codex-cli 0.179.0 "Error: Not logged in. Run `codex login` ...". A
+/// rejected API key needs the key fixed, not a login.
+fn signed_out_fix(text: &str, login: &str, key_var: &str) -> Option<String> {
+    if text.contains("Invalid API key") {
+        Some(format!("check or unset {key_var}"))
+    } else if text.contains("Not logged in") {
+        Some(format!("run `{login}`"))
+    } else {
+        None
+    }
+}
 
 /// Turn a failure that says the CLI is not signed in into
-/// `backend_signed_out`, naming the command that fixes it.
-fn mark_signed_out(parsed: &mut Parsed, exit: &Exit, login: &str) {
-    if let Some(error) = parsed.error.as_mut() {
-        let says = |text: &str| SIGNED_OUT.iter().any(|m| text.contains(m));
-        if error.code == ErrorCode::BackendFailed
-            && (says(&exit.stderr_tail) || says(&error.message))
-        {
-            error.code = ErrorCode::BackendSignedOut;
-            error.retryable = false;
-            error.message = format!("{} (run `{login}`)", error.message);
-        }
+/// `backend_signed_out`, naming what fixes it.
+fn mark_signed_out(parsed: &mut Parsed, exit: &Exit, login: &str, key_var: &str) {
+    if let Some(error) = parsed.error.as_mut()
+        && error.code == ErrorCode::BackendFailed
+        && let Some(fix) = signed_out_fix(&error.message, login, key_var)
+            .or_else(|| signed_out_fix(&exit.stderr_tail, login, key_var))
+    {
+        error.code = ErrorCode::BackendSignedOut;
+        error.retryable = false;
+        error.message = format!("{} ({fix})", error.message);
     }
 }
 
@@ -1086,7 +1090,7 @@ impl OutputParser for ClaudeParser {
             parsed.error = Some(backend_failed(exit, "claude"));
         }
         mark_session_not_found(&mut parsed, exit);
-        mark_signed_out(&mut parsed, exit, "claude auth login");
+        mark_signed_out(&mut parsed, exit, "claude auth login", "ANTHROPIC_API_KEY");
         parsed
     }
 }
@@ -1226,7 +1230,7 @@ impl OutputParser for CodexParser {
             }
         }
         mark_session_not_found(&mut parsed, exit);
-        mark_signed_out(&mut parsed, exit, "codex login");
+        mark_signed_out(&mut parsed, exit, "codex login", "CODEX_API_KEY");
         parsed
     }
 }
@@ -1293,6 +1297,18 @@ mod tests {
         let e = Box::new(p).finish(&exit).error.unwrap();
         assert_eq!(e.code, ErrorCode::BackendSignedOut, "{e:?}");
         assert!(e.message.contains("codex login"), "{}", e.message);
+
+        // A rejected key is fixed by the key, not a login.
+        let mut p = ClaudeParser::new(None, vec![], Shape::Answer);
+        p.line(r#"{"type":"result","subtype":"success","is_error":true,"result":"Invalid API key · Fix external API key"}"#);
+        let e = Box::new(p).finish(&ok_exit()).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendSignedOut, "{e:?}");
+        assert!(e.message.contains("ANTHROPIC_API_KEY"), "{}", e.message);
+        // Other failures stay backend_failed.
+        let mut p = ClaudeParser::new(None, vec![], Shape::Answer);
+        p.line(r#"{"type":"result","subtype":"error_max_turns","is_error":true,"result":"ran out of turns"}"#);
+        let e = Box::new(p).finish(&ok_exit()).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendFailed, "{e:?}");
     }
 
     #[test]

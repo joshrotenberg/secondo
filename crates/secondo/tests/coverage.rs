@@ -21,16 +21,30 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn all_sources() -> Vec<(PathBuf, String)> {
+/// Every Rust file under `crates/`, with whether it is an integration test
+/// (under a crate's `tests/` directory) and its text.
+fn all_sources() -> Vec<(bool, String)> {
+    let crates = root().join("crates");
     let mut files = Vec::new();
-    rust_files(&root().join("crates"), &mut files);
+    rust_files(&crates, &mut files);
     files
         .into_iter()
         .map(|p| {
-            let text = std::fs::read_to_string(&p).unwrap();
-            (p, text)
+            let in_tests = p
+                .strip_prefix(&crates)
+                .ok()
+                .and_then(|r| r.components().nth(1))
+                .is_some_and(|c| c.as_os_str() == "tests");
+            (in_tests, std::fs::read_to_string(&p).unwrap())
         })
         .collect()
+}
+
+/// A positive assertion line: `assert!` or `assert_eq!`, not `assert_ne!`
+/// or `debug_assert!`.
+fn asserts(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("assert!(") || line.starts_with("assert_eq!(")
 }
 
 fn snake(name: &str) -> String {
@@ -64,11 +78,17 @@ fn every_error_code_has_a_test() {
         .unwrap();
     let variants: Vec<&str> = body
         .lines()
-        .map(str::trim)
-        .filter(|l| !l.starts_with("//") && l.ends_with(','))
+        .map(|l| l.split("//").next().unwrap().trim())
+        .filter(|l| l.ends_with(','))
         .map(|l| l.trim_end_matches(','))
         .collect();
-    assert!(variants.len() >= 15, "{variants:?}");
+    assert!(
+        variants
+            .iter()
+            .all(|v| v.chars().all(|c| c.is_ascii_alphanumeric())),
+        "{variants:?}"
+    );
+    assert!(variants.len() >= 17, "{variants:?}");
     let sources = all_sources();
     let mut missing = Vec::new();
     for v in &variants {
@@ -78,12 +98,16 @@ fn every_error_code_has_a_test() {
         }
         let quoted = format!("\"{code}\"");
         let path = format!("ErrorCode::{v}");
-        let tested = sources.iter().any(|(p, text)| {
-            let in_tests = p.components().any(|c| c.as_os_str() == "tests");
-            (in_tests && text.contains(&quoted))
-                || text
-                    .lines()
-                    .any(|l| l.contains("assert") && l.contains(&path))
+        // An assertion that names the code, in an integration test (as
+        // the JSON string, possibly on the assertion's next line) or
+        // anywhere as the enum variant.
+        let tested = sources.iter().any(|(in_tests, text)| {
+            let lines: Vec<&str> = text.lines().collect();
+            lines.iter().enumerate().any(|(i, l)| {
+                let near =
+                    |s: &str| l.contains(s) || lines.get(i + 1).is_some_and(|n| n.contains(s));
+                asserts(l) && ((*in_tests && near(&quoted)) || near(&path))
+            })
         });
         if !tested {
             missing.push(code);
@@ -125,7 +149,20 @@ fn the_bug_class_table_names_real_tests() {
         .split("\n## ")
         .next()
         .unwrap();
-    let sources: String = all_sources().into_iter().map(|(_, t)| t).collect();
+    let sources: Vec<String> = all_sources().into_iter().map(|(_, t)| t).collect();
+    // A test function: `fn name(` within three lines after a test attribute.
+    let is_test = |name: &str| {
+        let needle = format!("fn {name}(");
+        sources.iter().any(|text| {
+            let lines: Vec<&str> = text.lines().collect();
+            lines.iter().enumerate().any(|(i, l)| {
+                l.contains(&needle)
+                    && lines[i.saturating_sub(3)..i]
+                        .iter()
+                        .any(|a| a.trim() == "#[test]" || a.trim() == "#[tokio::test]")
+            })
+        })
+    };
     let mut named = 0;
     let mut missing = Vec::new();
     for row in table
@@ -135,7 +172,7 @@ fn the_bug_class_table_names_real_tests() {
         let tests = row.split('|').nth(2).unwrap_or_default();
         for name in tests.split('`').skip(1).step_by(2) {
             named += 1;
-            if !sources.contains(&format!("fn {name}(")) {
+            if !is_test(name) {
                 missing.push(name.to_string());
             }
         }
