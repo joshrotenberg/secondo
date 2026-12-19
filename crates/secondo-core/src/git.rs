@@ -9,6 +9,7 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -130,18 +131,135 @@ fn no_hooks_path() -> String {
     }
 }
 
-fn git(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String, String> {
-    let output = Command::new("git")
-        .arg("-c")
+/// How long one git command may run before secondo kills it.
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Variables git exports to hooks and its own subcommands that point git
+/// at another repository or index. A server started from inside a git
+/// hook or `git rebase -x` inherits them; secondo's git commands and its
+/// backends must see only the workspace's repository, so they are removed,
+/// and secondo sets them itself where it needs to. Config the user chose
+/// (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_COUNT` and so on) is kept.
+pub(crate) const SCRUBBED_GIT_ENV: [&str; 9] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_CONFIG_PARAMETERS",
+];
+
+/// A git command for secondo's own use, run in `dir`: inherited repository
+/// variables removed, no hooks, no fsmonitor, no optional locks (a read
+/// such as `git status` takes no index lock it could leave behind), no
+/// terminal prompt, no stdin. Run it with [`run_git`].
+pub fn git_command(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-c")
         .arg(format!("core.hooksPath={}", no_hooks_path()))
         .args(["-c", "core.fsmonitor=false"])
-        .args(args)
         .current_dir(dir)
-        .envs(envs.iter().copied())
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("could not run git: {e}"))?;
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null());
+    for name in SCRUBBED_GIT_ENV {
+        cmd.env_remove(name);
+    }
+    // Its own process group, so a timeout stops the children git starts
+    // (the checkout of `worktree add`, filters) as well.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    cmd
+}
+
+/// Run a git command, stopping it after `timeout`: on Unix SIGTERM to its
+/// process group, so git can remove its lock files, then SIGKILL after a
+/// grace period. Stdout and stderr are captured unless the command
+/// already redirects them.
+pub fn run_git(mut cmd: Command, timeout: Duration) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    let mut child = cmd.spawn().map_err(|e| format!("could not run git: {e}"))?;
+    let reader = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = reader(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let err = reader(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                stop(&mut child);
+                let args: Vec<String> = cmd
+                    .get_args()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .filter(|a| !a.starts_with("core.") && a != "-c")
+                    .collect();
+                return Err(format!(
+                    "git {} did not finish within {} s and was stopped",
+                    args.join(" "),
+                    timeout.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(format!("could not wait for git: {e}")),
+        }
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default(),
+    })
+}
+
+/// Stop a git process that ran too long, with its children.
+fn stop(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = i32::try_from(child.id()) {
+        use nix::sys::signal::{Signal, killpg};
+        let group = nix::unistd::Pid::from_raw(pid);
+        let _ = killpg(group, Signal::SIGTERM);
+        let grace = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < grace {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                // git is gone; its children may not be.
+                let _ = killpg(group, Signal::SIGKILL);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = killpg(group, Signal::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn git(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String, String> {
+    let mut cmd = git_command(dir);
+    cmd.args(args)
+        .envs(envs.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = run_git(cmd, GIT_TIMEOUT)?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
@@ -229,12 +347,11 @@ fn resolve_commit(root: &Path, rev: &str) -> Option<String> {
 fn empty_tree(root: &Path) -> Result<String, String> {
     // `git mktree` with empty input prints the empty tree for the
     // repository's hash algorithm, SHA-1 or SHA-256.
-    let output = Command::new("git")
-        .arg("mktree")
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("could not run git: {e}"))?;
+    let mut cmd = git_command(root);
+    cmd.arg("mktree")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = run_git(cmd, GIT_TIMEOUT)?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     } else {
@@ -398,15 +515,14 @@ fn write_diff(
     if binary {
         args.push("--binary");
     }
-    let status = Command::new("git")
-        .args(args)
+    let mut cmd = git_command(root);
+    cmd.args(args)
         .args([from, to])
-        .current_dir(root)
-        .stdin(Stdio::null())
         .stdout(Stdio::from(file))
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| internal(format!("could not run git diff: {e}")))?;
+        .stderr(Stdio::null());
+    let status = run_git(cmd, GIT_TIMEOUT)
+        .map_err(|e| internal(format!("git diff: {e}")))?
+        .status;
     if !status.success() {
         return Err(internal("git diff failed".to_string()));
     }
@@ -738,7 +854,9 @@ pub fn collect_delegate(
 /// directory is pruned on the next removal.
 pub fn remove_worktree(root: &Path, worktree: &Path) {
     let path = worktree.display().to_string();
-    if git(root, &["worktree", "remove", "--force", &path], &[]).is_err() {
+    // Twice forced: also removes a worktree left locked by an interrupted
+    // `worktree add`.
+    if git(root, &["worktree", "remove", "-f", "-f", &path], &[]).is_err() {
         let _ = std::fs::remove_dir_all(worktree);
         let _ = git(root, &["worktree", "prune"], &[]);
     }
@@ -890,6 +1008,58 @@ mod tests {
         assert!(!marker.exists(), "a command from the planted submodule ran");
         assert_eq!(changes.removed_git_entries, vec!["sub/.git"]);
         assert!(!sub.join(".git").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_git_command_that_runs_too_long_is_stopped() {
+        // A stand-in for git that starts a child, in its own group as
+        // git_command does.
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("child.pid");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!(
+                "sleep 30 & echo $! > '{}'; wait",
+                pidfile.display()
+            ))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let started = std::time::Instant::now();
+        let err = run_git(cmd, Duration::from_millis(300)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10), "{err}");
+        assert!(err.contains("did not finish within"), "{err}");
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+        assert!(!alive, "the child git started is still running");
+    }
+
+    #[test]
+    fn git_commands_drop_inherited_repository_variables() {
+        let cmd = git_command(Path::new("."));
+        let removed: Vec<String> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_CONFIG_PARAMETERS",
+        ] {
+            assert!(removed.iter().any(|r| r == name), "{name}: {removed:?}");
+        }
+        assert!(
+            !removed.iter().any(|r| r == "GIT_CONFIG_GLOBAL"),
+            "{removed:?}"
+        );
     }
 
     #[test]
