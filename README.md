@@ -197,9 +197,11 @@ the repository, the agent runs in the worktree's copy of it and may still
 write anywhere in the worktree. Codex runs with `workspace-write`.
 Claude Code runs with `acceptEdits` and file edits allowed only under the
 worktree (`Edit(./**)`), and Bash runs inside Claude Code's
-sandbox with unsandboxed commands off and no write access to your
-repository's `.git` at all. So the agent cannot stage or commit in the
-worktree; secondo commits its changes to the job branch; on Windows, where that sandbox does
+sandbox (with `failIfUnavailable`, so on Linux without bubblewrap and
+socat the job fails and names them) with unsandboxed commands off and no
+write access to your repository's `.git` at all. So the agent cannot stage
+or commit in the worktree; secondo commits its changes to the job branch;
+on Windows, where that sandbox does
 not exist, Bash is not allowed and the result says so. `sandbox: "inherit"`
 leaves it to the CLI's own config, and `sandbox: "full"` needs
 `allow_full_access = true` in the user config.
