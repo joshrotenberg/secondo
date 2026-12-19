@@ -87,6 +87,7 @@ pub fn render_setup(
                 crate::config::Verb::Ask,
                 crate::config::Verb::Review,
                 crate::config::Verb::Challenge,
+                crate::config::Verb::Delegate,
             ]
             .into_iter()
             // Clamped the way the server clamps a call's wait.
