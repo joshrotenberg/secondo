@@ -1492,15 +1492,26 @@ pub fn collect_delegate(
         let copies = CopiedFiles::scan(root, &start.copied);
         // Each entry is `:<old mode> <new mode> <old id> <new id> <status>`
         // then the path; the old mode and id are the base entry to restore.
-        let mut moved: Vec<(&[u8], String)> = Vec::new();
+        let mut entries = Vec::new();
         let mut fields = staged.split(|&b| b == 0);
         while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
             let meta = String::from_utf8_lossy(meta);
-            let mut parts = meta.trim_start_matches(':').split(' ');
-            let (Some(old_mode), _, Some(old_id)) = (parts.next(), parts.next(), parts.next())
-            else {
-                continue;
-            };
+            let parts: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+            if let [old_mode, _, old_id, new_id, ..] = parts.as_slice() {
+                entries.push((
+                    path,
+                    old_mode.to_string(),
+                    old_id.to_string(),
+                    new_id.to_string(),
+                ));
+            }
+        }
+        // Staging can change bytes (line endings), so the staged blob is
+        // checked against the copies' blobs too.
+        let copied_blobs = copies.blob_ids(entries.iter().map(|e| e.3.as_str()), &raw);
+        let mut moved: Vec<(&[u8], String)> = Vec::new();
+        for (path, old_mode, old_id, new_id) in &entries {
+            let path: &[u8] = path;
             let shown = String::from_utf8_lossy(path);
             let by_case = ignore_case && {
                 let p = shown.to_lowercase();
@@ -1510,7 +1521,10 @@ pub fn collect_delegate(
                             .is_some_and(|r| r.starts_with('/'))
                 })
             };
-            if by_case || copies.holds(&wt.join(path_from_bytes(path))) {
+            if by_case
+                || copied_blobs.contains(new_id)
+                || copies.holds(&wt.join(path_from_bytes(path)))
+            {
                 moved.push((path, format!("{old_mode} {old_id}")));
             }
         }
@@ -1690,6 +1704,9 @@ fn path_from_bytes(p: &[u8]) -> PathBuf {
     }
 }
 
+/// Runs git in the worktree with raw input and output.
+type RawGit<'a> = dyn Fn(&[&str], Option<&[u8]>) -> Result<Vec<u8>, String> + 'a;
+
 /// The regular files a delegate job copied, as they are in the caller's
 /// tree now, by size: walked the way `copy_ignored` copies (an asked-for
 /// path is followed, links below it are not, `.git` entries are skipped),
@@ -1732,6 +1749,38 @@ impl CopiedFiles {
                 }
             }
         }
+    }
+
+    /// git's blob ids, unfiltered, of the copied files whose size is that
+    /// of one of `staged` (blob ids), so only likely matches are hashed.
+    fn blob_ids<'a>(
+        &self,
+        staged: impl Iterator<Item = &'a str>,
+        raw: &RawGit,
+    ) -> std::collections::HashSet<String> {
+        let mut ids = std::collections::HashSet::new();
+        let query: String = staged
+            .filter(|id| id.bytes().any(|b| b != b'0'))
+            .map(|id| format!("{id}\n"))
+            .collect();
+        if query.is_empty() || self.0.is_empty() {
+            return ids;
+        }
+        let Ok(out) = raw(&["cat-file", "--batch-check"], Some(query.as_bytes())) else {
+            return ids;
+        };
+        // `<id> <type> <size>` per line.
+        let sizes: std::collections::HashSet<u64> = String::from_utf8_lossy(&out)
+            .lines()
+            .filter_map(|l| l.rsplit(' ').next()?.parse().ok())
+            .collect();
+        for path in sizes.iter().filter_map(|s| self.0.get(s)).flatten() {
+            let path = path.to_string_lossy();
+            if let Ok(out) = raw(&["hash-object", "--no-filters", "--", &path], None) {
+                ids.insert(String::from_utf8_lossy(&out).trim().to_string());
+            }
+        }
+        ids
     }
 
     /// Whether the regular file at `path` has the bytes of a copied file.
@@ -3266,6 +3315,7 @@ mod tests {
         std::fs::write(repo.path().join(".env"), "SECRET=1\r\n").unwrap();
         std::fs::create_dir_all(repo.path().join("cache")).unwrap();
         std::fs::write(repo.path().join("cache/data"), "cached\n").unwrap();
+        std::fs::write(repo.path().join("cache/lf.conf"), "KEY=2\n").unwrap();
         let (_s, job, wt) = scratch();
         let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
         let (copied, _) = copy_ignored(&start, &[PathBuf::from(".env"), PathBuf::from("cache")]);
@@ -3279,6 +3329,9 @@ mod tests {
         std::fs::remove_dir_all(wt.join("settings")).unwrap();
         std::fs::rename(wt.join(".env"), wt.join("settings")).unwrap();
         std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+        // An LF copy saved with CRLF, which staging turns back into the
+        // copy's own blob.
+        std::fs::write(wt.join("lf-copy.conf"), "KEY=2\r\n").unwrap();
         // Where git ignores case, a file the run puts in a copied
         // directory spelled in another case is the copy's too. Only a
         // volume that keeps case apart can hold both spellings here.
@@ -3287,13 +3340,15 @@ mod tests {
         if case_sensitive {
             std::fs::create_dir(wt.join("CACHE")).unwrap();
             std::fs::write(wt.join("CACHE/new.txt"), "made by the run\n").unwrap();
+            // `cache/` ignores it too where case is ignored.
+            run(&wt, &["add", "-f", "CACHE/new.txt"]);
         }
 
         let changes =
             collect_delegate(&start, "secondo/j-moved", "m", &job.join("diff.patch")).unwrap();
         let mut elsewhere = changes.left_out_copies_elsewhere.clone();
         elsewhere.sort();
-        let mut want = vec!["local-settings", "settings"];
+        let mut want = vec!["lf-copy.conf", "local-settings", "settings"];
         if case_sensitive {
             want.insert(0, "CACHE/new.txt");
         }
