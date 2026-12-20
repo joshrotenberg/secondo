@@ -969,6 +969,20 @@ fn collect(
                     shown.join(", ")
                 ));
             }
+            if !changes.left_out_copies_elsewhere.is_empty() {
+                envelope.warnings.push(format!(
+                    "put back to the base {} file(s) that held a worktree_copy file's content \
+                     under another name, or named a copy in another case: {}",
+                    changes.left_out_copies_elsewhere.len(),
+                    changes
+                        .left_out_copies_elsewhere
+                        .iter()
+                        .take(20)
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
             if !changes.removed_symlinks.is_empty() {
                 envelope.warnings.push(format!(
                     "left out symlink changes that could point outside the repository, or \
