@@ -357,7 +357,11 @@ impl Shape {
                         }
                         (Some(value), None, warnings)
                     }
-                    _ => (None, Some(text), vec!["output_unparseable".to_string()]),
+                    _ => (
+                        extra_only(extra),
+                        Some(text),
+                        vec!["output_unparseable".to_string()],
+                    ),
                 }
             }
             Shape::NativeReview {
@@ -374,10 +378,20 @@ impl Shape {
                     }
                     (Some(value), None, warnings)
                 }
-                None => (None, Some(text), vec!["output_unparseable".to_string()]),
+                None => (
+                    extra_only(extra),
+                    Some(text),
+                    vec!["output_unparseable".to_string()],
+                ),
             },
         }
     }
+}
+
+/// What secondo knows whatever the backend printed (coverage, reviewer),
+/// kept beside `raw` when the output does not parse.
+fn extra_only(extra: &Map<String, Value>) -> Option<Value> {
+    (!extra.is_empty()).then(|| Value::Object(extra.clone()))
 }
 
 /// Where `codex exec review` looks.
@@ -1692,7 +1706,11 @@ command = 'C:\tools\secondo.exe'
         p.line(r#"{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Looks fine to me."}}"#);
         let parsed = Box::new(p).finish(&ok_exit());
         assert!(parsed.error.is_none());
-        assert!(parsed.result.is_none());
+        // Coverage is known whatever the backend printed.
+        assert_eq!(
+            parsed.result,
+            Some(json!({"coverage": {"files_reviewed": ["notes.txt"]}}))
+        );
         assert_eq!(parsed.raw.as_deref(), Some("Looks fine to me."));
         assert!(parsed.warnings.iter().any(|w| w == "output_unparseable"));
     }
