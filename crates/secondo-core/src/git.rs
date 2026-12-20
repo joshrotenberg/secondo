@@ -1887,13 +1887,26 @@ pub fn worktree_include(workspace: &Path) -> Result<(Vec<String>, Vec<String>), 
             ));
             continue;
         }
-        if out.len() == MAX_WORKTREE_INCLUDE {
-            warnings.push(format!(
-                ".worktreeinclude matches more than {MAX_WORKTREE_INCLUDE} paths; the rest were not copied"
-            ));
-            break;
-        }
         out.push(rel.to_string_lossy().into_owned());
+    }
+    // Past the cap, the shallowest matches are kept: one broad pattern of
+    // deep files should not push out a whole directory such as
+    // `node_modules/`. The ones left out are named, so the caller can list
+    // them in worktree_copy.
+    if out.len() > MAX_WORKTREE_INCLUDE {
+        out.sort_by_key(|p| Path::new(p).components().count());
+        let dropped = out.split_off(MAX_WORKTREE_INCLUDE);
+        let mut shown: Vec<String> = dropped.iter().take(20).map(|p| format!("`{p}`")).collect();
+        if dropped.len() > 20 {
+            shown.push(format!("and {} more", dropped.len() - 20));
+        }
+        warnings.push(format!(
+            ".worktreeinclude matches more than {MAX_WORKTREE_INCLUDE} paths; the deepest {} \
+             were not copied (list any you need in worktree_copy): {}",
+            dropped.len(),
+            shown.join(", ")
+        ));
+        out.sort();
     }
     Ok((out, warnings))
 }
@@ -2323,6 +2336,36 @@ mod tests {
         run(dir.path(), &["add", "a.txt"]);
         run(dir.path(), &["commit", "-q", "-m", "first"]);
         dir
+    }
+
+    /// Past the cap, shallow matches win over many deep ones, and the
+    /// ones left out are named (#314).
+    #[test]
+    fn worktree_include_cap_keeps_shallow_matches_and_names_the_rest() {
+        let dir = repo();
+        let root = dir.path();
+        std::fs::write(root.join(".gitignore"), "node_modules/\nsecret.txt\ngen/\n").unwrap();
+        std::fs::write(
+            root.join(".worktreeinclude"),
+            "node_modules/\nsecret.txt\ngen/*.tmp\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::write(root.join("node_modules/pkg/index.js"), "m\n").unwrap();
+        std::fs::write(root.join("secret.txt"), "s\n").unwrap();
+        std::fs::create_dir(root.join("gen")).unwrap();
+        for i in 0..MAX_WORKTREE_INCLUDE + 5 {
+            std::fs::write(root.join(format!("gen/f{i:04}.tmp")), "x\n").unwrap();
+        }
+        let (found, warnings) = worktree_include(root).unwrap();
+        assert_eq!(found.len(), MAX_WORKTREE_INCLUDE);
+        assert!(found.contains(&"node_modules".to_string()), "{found:?}");
+        assert!(found.contains(&"secret.txt".to_string()), "{found:?}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("the deepest 7 were not copied") && warnings[0].contains("`gen/f"),
+            "{warnings:?}"
+        );
     }
 
     #[test]
