@@ -608,16 +608,16 @@ async fn start_challenge(
     let misplaced = ["text", "paths", "path", "target", "base", "commit"]
         .iter()
         .any(|k| input.common.unknown.contains_key(*k));
-    let hint = if misplaced {
-        INSIDE
-    } else {
+    let hint = format!(
+        "{}{}",
+        if misplaced { INSIDE } else { "" },
         crate::serve::workspace_hint(&input.common.unknown)
-    };
+    );
     let mut names = unknown_names(&input.common.unknown, "");
     if let Some(subject) = &input.subject {
         names.extend(unknown_names(&subject.unknown, "subject."));
     }
-    refuse_unknown_names(names, hint)?;
+    refuse_unknown_names(names, &hint)?;
     let Some(subject) = input.subject.take() else {
         return Err(ErrorInfo::new(
             ErrorCode::InvalidArgument,
