@@ -1533,16 +1533,17 @@ async fn sigterm_stops_the_server_and_its_jobs() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn a_killed_servers_jobs_are_stopped_by_the_next_server() {
+async fn a_killed_servers_jobs_stop_and_the_next_server_fails_them() {
     let dir = tempfile::tempdir().unwrap();
     let slow = format!("#sleep 60000\n{}", codex_script());
     let mut first = Server::start(dir.path(), &claude_script(), &slow, &[]).await;
     let (id, pid) = slow_job(&mut first, dir.path()).await;
     signal(first.child.id().unwrap(), "-KILL");
     first.child.wait().await.unwrap();
-    // SIGKILL gives the server no chance to clean up: the backend survives.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(alive(pid), "backend died with the server");
+    // SIGKILL gives the server no chance to clean up, but the backend's
+    // guard sees the server gone and stops it, with no server running
+    // (#327).
+    assert!(gone(pid).await, "backend {pid} outlived the killed server");
 
     // Its own fakes: on Linux the running fake binary cannot be overwritten.
     let other = dir.path().join("second");
@@ -1555,10 +1556,6 @@ async fn a_killed_servers_jobs_are_stopped_by_the_next_server() {
         &[("SECONDO_STATE_DIR", state.to_str().unwrap())],
     )
     .await;
-    assert!(
-        gone(pid).await,
-        "the next server left backend {pid} running"
-    );
     let db = secondo_core::db::Db::open(&dir.path().join("state").join("state.db")).unwrap();
     let record = db.get(&id).unwrap().unwrap();
     assert_eq!(record.info.state.as_str(), "failed");

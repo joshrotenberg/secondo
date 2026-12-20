@@ -30,6 +30,41 @@ pub(crate) struct Tree {
     pid: Option<u32>,
     #[cfg(windows)]
     job: Option<win32job::Job>,
+    /// Stops the group if this server dies without stopping it (#327).
+    #[cfg(unix)]
+    _guard: Option<tokio::process::Child>,
+}
+
+/// Run by `/bin/sh` beside each backend, in its own process group, with
+/// the backend's group ID as `$1`. Its stdin is a pipe whose write end only
+/// this server holds: when the server exits, even by SIGKILL, the read
+/// ends and the group is stopped, as a server exit does. When the job ends
+/// normally the server kills the guard first, before the pipe closes.
+///
+/// No `--` before the group: dash refuses it. SIGKILL goes only to a group
+/// still there after the grace period, checked every half second, which
+/// narrows the chance of its ID being reused meanwhile.
+#[cfg(unix)]
+const GUARD_SCRIPT: &str = "trap '' INT HUP TERM; while read -r _; do :; done; \
+    kill -TERM \"-$1\" 2>/dev/null || exit 0; i=0; \
+    while [ $i -lt 10 ]; do kill -0 \"-$1\" 2>/dev/null || exit 0; sleep 0.5; i=$((i+1)); done; \
+    kill -KILL \"-$1\" 2>/dev/null";
+
+/// Start the guard for the group led by `pid`. Best effort: without one,
+/// the next server's orphan sweep stops the group.
+#[cfg(unix)]
+fn spawn_guard(pid: u32) -> Option<tokio::process::Child> {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .args(["-c", GUARD_SCRIPT, "secondo-guard", &pid.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        // SIGKILL before the pipe's write end closes, so the guard never
+        // sees EOF from a normal end.
+        .kill_on_drop(true);
+    command.spawn().ok()
 }
 
 impl Tree {
@@ -80,11 +115,16 @@ impl Tree {
             }
         };
 
+        #[cfg(unix)]
+        let _guard = pid.and_then(spawn_guard);
+
         Ok(Tree {
             child,
             pid,
             #[cfg(windows)]
             job,
+            #[cfg(unix)]
+            _guard,
         })
     }
 
