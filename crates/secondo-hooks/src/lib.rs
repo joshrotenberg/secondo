@@ -73,6 +73,10 @@ pub struct Event {
     /// `PostToolUse`: what the tool returned.
     #[serde(default)]
     pub tool_response: Option<Value>,
+    /// `PostToolUseFailure`: the failed call's error text, which holds its
+    /// output.
+    #[serde(default)]
+    pub error: Option<String>,
     /// `PreToolUse` and `PostToolUse`: the call, the same in both.
     #[serde(default)]
     pub tool_use_id: Option<String>,

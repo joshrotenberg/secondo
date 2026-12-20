@@ -206,10 +206,12 @@ fn handle(host: Host) -> Option<String> {
                 && after_tool(&event)
                 && let Some(id) = &event.session_id
             {
+                // A failed call's output is in its error text.
                 let output = event
                     .tool_response
                     .as_ref()
                     .map(serde_json::Value::to_string)
+                    .or_else(|| event.error.clone())
                     .unwrap_or_default();
                 let shipped =
                     secondo_hooks::shipped(event.tool_name.as_deref(), event.tool_input.as_ref());

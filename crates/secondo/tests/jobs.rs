@@ -2603,6 +2603,25 @@ async fn trigger_auto_asks_for_reviews_past_the_size_threshold_and_tells_the_use
         .as_str()
         .unwrap();
     assert!(context.contains("base origin/main"), "{v}");
+    // Opened, then a later command in the call failed: the URL is in the
+    // error text (#402).
+    std::fs::write(work.join("notes.txt"), "w\n".repeat(20)).unwrap();
+    git(&work, &["commit", "-q", "-am", "more"]);
+    let failed = event(
+        "PostToolUseFailure",
+        json!({"tool_name": "Bash",
+            "tool_input": {"command": "gh pr create --base main -t x && false"},
+            "error": "https://github.com/o/r/pull/8\nExit code 1"}),
+    );
+    let (out, _) = hook(dir.path(), "claude", &failed, &[]);
+    let v: Value = serde_json::from_str(out.trim()).expect(&out);
+    assert!(
+        v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("base origin/main"),
+        "{v}"
+    );
 
     // Manual: no automatic review.
     std::fs::write(
