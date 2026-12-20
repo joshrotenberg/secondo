@@ -1489,7 +1489,7 @@ pub fn collect_delegate(
             None,
         )
         .map_err(|e| fail("git diff --cached failed", e))?;
-        let copies = CopiedFiles::scan(root, &start.copied);
+        let copies = CopiedFiles::scan(root, wt, &start.copied);
         // Each entry is `:<old mode> <new mode> <old id> <new id> <status>`
         // then the path; the old mode and id are the base entry to restore.
         let mut entries = Vec::new();
@@ -1711,21 +1711,28 @@ type RawGit<'a> = dyn Fn(&[&str], Option<&[u8]>) -> Result<Vec<u8>, String> + 'a
 /// tree now, by size: walked the way `copy_ignored` copies (an asked-for
 /// path is followed, links below it are not, `.git` entries are skipped),
 /// at most [`COPY_MAX_FILES`]. Empty files are left out: an empty copy
-/// would match every empty file.
+/// would match every empty file. A copy under [`MIN_MATCH_BYTES`] counts
+/// only if its own copy in the worktree is gone or changed (the run moved
+/// or rewrote it): short content such as `1` or a version string is too
+/// likely to be the run's own work (#329).
 struct CopiedFiles(std::collections::HashMap<u64, Vec<PathBuf>>);
 
+/// Below this size, a copy's content is matched elsewhere only when the
+/// run moved or changed the copy itself.
+const MIN_MATCH_BYTES: u64 = 16;
+
 impl CopiedFiles {
-    fn scan(root: &Path, copied: &[PathBuf]) -> Self {
+    fn scan(root: &Path, wt: &Path, copied: &[PathBuf]) -> Self {
         let mut files = Self(Default::default());
         let mut seen = 0;
         for p in copied {
-            files.walk(&root.join(p), true, &mut seen);
+            files.walk(root, wt, &root.join(p), true, &mut seen);
         }
         files
     }
 
     /// Depth first, in directory order, as `copy_dir` copies.
-    fn walk(&mut self, p: &Path, top: bool, seen: &mut usize) {
+    fn walk(&mut self, root: &Path, wt: &Path, p: &Path, top: bool, seen: &mut usize) {
         if *seen >= COPY_MAX_FILES {
             return;
         }
@@ -1737,7 +1744,12 @@ impl CopiedFiles {
         let Ok(meta) = meta else { return };
         if meta.is_file() {
             *seen += 1;
-            if meta.len() > 0 {
+            let moved = || {
+                p.strip_prefix(root)
+                    .map(|rel| !same_bytes(&wt.join(rel), p).unwrap_or(false))
+                    .unwrap_or(true)
+            };
+            if meta.len() >= MIN_MATCH_BYTES || (meta.len() > 0 && moved()) {
                 self.0.entry(meta.len()).or_default().push(p.to_path_buf());
             }
         } else if meta.is_dir()
@@ -1745,7 +1757,7 @@ impl CopiedFiles {
         {
             for e in entries.flatten() {
                 if !e.file_name().eq_ignore_ascii_case(".git") {
-                    self.walk(&e.path(), false, seen);
+                    self.walk(root, wt, &e.path(), false, seen);
                 }
             }
         }
@@ -3326,7 +3338,7 @@ mod tests {
         std::fs::write(repo.path().join(".env"), "SECRET=1\r\n").unwrap();
         std::fs::create_dir_all(repo.path().join("cache")).unwrap();
         std::fs::write(repo.path().join("cache/data"), "cached\n").unwrap();
-        std::fs::write(repo.path().join("cache/lf.conf"), "KEY=2\n").unwrap();
+        std::fs::write(repo.path().join("cache/lf.conf"), "KEY=2 # a setting\n").unwrap();
         let (_s, job, wt) = scratch();
         let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
         let (copied, _) = copy_ignored(
@@ -3346,7 +3358,10 @@ mod tests {
         std::fs::write(wt.join("b.txt"), "b\n").unwrap();
         // An LF copy saved with CRLF, which staging turns back into the
         // copy's own blob.
-        std::fs::write(wt.join("lf-copy.conf"), "KEY=2\r\n").unwrap();
+        std::fs::write(wt.join("lf-copy.conf"), "KEY=2 # a setting\r\n").unwrap();
+        // New work that only shares a short copy's bytes, while that copy
+        // stays where it was, is the run's own (#329).
+        std::fs::write(wt.join("other.txt"), "cached\n").unwrap();
         // Where git ignores case, a file the run puts in a copied
         // directory spelled in another case is the copy's too. Only a
         // volume that keeps case apart can hold both spellings here.
@@ -3369,7 +3384,10 @@ mod tests {
         }
         assert_eq!(elsewhere, want);
         // The deletion under `settings` is the run's own and stays.
-        assert_eq!(changes.changed_files, vec!["b.txt", "settings/old.toml"]);
+        assert_eq!(
+            changes.changed_files,
+            vec!["b.txt", "other.txt", "settings/old.toml"]
+        );
         let patch = std::fs::read_to_string(job.join("diff.patch")).unwrap();
         assert!(!patch.contains("SECRET"), "{patch}");
         remove_worktree(repo.path(), &wt);

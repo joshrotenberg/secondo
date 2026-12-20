@@ -49,7 +49,9 @@ that stay ignored are dropped like any ignored file. A file elsewhere that
 holds a copied file's content (the run moved or copied it), or, where git
 ignores case, a copied path spelled in another case, goes back to its base
 version, named in a warning. Content is matched against the copies as they
-are in the workspace at collection. Inside a copied
+are in the workspace at collection. A copy under 16 bytes is matched only if
+the run moved or changed that copy itself, so short new files such as `1`
+are not mistaken for it. Inside a copied
 directory only files, directories and, on Unix, symlinks are copied. The
 result lists the paths the call asked for as `worktree_copy`, and a
 `continue_from` job copies them again (plus any it adds, and the config's
