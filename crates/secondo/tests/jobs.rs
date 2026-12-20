@@ -2508,6 +2508,30 @@ async fn trigger_auto_asks_for_reviews_past_the_size_threshold_and_tells_the_use
     let (out, _) = hook(dir.path(), "codex", &commit, &[]);
     assert!(out.is_empty(), "Claude Code only: {out}");
 
+    // A quiet commit prints no ID; HEAD's fresh reflog entry counts it
+    // (#400). A failed commit right after does not.
+    std::fs::write(work.join("notes.txt"), "1\n2\n3\n4\n5\n6\n7\n8\n9\n").unwrap();
+    git(&work, &["commit", "-q", "-am", "quiet"]);
+    let quiet = event(
+        "PostToolUse",
+        json!({"tool_name": "Bash",
+            "tool_input": {"command": "git add -A && git commit -q -m quiet && git log --oneline -1"},
+            "tool_response": {"stdout": "abc1234 quiet\n", "stderr": ""}}),
+    );
+    let (out, _) = hook(dir.path(), "claude", &quiet, &[]);
+    let v: Value = serde_json::from_str(out.trim()).expect(&out);
+    assert!(
+        v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("target commit"),
+        "{v}"
+    );
+    std::fs::write(work.join("notes.txt"), "x\n".repeat(20)).unwrap();
+    git(&work, &["commit", "-q", "-am", "unannounced"]);
+    let (out, _) = hook(dir.path(), "claude", &commit_with("nothing to commit"), &[]);
+    assert!(out.is_empty(), "a failed commit: {out}");
+
     // A pull request is reviewed apart from the commit, against its base,
     // only when the output shows it was made.
     git(&work, &["update-ref", "refs/remotes/origin/main", "HEAD~1"]);

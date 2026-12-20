@@ -339,9 +339,11 @@ struct Change {
 /// What a commit or a pull request changed, or `None` when it cannot be
 /// told or nothing shipped.
 ///
-/// A commit counts only when the command's output names HEAD's short ID,
-/// as `git commit` prints it (a quiet commit is not counted), and is
-/// measured by its own diff. A pull request counts only when the output
+/// A commit counts when the command's output names HEAD's short ID, as
+/// `git commit` prints it, or when HEAD's newest reflog entry is a commit
+/// made in the last [`RECENT_COMMIT_SECONDS`] (`git commit -q` prints
+/// nothing, and is how Claude Code commits, #400). It is measured by its
+/// own diff. A pull request counts only when the output
 /// shows its URL, and is measured from its merge base with
 /// `origin/<base>`: `--base`, else the branch's `gh-merge-base` setting
 /// (as `gh` uses it), else `origin/HEAD`.
@@ -364,7 +366,29 @@ fn shipped_change(
     match what {
         secondo_hooks::Shipped::Commit => {
             let short = git(&["rev-parse", "--short", "HEAD"])?;
-            if !output.contains(&format!(" {short}]")) {
+            let printed = output.contains(&format!(" {short}]"));
+            let recent = || {
+                git(&[
+                    "log",
+                    "-g",
+                    "-1",
+                    "--date=unix",
+                    "--format=%gd%x09%gs",
+                    "HEAD",
+                ])
+                .is_some_and(|line| recent_commit(&line, unix_now()))
+            };
+            // git's own words for a commit that was not made: then a
+            // recent commit is an earlier one.
+            let failed = [
+                "nothing to commit",
+                "nothing added to commit",
+                "no changes added to commit",
+                "fatal:",
+            ]
+            .iter()
+            .any(|m| output.contains(m));
+            if !printed && (failed || !recent()) {
                 return None;
             }
             // The root commit has no parent: count it against the empty tree.
@@ -399,6 +423,34 @@ fn shipped_change(
             })
         }
     }
+}
+
+/// How recent HEAD's reflog entry must be for a quiet commit to count: the
+/// hook runs right after the command.
+const RECENT_COMMIT_SECONDS: u64 = 120;
+
+/// Seconds since the epoch.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+/// Whether a reflog line from `git log -g -1 --date=unix
+/// --format=%gd%x09%gs` is a commit (`commit:`, `commit (amend):`,
+/// `commit (initial):`, `commit (merge):`) made within
+/// [`RECENT_COMMIT_SECONDS`] of `now`.
+fn recent_commit(line: &str, now: u64) -> bool {
+    let Some((selector, subject)) = line.split_once('\t') else {
+        return false;
+    };
+    let when = selector
+        .rsplit_once("@{")
+        .and_then(|(_, t)| t.strip_suffix('}'))
+        .and_then(|t| t.parse::<u64>().ok());
+    let commit = subject.starts_with("commit:") || subject.starts_with("commit (");
+    commit && when.is_some_and(|t| now.saturating_sub(t) <= RECENT_COMMIT_SECONDS)
 }
 
 /// The added and removed lines in `git diff --numstat` output; a binary
@@ -536,4 +588,21 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recent_commit_reflog_entry_counts() {
+        let now = 1_000_000;
+        assert!(recent_commit("HEAD@{999990}\tcommit: x", now));
+        assert!(recent_commit("HEAD@{999990}\tcommit (amend): x", now));
+        assert!(recent_commit("HEAD@{999990}\tcommit (initial): x", now));
+        assert!(!recent_commit("HEAD@{999000}\tcommit: x", now), "too old");
+        assert!(!recent_commit("HEAD@{999990}\tcheckout: moving", now));
+        assert!(!recent_commit("HEAD@{999990}\treset: moving", now));
+        assert!(!recent_commit("garbage", now));
+    }
 }
