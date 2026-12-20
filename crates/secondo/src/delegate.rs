@@ -486,7 +486,6 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     let worktree = match &cont {
         Some(c) => {
             let wt = sup.worktree_dir(&c.chain_root);
-            let earlier = sup.worktree_owner(&wt);
             if sup.claim_worktree(&wt, &id).is_err() {
                 let _ = std::fs::remove_dir_all(&dir);
                 return Err(ErrorInfo::new(
@@ -497,6 +496,9 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                     ),
                 ));
             }
+            // Read after claiming: the claim names, after this job, the
+            // owner found under the claim lock (#318).
+            let earlier = sup.worktree_owner(&wt);
             if wt.exists() {
                 // A leftover of a job that ended without removing it: its
                 // work is collected first, as cleanup would.
