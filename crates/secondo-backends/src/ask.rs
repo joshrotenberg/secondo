@@ -246,6 +246,318 @@ fn drop_pairs(args: &mut Vec<String>, pairs: &[(&str, &str)]) {
     }
 }
 
+/// The prefix of the Codex permission profile a confined read-only job
+/// runs under. Each job gets its own name, so a profile of the same name in
+/// the user's or a project's config cannot add rules to it.
+const CODEX_READ_PROFILE: &str = "secondo_read";
+
+/// The first Codex version confined jobs were tested with. An older one may
+/// not know permission profiles and would then fall back to the config's
+/// `sandbox_mode`, so it keeps the read-only sandbox.
+const CODEX_PROFILE_MIN: (u64, u64, u64) = (0, 179, 0);
+
+/// Directories outside the workspace a confined Codex job's shell may read
+/// when they exist: tool installs, so `git` and other commands run. Codex's
+/// `:minimal` covers the system's own.
+const CODEX_TOOL_DIRS: [&str; 4] = [
+    "/Library/Developer/CommandLineTools",
+    "/opt/homebrew",
+    "/usr/local",
+    "/nix",
+];
+
+/// Shared temporary directories, which hold other sessions' files: denied
+/// unless a more specific entry (the workspace, a job file) allows a path.
+/// Codex's macOS sandbox also opens `/private/var/tmp` as scratch space
+/// unless denied.
+const CODEX_TMP_DIRS: [&str; 4] = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"];
+
+/// Whether granting `dir` would open the home directory or the whole disk.
+fn too_broad(dir: &Path, home: Option<&Path>) -> bool {
+    dir.parent().is_none() || home.is_some_and(|h| h.starts_with(dir))
+}
+
+/// The directories a confined Codex job must read to start: Codex's sandbox
+/// helper runs `program` again, so the directory of each link on the way to
+/// the binary, and the binary's own, must be readable. When `program` is
+/// reached through a link, the install directory above the binary is too
+/// (a release's `bin/codex`, or an npm package's `bin/codex.js` beside its
+/// vendored binaries). Never the home directory, an ancestor of it, or `/`.
+fn codex_program_dirs(program: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut cur = program.to_path_buf();
+    for _ in 0..16 {
+        // Each symlink on the path, its own and its parents'.
+        let mut at = PathBuf::new();
+        for c in cur.components() {
+            at.push(c);
+            if at
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+                && let Some(parent) = at.parent()
+            {
+                dirs.push(parent.to_path_buf());
+            }
+        }
+        if let Some(parent) = cur.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+        match std::fs::read_link(&cur) {
+            Ok(target) => {
+                cur = match cur.parent() {
+                    Some(parent) if target.is_relative() => parent.join(target),
+                    _ => target,
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if let Ok(real) = std::fs::canonicalize(program)
+        && let Some(parent) = real.parent()
+    {
+        dirs.push(parent.to_path_buf());
+        if std::fs::canonicalize(program.parent().unwrap_or(program))
+            .ok()
+            .as_deref()
+            != Some(parent)
+            && let Some(install) = parent.parent()
+        {
+            dirs.push(install.to_path_buf());
+        }
+    }
+
+    // A link to the home directory is as broad as the home directory.
+    dirs.retain(|d| {
+        !too_broad(d, home) && !std::fs::canonicalize(d).is_ok_and(|real| too_broad(&real, home))
+    });
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+/// Characters Codex reads as a glob in a permission path.
+fn has_glob(path: &str) -> bool {
+    path.contains(['*', '?', '[', ']', '{', '}'])
+}
+
+/// `-c` options that run a read-only Codex job under a permission profile
+/// that reads only `workspace`, `files` (the diff, the paths a challenge
+/// names, the git directory) and what commands need, instead of the
+/// read-only sandbox, which reads the whole disk (#378). Codex applies a
+/// profile only without `-s`/`sandbox_mode`, which the caller removes.
+/// Also returns warnings for paths that could not be granted.
+fn codex_read_profile(
+    program: &Path,
+    workspace: &Path,
+    files: &[PathBuf],
+    home: Option<&Path>,
+) -> (Vec<String>, Vec<String>) {
+    let real_workspace = std::fs::canonicalize(workspace).unwrap_or(workspace.to_path_buf());
+    let mut warnings = Vec::new();
+    // One entry per path; a read grant wins over a shared-temp deny.
+    let mut entries: std::collections::BTreeMap<String, &str> = Default::default();
+    for dir in CODEX_TMP_DIRS {
+        if Path::new(dir).exists() {
+            entries.insert(dir.into(), "deny");
+        }
+    }
+    // A named path is granted as its real path (`../x` is outside the
+    // workspace), unless the workspace grant covers it.
+    // The caller's spelling is granted too when it is a link, so the path
+    // the prompt names exists in Linux's sandbox, which mounts what it grants.
+    let named = files
+        .iter()
+        .filter_map(|f| std::fs::canonicalize(f).ok().map(|real| (f, real)))
+        .filter(|(_, real)| !real.starts_with(&real_workspace))
+        .flat_map(|(f, real)| {
+            let plain = f.is_absolute()
+                && !f
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir));
+            let spelled = (plain && f.as_path() != real).then(|| f.clone());
+            std::iter::once(real).chain(spelled)
+        });
+    let reads = CODEX_TOOL_DIRS
+        .iter()
+        .map(PathBuf::from)
+        .filter(|d| d.exists())
+        .chain(codex_program_dirs(program, home))
+        .chain(named)
+        .chain(std::iter::once(real_workspace.clone()));
+    for path in reads {
+        let path = path.display().to_string();
+        if has_glob(&path) {
+            warnings.push(format!(
+                "Codex cannot be given read access to `{path}`, whose name it would read as a pattern"
+            ));
+            continue;
+        }
+        // A shared temp directory itself stays denied: on macOS Codex makes
+        // it writable scratch space when it is not.
+        if CODEX_TMP_DIRS.contains(&path.as_str()) {
+            warnings.push(format!(
+                "Codex was not given read access to `{path}`, a shared temporary directory"
+            ));
+            continue;
+        }
+        entries.insert(path, "read");
+    }
+    // Linux's sandbox masks a denied directory even under a more specific
+    // read grant, so a shared temp directory holding a granted path is left
+    // to the allowlist there instead of denied.
+    if cfg!(target_os = "linux") {
+        let granted: Vec<String> = entries
+            .iter()
+            .filter(|(_, a)| **a == "read")
+            .map(|(p, _)| p.clone())
+            .collect();
+        entries.retain(|dir, access| {
+            *access != "deny"
+                || !granted
+                    .iter()
+                    .any(|g| Path::new(g).starts_with(dir.as_str()))
+        });
+    }
+    let mut table = vec![r#"":minimal"="read""#.to_string()];
+    table.extend(
+        entries
+            .iter()
+            .map(|(path, access)| format!("{}={}", toml_string(path), toml_string(access))),
+    );
+    // The workspace is granted by its path, not as `:workspace_roots`, which
+    // a resumed session restores from the earlier run.
+    let name = codex_profile_name();
+    let args = vec![
+        "-c".into(),
+        format!("default_permissions={}", toml_string(&name)),
+        "-c".into(),
+        format!("permissions.{name}.filesystem={{{}}}", table.join(", ")),
+    ];
+    (args, warnings)
+}
+
+/// A profile name no config defines: [`CODEX_READ_PROFILE`] and a suffix
+/// unique to this process and moment.
+fn codex_profile_name() -> String {
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!(
+        "{CODEX_READ_PROFILE}_{:x}_{nanos:x}_{n:x}",
+        std::process::id()
+    )
+}
+
+/// `git_dir` and the object stores it borrows from (`objects/info/alternates`,
+/// as `git clone --shared` or `--reference` writes), which a confined job's
+/// git must read too.
+pub fn git_dir_reads(git_dir: &Path) -> Vec<PathBuf> {
+    let objects = git_dir.join("objects");
+    let mut dirs = vec![git_dir.to_path_buf()];
+    if let Ok(text) = std::fs::read_to_string(objects.join("info/alternates")) {
+        dirs.extend(
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .filter_map(|l| std::fs::canonicalize(objects.join(l)).ok()),
+        );
+    }
+    dirs
+}
+
+/// Files that hold managed Codex requirements, which can replace the
+/// generated permission profile.
+const CODEX_MANAGED_FILES: [&str; 3] = [
+    "/etc/codex/requirements.toml",
+    "/etc/codex/managed_config.toml",
+    "/Library/Managed Preferences/com.openai.codex.plist",
+];
+
+/// Why a read-only Codex job cannot run confined, `None` when it can.
+fn codex_not_confinable(profile: Option<&str>, version: Option<&str>) -> Option<String> {
+    if cfg!(windows) {
+        return Some("on Windows".into());
+    }
+    if profile.is_some() {
+        // A config profile may set its own `sandbox_mode`, which turns
+        // permission profiles off.
+        return Some("with `profile`".into());
+    }
+    // macOS also manages preferences per user.
+    let user_prefs = std::env::var("USER")
+        .ok()
+        .map(|u| format!("/Library/Managed Preferences/{u}/com.openai.codex.plist"));
+    if let Some(file) = CODEX_MANAGED_FILES
+        .iter()
+        .map(|f| f.to_string())
+        .chain(user_prefs)
+        .find(|f| Path::new(f).exists())
+    {
+        // Managed requirements can replace a profile they do not list with
+        // their own default.
+        return Some(format!("with Codex requirements managed in `{file}`"));
+    }
+    let (a, b, c) = CODEX_PROFILE_MIN;
+    match version.and_then(crate::probe::parse_triple) {
+        Some(v) if v >= CODEX_PROFILE_MIN => None,
+        Some(_) => Some(format!("with a Codex older than {a}.{b}.{c}")),
+        None => Some("when the Codex version cannot be read".into()),
+    }
+}
+
+/// Run a read-only Codex job confined (replacing the read-only sandbox
+/// flags in `args` before the last `tail` arguments), or warn why not.
+/// Returns whether it is confined.
+#[allow(clippy::too_many_arguments)]
+fn codex_confine(
+    args: &mut Vec<String>,
+    tail: usize,
+    program: &Path,
+    workspace: &Path,
+    files: &[PathBuf],
+    profile: Option<&str>,
+    version: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> bool {
+    if let Some(why) = codex_not_confinable(profile, version) {
+        warnings.push(format!(
+            "Codex's read-only sandbox can read the whole disk, and {why} this job is not \
+             confined to the repository"
+        ));
+        return false;
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|h| std::fs::canonicalize(&h).ok().or(Some(h)));
+    let (options, more) = codex_read_profile(program, workspace, files, home.as_deref());
+    warnings.extend(more);
+    drop_pairs(args, &CODEX_READ_ONLY);
+    let at = args.len().saturating_sub(tail);
+    args.splice(at..at, options);
+    true
+}
+
+/// git in a confined Codex job reads no user config or global ignore file,
+/// which are outside what the job may read.
+const CODEX_CONFINED_ENV: [(&str, &str); 4] = [
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_COUNT", "1"),
+    ("GIT_CONFIG_KEY_0", "core.excludesFile"),
+    ("GIT_CONFIG_VALUE_0", "/dev/null"),
+];
+
+/// [`CODEX_CONFINED_ENV`] when `confined`.
+fn codex_confined_env(confined: bool) -> Vec<(String, String)> {
+    CODEX_CONFINED_ENV
+        .iter()
+        .filter(|_| confined)
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
 /// The flags that force read-only, for `inherit`.
 const CODEX_READ_ONLY: [(&str, &str); 2] =
     [("-s", "read-only"), ("-c", r#"sandbox_mode="read-only""#)];
@@ -291,6 +603,10 @@ pub struct GitReads {
     pub program: PathBuf,
     /// Files outside the snapshot its `read` may open: the review's diff.
     pub files: Vec<PathBuf>,
+    /// The repository's git directory when it is outside the working
+    /// directory (a snapshot is a linked worktree): a confined Codex job
+    /// reads it so its own `git` commands work.
+    pub git_dir: Option<PathBuf>,
 }
 
 /// `--mcp-config` for a review with git reads: only secondo's git server.
@@ -536,6 +852,8 @@ pub struct NativeReviewRequest {
     pub extra_args: Vec<String>,
     /// Leave the sandbox to Codex's own config instead of forcing read-only.
     pub inherit_sandbox: bool,
+    /// The CLI's version, which decides whether the job can be confined.
+    pub cli_version: Option<String>,
 }
 
 /// Build a native review job on `backend`, `None` when it has no built-in
@@ -584,6 +902,23 @@ pub(crate) fn codex_native_review(req: NativeReviewRequest) -> AskJob {
     if req.inherit_sandbox {
         drop_pairs(&mut args, &CODEX_READ_ONLY);
     }
+    // The snapshot is a linked worktree: its git data is in the
+    // repository's own git directory.
+    let confined = !req.inherit_sandbox && {
+        let git_dir: Vec<PathBuf> = secondo_core::git::common_dir(&req.worktree)
+            .map(|d| git_dir_reads(&d))
+            .unwrap_or_default();
+        codex_confine(
+            &mut args,
+            0,
+            &req.program,
+            &req.worktree,
+            &git_dir,
+            req.profile.as_deref(),
+            req.cli_version.as_deref(),
+            &mut warnings,
+        )
+    };
     let resolved = Resolved {
         model: req.model.clone(),
         effort: req.effort.clone(),
@@ -619,6 +954,7 @@ pub(crate) fn codex_native_review(req: NativeReviewRequest) -> AskJob {
                 .codex_home
                 .iter()
                 .map(|h| ("CODEX_HOME".to_string(), h.display().to_string()))
+                .chain(codex_confined_env(confined))
                 .collect(),
             cwd: req.worktree,
             stdin: None,
@@ -635,6 +971,7 @@ fn toml_string(s: &str) -> String {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
             c => out.push(c),
         }
     }
@@ -887,8 +1224,31 @@ pub(crate) fn codex_job(req: AskRequest) -> AskJob {
         let at = args.len() - tail;
         args.insert(at, "--ephemeral".to_string());
     }
+    // A review or challenge (given secondo's reads) runs confined.
+    let confinable = req
+        .git_reads
+        .as_ref()
+        .filter(|_| req.write == Write::None && !req.inherit_sandbox);
+    let mut confined = false;
     if req.inherit_sandbox {
         drop_pairs(&mut args, &CODEX_READ_ONLY);
+    } else if let Some(reads) = confinable {
+        let files: Vec<PathBuf> = reads
+            .files
+            .iter()
+            .cloned()
+            .chain(reads.git_dir.iter().flat_map(|d| git_dir_reads(d)))
+            .collect();
+        confined = codex_confine(
+            &mut args,
+            tail,
+            &req.program,
+            &req.workspace,
+            &files,
+            req.profile.as_deref(),
+            req.cli_version.as_deref(),
+            &mut warnings,
+        );
     } else {
         codex_write(
             &mut args,
@@ -898,6 +1258,7 @@ pub(crate) fn codex_job(req: AskRequest) -> AskJob {
             req.tmp_dir.as_deref(),
         );
     }
+    let confined_env = codex_confined_env(confined);
     let at = args.len() - tail;
     args.splice(at..at, req.extra_args.iter().cloned());
     AskJob {
@@ -909,6 +1270,7 @@ pub(crate) fn codex_job(req: AskRequest) -> AskJob {
                 .iter()
                 .map(|h| ("CODEX_HOME".to_string(), h.display().to_string()))
                 .chain(tmp_env(&req))
+                .chain(confined_env)
                 .collect(),
             cwd: req.workspace.clone(),
             stdin: Some(req.prompt),
@@ -2045,6 +2407,315 @@ command = 'C:\tools\secondo.exe'
         assert!(dir.path().join("schema.json").is_file());
     }
 
+    /// A Codex review or challenge runs under a permission profile that
+    /// reads the workspace and the job's files, not the read-only sandbox,
+    /// which reads the whole disk (#378).
+    #[cfg(not(windows))]
+    #[test]
+    fn a_codex_review_reads_only_the_workspace_and_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::write(ws.join("inside.md"), "i").unwrap();
+        let diff = dir.path().join("diff.patch");
+        std::fs::write(&diff, "d").unwrap();
+        let globby = dir.path().join("[id].ts");
+        std::fs::write(&globby, "g").unwrap();
+        let gitdir = dir.path().join("repo.git");
+        std::fs::create_dir(&gitdir).unwrap();
+        let spec = dir.path().join("spec.md");
+        std::fs::write(&spec, "s").unwrap();
+        let req = AskRequest {
+            git_reads: Some(GitReads {
+                program: PathBuf::from("/bin/secondo"),
+                files: vec![
+                    diff.clone(),
+                    diff.clone(),
+                    ws.join("inside.md"),
+                    globby.clone(),
+                    // Inside the workspace by name only.
+                    ws.join("../spec.md"),
+                ],
+                git_dir: Some(gitdir.clone()),
+            }),
+            protect: Vec::new(),
+            write_root: None,
+            tmp_dir: None,
+            backend: BackendKind::Codex,
+            program: PathBuf::from("/no/such/codex"),
+            workspace: ws.clone(),
+            prompt: "review".into(),
+            model: None,
+            effort: None,
+            profile: None,
+            codex_home: None,
+            cli_version: Some("codex-cli 0.179.0".into()),
+            structured: None,
+            persist_session: false,
+            resume: None,
+            warnings: vec![],
+            extra_args: vec![],
+            inherit_sandbox: false,
+            write: Write::None,
+        };
+        let profile_name = |args: &[String]| {
+            args.iter()
+                .find_map(|a| a.strip_prefix("default_permissions="))
+                .map(|n| n.trim_matches('"').to_string())
+        };
+        let job = ask_job(req.clone());
+        let args = &job.spec.args;
+        assert!(!args.iter().any(|a| a == "-s"), "{args:?}");
+        assert!(
+            !args.iter().any(|a| a.starts_with("sandbox_mode")),
+            "{args:?}"
+        );
+        // A name of its own, so no configured profile can add rules.
+        let name = profile_name(args).unwrap();
+        assert!(name.starts_with("secondo_read_"), "{name}");
+        assert_ne!(
+            Some(&name),
+            profile_name(&ask_job(req.clone()).spec.args).as_ref()
+        );
+        let table = args
+            .iter()
+            .find_map(|a| a.strip_prefix(&format!("permissions.{name}.filesystem=")))
+            .unwrap();
+        // Valid TOML: no key twice.
+        let parsed: toml::Table = toml::from_str(&format!("t = {table}")).expect(table);
+        let t = parsed["t"].as_table().unwrap();
+        assert_eq!(t[":minimal"].as_str(), Some("read"));
+        // The workspace by path: a resumed session restores its own roots.
+        assert!(!t.contains_key(":workspace_roots"), "{table}");
+        let key = |p: &Path| std::fs::canonicalize(p).unwrap().display().to_string();
+        assert_eq!(t[&key(&ws)].as_str(), Some("read"), "{table}");
+        assert_eq!(t[&key(&spec)].as_str(), Some("read"), "{table}");
+        assert_eq!(t[&key(&diff)].as_str(), Some("read"), "{table}");
+        assert_eq!(t[&key(&gitdir)].as_str(), Some("read"), "{table}");
+        // Covered by the workspace grant, or unsafe as a pattern: left out.
+        assert!(!t.contains_key(&key(&ws.join("inside.md"))), "{table}");
+        assert!(!t.contains_key(&key(&globby)), "{table}");
+        for tmp in ["/tmp", "/var/tmp", "/private/var/tmp"] {
+            if Path::new(tmp).exists() && !cfg!(target_os = "linux") {
+                assert_eq!(t[tmp].as_str(), Some("deny"), "{table}");
+            }
+        }
+        assert!(
+            job.spec
+                .env
+                .contains(&("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()))
+        );
+        let warnings = job.parser.finish(&ok_exit()).warnings;
+        assert!(
+            warnings.iter().any(|w| w.contains("[id].ts")),
+            "{warnings:?}"
+        );
+        // Without confinement: the read-only sandbox, and a warning saying why.
+        for (why, req) in [
+            (
+                "`profile`",
+                AskRequest {
+                    profile: Some("p".into()),
+                    ..req.clone()
+                },
+            ),
+            (
+                "older than",
+                AskRequest {
+                    cli_version: Some("0.170.0".into()),
+                    ..req.clone()
+                },
+            ),
+            (
+                "cannot be read",
+                AskRequest {
+                    cli_version: None,
+                    ..req.clone()
+                },
+            ),
+        ] {
+            let job = ask_job(req);
+            assert!(job.spec.args.windows(2).any(|w| w == ["-s", "read-only"]));
+            assert!(profile_name(&job.spec.args).is_none());
+            assert!(job.spec.env.iter().all(|(k, _)| k != "GIT_CONFIG_GLOBAL"));
+            let warnings = job.parser.finish(&ok_exit()).warnings;
+            assert!(
+                warnings.iter().any(|w| w.contains(why)),
+                "{why}: {warnings:?}"
+            );
+        }
+        // An ask (no secondo reads) is unchanged.
+        let ask = ask_job(AskRequest {
+            git_reads: None,
+            ..req
+        });
+        assert!(ask.spec.args.windows(2).any(|w| w == ["-s", "read-only"]));
+        assert!(ask.spec.env.iter().all(|(k, _)| k != "GIT_CONFIG_GLOBAL"));
+    }
+
+    /// A borrowed object store is read too, or git in the job cannot find
+    /// the objects of a `--shared` clone.
+    #[test]
+    fn git_dir_reads_include_alternates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let store = root.join("store/objects");
+        std::fs::create_dir_all(&store).unwrap();
+        let git = root.join("repo/.git");
+        std::fs::create_dir_all(git.join("objects/info")).unwrap();
+        std::fs::write(
+            git.join("objects/info/alternates"),
+            "# note\n../../../store/objects\n",
+        )
+        .unwrap();
+        assert_eq!(git_dir_reads(&git), [git.clone(), store]);
+    }
+
+    /// A named link is granted as itself and as its target, so the path the
+    /// prompt names opens in Linux's sandbox too.
+    #[cfg(unix)]
+    #[test]
+    fn a_named_link_is_granted_as_spelled_and_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(root.join("ws")).unwrap();
+        std::fs::write(root.join("spec.md"), "s").unwrap();
+        std::os::unix::fs::symlink(root.join("spec.md"), root.join("link.md")).unwrap();
+        let (args, _) = codex_read_profile(
+            Path::new("/no/such/codex"),
+            &root.join("ws"),
+            &[root.join("link.md")],
+            None,
+        );
+        let table = args.last().unwrap();
+        for p in ["spec.md", "link.md"] {
+            assert!(
+                table.contains(&format!(r#""{}"="read""#, root.join(p).display())),
+                "{p}: {table}"
+            );
+        }
+    }
+
+    /// A shared temp directory stays denied when the Codex binary is in it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_program_in_shared_temp_does_not_open_it() {
+        let (args, warnings) = codex_read_profile(
+            Path::new("/tmp/codex"),
+            Path::new("/nonexistent-ws"),
+            &[],
+            None,
+        );
+        let table = args.last().unwrap();
+        assert!(table.contains(r#""/tmp"="deny""#), "{table}");
+        assert!(table.contains(r#""/private/tmp"="deny""#), "{table}");
+        assert!(
+            warnings.iter().any(|w| w.contains("shared temporary")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn toml_strings_escape_control_characters() {
+        let s = toml_string("a\nb\t\"c\\");
+        let parsed: toml::Table = toml::from_str(&format!("k = {s}")).unwrap();
+        assert_eq!(parsed["k"].as_str(), Some("a\nb\t\"c\\"));
+    }
+
+    /// A native Codex review is confined the same way, and reads the
+    /// repository's git directory, since the snapshot is a linked worktree.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_native_codex_review_is_confined() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = |cli_version: Option<&str>| NativeReviewRequest {
+            program: PathBuf::from("/no/such/codex"),
+            worktree: dir.path().to_path_buf(),
+            target: NativeTarget::Base("abc".into()),
+            model: None,
+            effort: None,
+            profile: None,
+            codex_home: None,
+            max_findings: None,
+            extra: Map::new(),
+            dismissals: vec![],
+            warnings: vec![],
+            extra_args: vec![],
+            inherit_sandbox: false,
+            cli_version: cli_version.map(str::to_string),
+        };
+        let job = codex_native_review(req(Some("0.179.0")));
+        assert!(
+            !job.spec.args.iter().any(|a| a.starts_with("sandbox_mode")),
+            "{:?}",
+            job.spec.args
+        );
+        assert!(
+            job.spec
+                .args
+                .iter()
+                .any(|a| a.starts_with("default_permissions=\"secondo_read_"))
+        );
+        assert!(job.spec.env.iter().any(|(k, _)| k == "GIT_CONFIG_GLOBAL"));
+        let old = codex_native_review(req(Some("0.100.0")));
+        assert!(
+            old.spec
+                .args
+                .iter()
+                .any(|a| a == r#"sandbox_mode="read-only""#)
+        );
+        assert!(
+            !old.spec
+                .args
+                .iter()
+                .any(|a| a.starts_with("default_permissions"))
+        );
+    }
+
+    /// The links on the way to the Codex binary, and its install directory,
+    /// are readable, or Codex's sandbox helper cannot start.
+    #[cfg(unix)]
+    #[test]
+    fn the_codex_binary_and_its_links_are_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let release = root.join("pkg/releases/1.0/bin");
+        std::fs::create_dir_all(&release).unwrap();
+        std::fs::write(release.join("codex"), "").unwrap();
+        std::os::unix::fs::symlink(root.join("pkg/releases/1.0"), root.join("pkg/current"))
+            .unwrap();
+        std::fs::create_dir(root.join("bin")).unwrap();
+        std::os::unix::fs::symlink(root.join("pkg/current/bin/codex"), root.join("bin/codex"))
+            .unwrap();
+        let dirs = codex_program_dirs(&root.join("bin/codex"), None);
+        for d in [
+            root.join("bin"),
+            root.join("pkg"),
+            root.join("pkg/releases/1.0"),
+        ] {
+            assert!(dirs.contains(&d), "{d:?} not in {dirs:?}");
+        }
+        // Never the home directory, an ancestor of it, or `/`: a binary in
+        // `~/bin` opens `~/bin` only.
+        std::fs::write(root.join("bin/plain"), "").unwrap();
+        let dirs = codex_program_dirs(&root.join("bin/plain"), Some(&root));
+        assert_eq!(dirs, [root.join("bin")]);
+        let dirs = codex_program_dirs(&root.join("bin/codex"), Some(&root.join("pkg")));
+        assert!(!dirs.contains(&root.join("pkg")), "{dirs:?}");
+        assert!(!dirs.contains(&root), "{dirs:?}");
+        assert!(!dirs.iter().any(|d| d.parent().is_none()), "{dirs:?}");
+        // A link to the home directory is the home directory.
+        let home = root.join("h");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("codex"), "").unwrap();
+        std::os::unix::fs::symlink(&home, root.join("alias")).unwrap();
+        let dirs = codex_program_dirs(&root.join("alias/codex"), Some(&home));
+        assert!(
+            !dirs.contains(&root.join("alias")) && !dirs.contains(&home),
+            "{dirs:?}"
+        );
+    }
+
     #[test]
     fn a_claude_review_reads_git_history_through_secondo_not_a_shell() {
         let dir = tempfile::tempdir().unwrap();
@@ -2052,6 +2723,7 @@ command = 'C:\tools\secondo.exe'
             git_reads: Some(GitReads {
                 program: PathBuf::from("/bin/secondo"),
                 files: vec![PathBuf::from("/jobs/j-1/diff.patch")],
+                git_dir: None,
             }),
             protect: Vec::new(),
             write_root: None,

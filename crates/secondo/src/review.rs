@@ -288,6 +288,31 @@ struct Run {
     read_paths: Vec<PathBuf>,
 }
 
+/// A prepared snapshot and job directory no job owns yet, removed on drop
+/// unless disarmed.
+struct Unowned {
+    worktree: Option<(PathBuf, PathBuf)>,
+    dir: Option<PathBuf>,
+}
+
+impl Unowned {
+    fn disarm(mut self) {
+        self.worktree = None;
+        self.dir = None;
+    }
+}
+
+impl Drop for Unowned {
+    fn drop(&mut self) {
+        if let Some((root, wt)) = self.worktree.take() {
+            git::remove_worktree(&root, &wt);
+        }
+        if let Some(dir) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Envelope, ErrorInfo> {
     let sup = app.supervisor()?;
     let Run {
@@ -322,6 +347,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
             } else {
                 read_paths
             },
+            git_dir: git::common_dir(&cwd).filter(|d| !d.starts_with(&cwd)),
         }),
         // Without it a Claude review or challenge would fall back to the
         // built-in file tools, which read anything (#363, #374).
@@ -351,6 +377,20 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
             return Err(e);
         }
     };
+    // A Codex job is confined only on a version known to support it.
+    // The snapshot and job directory exist but no job owns them yet: if the
+    // server stops during the probe, the guard removes them.
+    let cli_version = if backend == BackendKind::Codex && !inherit_sandbox {
+        let guard = Unowned {
+            worktree: cleanup.clone(),
+            dir: Some(slot.dir.clone()),
+        };
+        let version = secondo_backends::read_version(backend, &program).await.ok();
+        guard.disarm();
+        version
+    } else {
+        None
+    };
     // Findings dismissed earlier in this repository are not raised again.
     let dismissals = crate::dismiss::lookup(app, &workspace);
     let on_finish = cleanup.map(|(root, wt)| {
@@ -371,6 +411,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
             warnings,
             extra_args: common.extra_args.clone().unwrap_or_default(),
             inherit_sandbox,
+            cli_version,
         };
         match native_review_job(backend, req) {
             Some(job) => job,
@@ -399,7 +440,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
             effort: common.effort,
             profile: common.profile,
             codex_home: app.probe.codex_home.clone(),
-            cli_version: None,
+            cli_version,
             structured: Some(Structured {
                 schema: findings::schema(with_assumptions),
                 schema_file: slot.dir.join("schema.json"),

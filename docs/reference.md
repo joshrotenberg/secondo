@@ -202,9 +202,36 @@ directory's files directly, without following symlinks. The history
 tools read the committed history of the repository the workspace is in,
 which for a challenge of a subdirectory is wider than the workspace. With
 `sandbox: inherit` none of this applies: Claude Code's own settings decide.
-Codex runs git in its read-only sandbox and is told to run only those
-commands. That sandbox can read the whole disk, so a Codex review is not
-confined to the snapshot the same way.
+Codex runs git itself and is told to run only those commands. A Codex review
+or challenge, native reviews included, runs under a Codex permission profile
+instead of the read-only sandbox, which can read the whole disk. The profile
+allows reads of:
+
+- the working directory (the snapshot, or the workspace for a challenge of
+  text or `paths`), by its path, so a resumed session does not bring back
+  the roots of an earlier one;
+- the review's diff, the paths a challenge names, and the repository's git
+  directory and any object stores it borrows from;
+- what commands need: Codex's `:minimal` set, the Command Line Tools,
+  `/opt/homebrew`, `/usr/local`, `/nix`, and the directories of the Codex
+  binary and the links to it (never your home directory itself or `/`).
+
+Commands Codex runs in its sandbox can read nothing else, including the
+rest of your home directory, `/tmp` and `/var/tmp`, and can write nothing.
+The profile does not cover MCP servers configured in Codex or commands an
+`allow` rule in your Codex config lets run outside the sandbox. git in the job reads no user config or
+global ignore file. A path whose name Codex would read as a pattern (`[`,
+`*` and the like) cannot be granted, and the result warns about it.
+
+The job keeps the read-only sandbox, with a warning, on Windows, with
+`profile` (a config profile can set its own `sandbox_mode`, which turns
+permission profiles off), with a Codex older than 0.179.0 or whose version
+cannot be read, and when Codex requirements are managed in
+`/etc/codex/requirements.toml`, `/etc/codex/managed_config.toml` or macOS
+managed preferences, since those can replace the profile. Requirements
+managed from the cloud cannot be seen, so check them if your organization
+uses them. `sandbox: inherit` keeps Codex's own config, and
+`secondo_ask` keeps the read-only sandbox.
 
 `native: true` runs Codex's built-in reviewer (`codex exec review`) on the
 same snapshot and maps its findings into the same schema. It always runs on
