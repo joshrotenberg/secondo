@@ -74,7 +74,9 @@ fn handle(host: Host) -> Option<String> {
     // Note mode delivers through UserPromptSubmit even with the inbox off.
     let noting = stop_mode == StopReview::Note && host == Host::Claude;
     let wanted = match kind {
-        Kind::SessionStart => session_on || inbox_on,
+        Kind::SessionStart => {
+            session_on || inbox_on || (stop_mode != StopReview::Off && host == Host::Claude)
+        }
         Kind::SessionEnd => session_on,
         Kind::Inbox => inbox_on || noting,
         // Codex's block-stop output is unverified, and its plugin registers
@@ -118,15 +120,30 @@ fn handle(host: Host) -> Option<String> {
                     now,
                 );
             }
-            if let Some(pid) = host_process {
-                if session_on && event.reannounces() {
-                    for r in db.running_for_host(pid, now).unwrap_or_default() {
-                        lines.push(running_line(&r.info));
-                    }
+            if let Some(pid) = host_process
+                && session_on
+                && event.reannounces()
+            {
+                for r in db.running_for_host(pid, now).unwrap_or_default() {
+                    lines.push(running_line(&r.info));
                 }
-                if inbox_on {
-                    announce(&db, pid, now, &mut lines);
-                }
+            }
+            // The stop gate compares with the tree a new session started
+            // with, so changes made before it never ask for a review. Only
+            // on a fresh start: a resume or compaction keeps the baseline,
+            // and after /clear the last session's ungated changes still
+            // count. After the running-jobs report and before the
+            // announcements, so a slow git costs neither.
+            if stop_mode != StopReview::Off
+                && host == Host::Claude
+                && matches!(event.source.as_deref(), None | Some("startup"))
+                && let Some(id) = &event.session_id
+            {
+                let tree = tree_fingerprint(&cwd).unwrap_or_default();
+                let _ = db.record_stop_baseline(host.as_str(), id, &tree);
+            }
+            if inbox_on && let Some(pid) = host_process {
+                announce(&db, pid, now, &mut lines);
             }
         }
         Kind::SessionEnd => {

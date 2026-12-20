@@ -327,7 +327,9 @@ config with `[hooks] session = false` or `inbox = false`.
   that is already the result of a block (`stop_hook_active`), skips the stop
   while a secondo review for that host is running, fires at most once per
   `stop_review_interval_seconds` (default 600) per session, and does not fire
-  again for the same uncommitted changes. With `stop_review = "note"` the
+  again for the same uncommitted changes. It compares with the working tree
+  the session started with, so uncommitted changes made before the session
+  do not count until the session changes the tree. With `stop_review = "note"` the
   stop is not blocked: the next prompt in that session gets one line
   suggesting `secondo_review`, under the same rules, even with the inbox
   hook off. The Codex plugin does not register it.
