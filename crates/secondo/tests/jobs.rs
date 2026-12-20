@@ -2508,6 +2508,50 @@ async fn trigger_auto_asks_for_reviews_past_the_size_threshold_and_tells_the_use
     let (out, _) = hook(dir.path(), "codex", &commit, &[]);
     assert!(out.is_empty(), "Claude Code only: {out}");
 
+    // A quiet commit prints no ID: HEAD recorded before the call, and its
+    // reflog entry after, show the call made it (#400). The output can say
+    // anything, even `git status`'s "nothing to commit".
+    let call = |id: &str, name: &str, stdout: &str| {
+        event(
+            name,
+            json!({"tool_name": "Bash", "tool_use_id": id,
+                "tool_input": {"command": "git add -A && git commit -q -m quiet && git status"},
+                "tool_response": {"stdout": stdout, "stderr": ""}}),
+        )
+    };
+    let quiet_out = "nothing to commit, working tree clean\n";
+    let (out, _) = hook(dir.path(), "claude", &call("t-1", "PreToolUse", ""), &[]);
+    assert!(out.is_empty(), "PreToolUse prints nothing: {out}");
+    std::fs::write(work.join("notes.txt"), "1\n2\n3\n4\n5\n6\n7\n8\n9\n").unwrap();
+    git(&work, &["commit", "-q", "-am", "quiet"]);
+    let (out, _) = hook(
+        dir.path(),
+        "claude",
+        &call("t-1", "PostToolUse", quiet_out),
+        &[],
+    );
+    let v: Value = serde_json::from_str(out.trim()).expect(&out);
+    assert!(
+        v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("target commit"),
+        "{v}"
+    );
+    // A commit made before the call, which then commits nothing (`git diff
+    // --cached --quiet || git commit -q`), is not this call's.
+    std::fs::write(work.join("notes.txt"), "x\n".repeat(20)).unwrap();
+    git(&work, &["commit", "-q", "-am", "earlier"]);
+    let (out, _) = hook(dir.path(), "claude", &call("t-2", "PreToolUse", ""), &[]);
+    assert!(out.is_empty(), "{out}");
+    let (out, _) = hook(dir.path(), "claude", &call("t-2", "PostToolUse", ""), &[]);
+    assert!(out.is_empty(), "HEAD did not move: {out}");
+    // Without the record (an older plugin), a quiet commit is not counted.
+    std::fs::write(work.join("notes.txt"), "y\n".repeat(20)).unwrap();
+    git(&work, &["commit", "-q", "-am", "unrecorded"]);
+    let (out, _) = hook(dir.path(), "claude", &call("t-3", "PostToolUse", ""), &[]);
+    assert!(out.is_empty(), "no record: {out}");
+
     // A pull request is reviewed apart from the commit, against its base,
     // only when the output shows it was made.
     git(&work, &["update-ref", "refs/remotes/origin/main", "HEAD~1"]);
@@ -2541,6 +2585,37 @@ async fn trigger_auto_asks_for_reviews_past_the_size_threshold_and_tells_the_use
     std::fs::write(work.join("notes.txt"), "manual\n").unwrap();
     let (out, _) = hook(dir.path(), "claude", &event("Stop", json!({})), &[]);
     assert!(out.is_empty(), "manual by default: {out}");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn a_quiet_first_commit_asks_for_a_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("fresh");
+    std::fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "-q", "-b", "main"]);
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[review]\ntrigger = \"auto\"\nauto_min_lines = 1\n",
+    )
+    .unwrap();
+    let call = |name: &str| {
+        json!({"session_id": "s-1", "cwd": work, "hook_event_name": name,
+            "tool_name": "Bash", "tool_use_id": "t-1",
+            "tool_input": {"command": "git add -A && git commit -q -m first"},
+            "tool_response": {"stdout": "", "stderr": ""}})
+    };
+    let (out, _) = hook(dir.path(), "claude", &call("PreToolUse"), &[]);
+    assert!(out.is_empty(), "{out}");
+    std::fs::write(work.join("a.txt"), "1\n2\n").unwrap();
+    git(&work, &["add", "a.txt"]);
+    git(&work, &["commit", "-q", "-m", "first"]);
+    let (out, _) = hook(dir.path(), "claude", &call("PostToolUse"), &[]);
+    assert!(
+        out.contains("target commit"),
+        "the unborn branch's first commit: {out}"
+    );
     server.close().await;
 }
 
