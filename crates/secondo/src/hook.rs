@@ -256,20 +256,28 @@ fn handle(host: Host) -> Option<String> {
                     {
                         continue;
                     }
-                    let report = report_instruction(config.report(crate::config::Verb::Review));
+                    let report = config.report(crate::config::Verb::Review);
                     let n = change.lines;
                     let (ask, shown) = match what {
                         secondo_hooks::Shipped::Commit => (
                             format!(
-                                "secondo: you committed {n} changed lines. Call secondo_review (target commit, commit {}) and wait for it, then fix the findings that hold up in a new commit. {report}",
-                                change.head
+                                "secondo: you committed {n} changed lines. {}",
+                                review_request(
+                                    &format!("target commit, commit {}", change.head),
+                                    "fix the findings that hold up in a new commit",
+                                    report,
+                                )
                             ),
                             format!("secondo: asking for a review of the commit ({n} lines)"),
                         ),
                         secondo_hooks::Shipped::PullRequest { .. } => (
                             format!(
-                                "secondo: you opened a pull request. Call secondo_review (target branch, base {}) and wait for it, then fix the findings that hold up. {report}",
-                                change.base
+                                "secondo: you opened a pull request. {}",
+                                review_request(
+                                    &format!("target branch, base {}", change.base),
+                                    "fix the findings that hold up",
+                                    report,
+                                )
                             ),
                             format!("secondo: asking for a review of the pull request ({n} lines)"),
                         ),
@@ -325,7 +333,14 @@ fn handle(host: Host) -> Option<String> {
                     return None;
                 }
                 let report = config.report(crate::config::Verb::Review);
-                let reason = format!("{STOP_REVIEW_REASON} {}", report_instruction(report));
+                let reason = format!(
+                    "{STOP_REVIEW_REASON} {}",
+                    review_request(
+                        "target working_tree",
+                        "fix the findings that hold up",
+                        report
+                    )
+                );
                 return Some(stop_block(
                     &reason,
                     &format!("secondo: asking for a review of {changed} changed lines"),
@@ -338,18 +353,24 @@ fn handle(host: Host) -> Option<String> {
     output_with(&event.hook_event_name, &lines, &user)
 }
 
-/// What the agent is told to say about the findings, by `report`.
-pub(crate) fn report_instruction(report: crate::config::Report) -> &'static str {
+/// The request a hook makes: review `target`, then act by `report`. Each
+/// level gets its own text, so the request never asks for more than the
+/// level allows (#401):
+/// - silent: `fix`, and say nothing about the review;
+/// - summary: `fix`, then a sentence or two to the user;
+/// - discuss: show the findings and ask before changing anything.
+pub(crate) fn review_request(target: &str, fix: &str, report: crate::config::Report) -> String {
+    let call = format!("Call secondo_review ({target}) and wait for it");
     match report {
-        crate::config::Report::Silent => {
-            "Report level silent: act on the findings without telling the user about them."
-        }
-        crate::config::Report::Summary => {
-            "Report level summary: tell the user in a sentence or two what the review found and what you are doing about it."
-        }
-        crate::config::Report::Discuss => {
-            "Report level discuss: show the user the findings and ask before acting on them."
-        }
+        crate::config::Report::Silent => format!(
+            "{call}, then {fix}. Report level silent: do not mention the review or its findings to the user."
+        ),
+        crate::config::Report::Summary => format!(
+            "{call}, then {fix}. Report level summary: tell the user in a sentence or two what the review found, what you fixed and why you left any others."
+        ),
+        crate::config::Report::Discuss => format!(
+            "{call}, then show the user the findings and ask which to act on before you change anything. Report level discuss."
+        ),
     }
 }
 
@@ -650,6 +671,7 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Report;
 
     #[test]
     fn a_reflog_entry_counts_when_git_commit_made_head() {
@@ -660,5 +682,36 @@ mod tests {
         assert!(!reflog_commit("abc\tcheckout: moving", "abc"));
         assert!(!reflog_commit("abc\treset: moving", "abc"));
         assert!(!reflog_commit("garbage", "abc"));
+    }
+
+    #[test]
+    fn each_report_level_asks_only_for_what_it_allows() {
+        let fix = "fix the findings that hold up";
+        let silent = review_request("target working_tree", fix, Report::Silent);
+        assert!(
+            silent.contains(fix) && silent.contains("do not mention"),
+            "{silent}"
+        );
+        assert!(
+            !silent.contains("say why") && !silent.contains("tell the user"),
+            "{silent}"
+        );
+        let summary = review_request("target working_tree", fix, Report::Summary);
+        assert!(
+            summary.contains(fix) && summary.contains("why you left"),
+            "{summary}"
+        );
+        let discuss = review_request("target working_tree", fix, Report::Discuss);
+        assert!(
+            !discuss.contains(fix),
+            "discuss does not fix first: {discuss}"
+        );
+        assert!(discuss.contains("ask which to act on"), "{discuss}");
+        for r in [silent, summary, discuss] {
+            assert!(
+                r.starts_with("Call secondo_review (target working_tree)"),
+                "{r}"
+            );
+        }
     }
 }

@@ -97,10 +97,10 @@ Hooks also print a line for the user, through the host's `systemMessage`:
 So the user knows secondo is in the loop even when `report = "silent"`.
 
 `[review] report` and `[challenge] report` set how much the agent says about
-findings. Each request a hook makes carries the level, and
+findings. Each request a hook makes is worded for the level, and
 `secondo_backends` reports it under `reviews`. The skill follows it:
 
-- `silent`: act on the findings without comment;
+- `silent`: act on the findings and say nothing about the review;
 - `summary` (the default): a sentence or two on what was found and what the
   agent does about it;
 - `discuss`: show the findings and ask before acting.

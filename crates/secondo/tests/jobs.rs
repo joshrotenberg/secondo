@@ -2462,7 +2462,13 @@ async fn trigger_auto_asks_for_reviews_past_the_size_threshold_and_tells_the_use
     let (out, _) = hook(dir.path(), "claude", &event("Stop", json!({})), &[]);
     let v: Value = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(v["decision"], "block", "{v}");
-    assert!(v["reason"].as_str().unwrap().contains("discuss"), "{v}");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(reason.contains("discuss"), "{v}");
+    // Discuss asks before acting, and does not ask for fixes first (#401).
+    assert!(
+        reason.contains("ask which to act on") && !reason.contains("fix the findings"),
+        "{v}"
+    );
     assert!(
         v["systemMessage"]
             .as_str()
