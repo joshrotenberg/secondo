@@ -467,7 +467,38 @@ const MAX_LINE: usize = 64 * 1024;
 /// What `read` may open: a file in the snapshot, or one of `files` (the
 /// review's diff), after symlinks are resolved. Anything else is refused,
 /// existing or not.
-fn confine(root: &Path, files: &[PathBuf], value: &str) -> Result<PathBuf, String> {
+/// What may be read beyond the root: named files exactly, and named
+/// directories with what is under them. Resolved and classified once, when
+/// the server starts, so a later rename or replacement cannot widen it.
+#[derive(Debug, Clone, Default)]
+pub struct Allowed {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
+impl Allowed {
+    /// The `--file` paths that exist, resolved.
+    pub fn new(paths: &[PathBuf]) -> Allowed {
+        let mut allowed = Allowed::default();
+        for p in paths {
+            let Ok(real) = std::fs::canonicalize(p) else {
+                continue;
+            };
+            if real.is_dir() {
+                allowed.dirs.push(real);
+            } else {
+                allowed.files.push(real);
+            }
+        }
+        allowed
+    }
+
+    fn allows(&self, real: &Path) -> bool {
+        self.files.iter().any(|f| f == real) || self.dirs.iter().any(|d| real.starts_with(d))
+    }
+}
+
+fn confine(root: &Path, files: &Allowed, value: &str) -> Result<PathBuf, String> {
     let refused = || {
         format!(
             "`{value}` is refused: only files in the repository under review (or its \
@@ -498,14 +529,13 @@ fn confine(root: &Path, files: &[PathBuf], value: &str) -> Result<PathBuf, Strin
             },
         );
     };
-    // `root` and `files` were resolved once, when the server started. A
-    // `--file` may be a directory a challenge names.
-    let allowed = real.starts_with(root) || files.iter().any(|f| real.starts_with(f));
+    // `root` and `files` were resolved once, when the server started.
+    let allowed = real.starts_with(root) || files.allows(&real);
     if allowed { Ok(real) } else { Err(refused()) }
 }
 
 /// `read`: lines of a file, numbered.
-fn read_file(root: &Path, files: &[PathBuf], a: &ReadArgs) -> CallToolResult {
+fn read_file(root: &Path, files: &Allowed, a: &ReadArgs) -> CallToolResult {
     let file = match confine(root, files, &a.path) {
         Ok(f) => f,
         Err(e) => return CallToolResult::error(e),
@@ -567,24 +597,25 @@ fn read_file(root: &Path, files: &[PathBuf], a: &ReadArgs) -> CallToolResult {
     CallToolResult::text(out)
 }
 
-pub fn grep_args(a: &GrepArgs) -> Result<Vec<String>, String> {
+/// `git grep` arguments. `plain`: the root is not a git work tree, so its
+/// files are searched as files (`--no-index`).
+pub fn grep_args(a: &GrepArgs, plain: bool) -> Result<Vec<String>, String> {
     if a.pattern.is_empty() || a.pattern.contains('\0') {
         return Err("give a pattern".into());
     }
-    let mut out: Vec<String> = [
-        "grep",
+    let mode: &[&str] = if plain {
+        &["--no-index"]
+    } else {
         // `submodule.recurse` would turn recursion on, which git refuses
         // with `--untracked`.
-        "--no-recurse-submodules",
-        "--untracked",
-        "--line-number",
-        "-I",
-        "--no-color",
-        "--no-textconv",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
+        &["--no-recurse-submodules", "--untracked"]
+    };
+    let mut out: Vec<String> = ["grep"]
+        .iter()
+        .chain(mode)
+        .chain(&["--line-number", "-I", "--no-color", "--no-textconv"])
+        .map(|s| s.to_string())
+        .collect();
     if a.ignore_case {
         out.push("--ignore-case".into());
     }
@@ -606,24 +637,11 @@ pub fn grep_args(a: &GrepArgs) -> Result<Vec<String>, String> {
 
 /// `grep`: matching lines in the snapshot's files, as `path:line:text`.
 async fn grep(root: PathBuf, a: GrepArgs) -> CallToolResult {
-    let args = match grep_args(&a) {
+    // Outside git (a challenge of a plain directory), the files are
+    // searched as files.
+    let args = match grep_args(&a, !in_git_tree(&root).await) {
         Ok(a) => a,
         Err(e) => return CallToolResult::error(e),
-    };
-    let args = if in_git_tree(&root).await {
-        args
-    } else {
-        // Outside git (a challenge of a plain directory): search the files.
-        args.into_iter()
-            .filter(|a| a != "--no-recurse-submodules")
-            .map(|a| {
-                if a == "--untracked" {
-                    "--no-index".into()
-                } else {
-                    a
-                }
-            })
-            .collect()
     };
     match git(&root, &args).await {
         Ok(out) => capped(out),
@@ -697,35 +715,55 @@ async fn in_git_tree(root: &Path) -> bool {
     .is_ok_and(|o| o.trim_ascii() == b"true")
 }
 
-/// The files under `start`, as paths relative to `root` separated by NUL,
-/// like `git ls-files -z`, stopping past `cap` bytes. Symlinks are not
-/// followed and `.git` is skipped.
-fn walk_files(root: &Path, start: &Path, cap: usize) -> Vec<u8> {
+/// The most directory entries one walk looks at.
+const MAX_WALK: usize = 500_000;
+
+/// The files at or under `start`, as `/`-separated paths relative to
+/// `base`, each ended by NUL, like `git ls-files -z`. Symlinks are not
+/// followed (`start` is already resolved) and `.git` is skipped. The flag
+/// says the walk stopped early: past `cap` bytes, `MAX_WALK` entries, or
+/// `TIME_LIMIT`.
+fn walk_files(base: &Path, start: &Path, cap: usize) -> (Vec<u8>, bool) {
+    let deadline = std::time::Instant::now() + TIME_LIMIT;
     let mut out = Vec::new();
+    let push = |p: &Path, out: &mut Vec<u8>| {
+        if let Ok(rel) = p.strip_prefix(base) {
+            let parts: Vec<_> = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect();
+            out.extend_from_slice(parts.join("/").as_bytes());
+            out.push(0);
+        }
+    };
+    if start.is_file() {
+        push(start, &mut out);
+        return (out, false);
+    }
     let mut queue = vec![start.to_path_buf()];
+    let mut seen = 0;
     while let Some(dir) = queue.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            seen += 1;
+            if seen > MAX_WALK || out.len() > cap || std::time::Instant::now() > deadline {
+                return (out, true);
+            }
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
-            let p = entry.path();
             if kind.is_dir() {
                 if entry.file_name() != ".git" {
-                    queue.push(p);
+                    queue.push(entry.path());
                 }
-            } else if let Ok(rel) = p.strip_prefix(root) {
-                out.extend_from_slice(rel.to_string_lossy().as_bytes());
-                out.push(0);
-                if out.len() > cap {
-                    return out;
-                }
+            } else if kind.is_file() {
+                push(&entry.path(), &mut out);
             }
         }
     }
-    out
+    (out, false)
 }
 
 /// The most paths `glob` lists.
@@ -738,7 +776,7 @@ const MAX_LIST: usize = 64 * 1024 * 1024;
 const MAX_PATTERN: usize = 1024;
 
 /// `glob`: the snapshot's files whose paths match, one per line.
-async fn glob(root: PathBuf, a: GlobArgs) -> CallToolResult {
+async fn glob(root: PathBuf, allowed: Allowed, a: GlobArgs) -> CallToolResult {
     if a.pattern.is_empty() || a.pattern.contains('\0') {
         return CallToolResult::error("give a pattern");
     }
@@ -756,32 +794,54 @@ async fn glob(root: PathBuf, a: GlobArgs) -> CallToolResult {
     .map(|s| s.to_string())
     .collect();
     args.push("--".into());
-    if let Some(p) = &a.path {
-        match path(p) {
-            Ok(p) => args.push(p),
+    // A path in the root is listed relative to it; a directory a challenge
+    // names outside it is walked and listed by its full path.
+    let inside = a.path.as_deref().is_none_or(|p| path(p).is_ok());
+    let (walk_from, prefix) = match &a.path {
+        Some(p) if inside => (p.clone(), String::new()),
+        Some(p) => match confine(&root, &allowed, p) {
+            Ok(real) if !real.starts_with(&root) => {
+                let shown = format!("{}/", real.display());
+                (real.display().to_string(), shown)
+            }
+            Ok(_) => {
+                return CallToolResult::error(format!(
+                    "`{p}`: give a path in the repository relative to its root"
+                ));
+            }
             Err(e) => return CallToolResult::error(e),
+        },
+        None => (String::new(), String::new()),
+    };
+    let listed = if inside && in_git_tree(&root).await {
+        if let Some(p) = &a.path {
+            args.push(p.clone());
         }
-    }
-    let listed = if in_git_tree(&root).await {
-        git_capped(&root, &args, MAX_LIST).await
+        git_capped(&root, &args, MAX_LIST).await.map(|o| (o, false))
     } else {
-        let start = match &a.path {
-            Some(p) => match path(p) {
-                Ok(p) => root.join(p),
-                Err(e) => return CallToolResult::error(e),
-            },
-            None => root.clone(),
+        // Not in git, or outside the root: walk the files, confined like
+        // `read`.
+        let start = if walk_from.is_empty() {
+            Ok(root.clone())
+        } else if inside {
+            confine(&root, &Allowed::default(), &walk_from)
+        } else {
+            Ok(PathBuf::from(&walk_from))
         };
-        let root = root.clone();
-        tokio::task::spawn_blocking(move || Ok(walk_files(&root, &start, MAX_LIST)))
+        let start = match start {
+            Ok(s) => s,
+            Err(e) => return CallToolResult::error(e),
+        };
+        let base = if inside { root.clone() } else { start.clone() };
+        tokio::task::spawn_blocking(move || Ok(walk_files(&base, &start, MAX_LIST)))
             .await
             .unwrap_or_else(|e| Err(e.to_string()))
     };
-    let mut out = match listed {
+    let (mut out, walk_cut) = match listed {
         Ok(o) => o,
         Err(e) => return CallToolResult::error(format!("could not list files: {e}")),
     };
-    let cut = out.len() > MAX_LIST;
+    let cut = walk_cut || out.len() > MAX_LIST;
     if cut {
         // The last record may be part of a path.
         let end = out.iter().rposition(|b| *b == 0).unwrap_or(0);
@@ -804,7 +864,7 @@ async fn glob(root: PathBuf, a: GlobArgs) -> CallToolResult {
             entry
         };
         if glob_match(pat, name) {
-            seen.insert(String::from_utf8_lossy(entry).into_owned());
+            seen.insert(format!("{prefix}{}", String::from_utf8_lossy(entry)));
         }
     }
     let total = seen.len();
@@ -826,7 +886,7 @@ async fn glob(root: PathBuf, a: GlobArgs) -> CallToolResult {
     }
     if cut {
         text.push_str(&format!(
-            "[only the first {} MiB of the file list was searched: give a path]\n",
+            "[only part of the file list (at most {} MiB) was searched: give a path]\n",
             MAX_LIST / 1024 / 1024
         ));
     }
@@ -877,13 +937,10 @@ const NOTE: &str = "in the repository under review and returns its output. Reads
 /// The server's tools, each reading `root`; `read` may also open `files`.
 pub fn router(root: PathBuf, files: Vec<PathBuf>) -> McpRouter {
     // Resolved once, so a later rename cannot widen what `read` allows.
-    let real_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    let files: Vec<PathBuf> = files
-        .iter()
-        .filter_map(|f| std::fs::canonicalize(f).ok())
-        .collect();
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let files = Allowed::new(&files);
     let read = {
-        let root = real_root;
+        let (root, files) = (root.clone(), files.clone());
         ToolBuilder::new("read")
             .description(
                 "Reads a file in the snapshot under review (path relative to the repository \
@@ -919,8 +976,8 @@ pub fn router(root: PathBuf, files: Vec<PathBuf>) -> McpRouter {
             )
             .read_only_safe()
             .handler(move |a: GlobArgs| {
-                let root = root.clone();
-                async move { Ok(glob(root, a).await) }
+                let (root, files) = (root.clone(), files.clone());
+                async move { Ok(glob(root, files, a).await) }
             })
             .build()
     };
@@ -1162,7 +1219,7 @@ mod tests {
             std::os::unix::fs::symlink(&outside, root.join("out-dir")).unwrap();
             std::os::unix::fs::symlink(outside.join("canary.txt"), root.join("out-file")).unwrap();
         }
-        let files = vec![std::fs::canonicalize(&diff).unwrap()];
+        let files = Allowed::new(std::slice::from_ref(&diff));
         let read = |p: &str| {
             read_file(
                 &root,
@@ -1223,6 +1280,7 @@ mod tests {
         let glob = |pattern: &str| {
             glob(
                 root.clone(),
+                Allowed::default(),
                 GlobArgs {
                     pattern: pattern.to_string(),
                     path: None,
@@ -1244,13 +1302,13 @@ mod tests {
         let root = dir.path().join("plain");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::create_dir_all(root.join(".git-not")).unwrap();
-        std::fs::write(root.join("src/a.rs"), "// NEEDLE here\n").unwrap();
+        std::fs::write(root.join("src/a.rs"), "// NEEDLE here\n// --untracked\n").unwrap();
         let named = dir.path().join("named");
         std::fs::create_dir(&named).unwrap();
         std::fs::write(named.join("doc.md"), "NAMED\n").unwrap();
         std::fs::write(dir.path().join("canary.txt"), "CANARY\n").unwrap();
         let root = std::fs::canonicalize(&root).unwrap();
-        let files = vec![std::fs::canonicalize(&named).unwrap()];
+        let files = Allowed::new(std::slice::from_ref(&named));
         let read = |p: &str| {
             read_file(
                 &root,
@@ -1276,15 +1334,51 @@ mod tests {
             .await,
         );
         assert!(found.contains("src/a.rs:1:"), "{found}");
-        let rs = glob(
-            root.clone(),
-            GlobArgs {
-                pattern: "*.rs".into(),
-                path: None,
-            },
-        )
-        .await;
+        // A pattern that looks like a flag is searched as given.
+        let flag = text(
+            &grep(
+                root.clone(),
+                GrepArgs {
+                    pattern: "--untracked".into(),
+                    fixed: true,
+                    ..Default::default()
+                },
+            )
+            .await,
+        );
+        assert!(flag.contains("src/a.rs:2:"), "{flag}");
+        let glob = |pattern: &str, path: Option<String>| {
+            glob(
+                root.clone(),
+                files.clone(),
+                GlobArgs {
+                    pattern: pattern.into(),
+                    path,
+                },
+            )
+        };
+        let rs = glob("src/*.rs", None).await;
         assert_eq!(text(&rs), "src/a.rs\n", "{rs:?}");
+        // A file as the scope.
+        assert_eq!(
+            text(&glob("*.rs", Some("src/a.rs".into())).await),
+            "src/a.rs\n"
+        );
+        // The named directory, by its full path.
+        let named_real = std::fs::canonicalize(&named).unwrap();
+        let md = text(&glob("*.md", Some(named.display().to_string())).await);
+        assert_eq!(md, format!("{}/doc.md\n", named_real.display()));
+        // Nothing else outside, directly or through a symlink.
+        let up = glob("*", Some(dir.path().display().to_string())).await;
+        assert!(up.is_error && !text(&up).contains("canary"), "{up:?}");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path(), root.join("up")).unwrap();
+            let via = glob("*.txt", Some("up".into())).await;
+            assert!(via.is_error && !text(&via).contains("canary"), "{via:?}");
+            let all = text(&glob("*.txt", None).await);
+            assert!(!all.contains("canary"), "{all}");
+        }
     }
 
     #[tokio::test]
