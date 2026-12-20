@@ -4186,5 +4186,58 @@ async fn a_signed_out_default_gives_way_to_the_host_provider() {
     let (envelope, is_error, _) = server.call("secondo_review", json!({})).await;
     assert!(!is_error, "{envelope}");
     assert_eq!(envelope["job"]["backend"], "claude");
+    // The result says it was a fresh context and why Codex was passed over.
+    assert_eq!(envelope["job"]["resolved"]["mode"], "fresh", "{envelope}");
+    assert_eq!(
+        envelope["job"]["resolved"]["skipped"],
+        json!([{"backend": "codex", "reason": "signed_out"}])
+    );
+    // `mode: cross` leaves only Codex: it runs though signed out, so the
+    // job reports the real sign-in error.
+    let (envelope, _, _) = server
+        .call("secondo_review", json!({"mode": "cross"}))
+        .await;
+    assert_eq!(envelope["job"]["backend"], "codex", "{envelope}");
+    assert_eq!(
+        envelope["job"]["resolved"]["skipped"],
+        json!([{"backend": "claude", "reason": "mode"}])
+    );
+    server.close().await;
+}
+
+#[tokio::test]
+async fn mode_cross_records_a_different_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n{CODEX_REVIEW}");
+    let mut server = Server::start(
+        dir.path(),
+        &claude_script(),
+        &codex,
+        &[("TEST_CLIENT_NAME", "claude-code")],
+    )
+    .await;
+    let (envelope, is_error, _) = server
+        .call("secondo_review", json!({"mode": "cross"}))
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["backend"], "codex");
+    assert_eq!(envelope["job"]["resolved"]["mode"], "cross");
+    assert!(envelope["job"]["resolved"].get("skipped").is_none());
+    // Naming Codex with `mode: fresh` contradicts it.
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_review",
+            json!({"mode": "fresh", "backend": "codex"}),
+        )
+        .await;
+    assert!(is_error, "{envelope}");
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("contradicts `mode`"),
+        "{envelope}"
+    );
     server.close().await;
 }

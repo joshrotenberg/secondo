@@ -158,6 +158,23 @@ pub struct Resolved {
     /// The CLI version, when probed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cli_version: Option<String>,
+    /// `cross` when the backend is another provider than the host, `fresh`
+    /// when it is the host's own in a new process; absent when the host is
+    /// not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Backends passed over before this one, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<Skipped>,
+}
+
+/// A backend the choice passed over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Skipped {
+    /// `claude` or `codex`.
+    pub backend: String,
+    /// Why: `not_installed`, `signed_out`, `not_allowed` or `mode`.
+    pub reason: String,
 }
 
 /// The backend's own session, so it can be resumed by hand or later with

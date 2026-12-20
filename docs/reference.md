@@ -95,27 +95,37 @@ Secondo narrows the backends in layers ([ADR 12](adr/0012-choose-backends-in-lay
    per-tool `backend` is used as chosen, and a signed-out one reports the
    sign-in error.
 3. **Allowed:** `backends` in the user config or the repository's
-   `.secondo.toml` lists the backends secondo may use. For Claude only in one
-   project, set `backends = ["claude"]` in its `.secondo.toml` (or ask the
-   agent to, through `secondo_config`). A call or `continue_from` that names
-   another backend is refused, and a configured `default_backend`, per-tool
+   `.secondo.toml` lists the backends secondo may use, in order of
+   preference. A tool's table can set its own list (`[review] backends`),
+   which wins over the top-level one. For Claude only in one project, set
+   `backends = ["claude"]` in its `.secondo.toml` (or ask the agent to,
+   through `secondo_config`). A call or `continue_from` that names another
+   backend is refused, and a configured `default_backend`, per-tool
    `backend` or `[review] native = true` that needs another is skipped.
 4. **Strategy:** a backend named in the call wins, then a configured
-   `default_backend` or per-tool `backend`, then the provider that is not the
-   host (Codex from Claude Code, Claude Code from Codex), then the host's
-   own. If every allowed backend that is installed is signed out, the first
-   is used and the job reports the sign-in error.
+   `default_backend` or per-tool `backend`, then the `backends` list in its
+   order. With no list, the provider that is not the host comes first (Codex
+   from Claude Code, Claude Code from Codex), then the host's own. If every
+   allowed backend that is installed is signed out, the first is used and
+   the job reports the sign-in error.
+
+The per-call `mode` says which kind of second opinion to get: `cross` for a
+provider other than the host's (a different model), `fresh` for the host's
+own provider in a new process (the same model without the session's
+context), or `any`, the default. Both are supported setups: a fresh context
+gives an independent view, and a different provider adds a second model. A
+`mode` that no allowed backend meets, a `backend` that contradicts it, or a
+`mode` from a client that does not say which host it is, is refused.
+
+Every job records how it was chosen in `job.resolved`: `mode` is `cross` or
+`fresh` (absent when the host is not known), and `skipped` lists the
+backends passed over, each with a reason: `not_installed`, `signed_out`,
+`not_allowed` or `mode`.
 
 `secondo_backends` reports each layer: installed and sign-in state per
 backend, and under `selection` the allowed list, any configured backends, and
 the default with its reason. `secondo doctor` prints the same. `native` is
-Codex's built-in reviewer and applies only to Codex. The same provider is a supported setup in its own right: Claude
-Code reviewing Claude Code's work gets an independent view, because the
-backend is a new process with none of the session's context. A different
-provider adds a second model on top of that. To choose the same provider,
-pass `backend`, or set `default_backend` in the config (or `backend` under a
-verb table such as `[review]` for that tool only), for example with
-`secondo_config`.
+Codex's built-in reviewer and applies only to Codex.
 
 ## Jobs
 

@@ -10,7 +10,8 @@ mod process;
 pub mod supervisor;
 
 pub use envelope::{
-    Envelope, ErrorCode, ErrorInfo, JobInfo, JobState, NextStep, Resolved, SessionInfo, Usage,
+    Envelope, ErrorCode, ErrorInfo, JobInfo, JobState, NextStep, Resolved, SessionInfo, Skipped,
+    Usage,
 };
 pub use host::{
     alive, ancestors, kill_group, parent_pid, quick_start_time, running, start_time, stop_group,

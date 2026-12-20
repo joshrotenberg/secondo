@@ -44,6 +44,8 @@ impl BackendDefaults {
 pub struct VerbDefaults {
     /// `claude` or `codex`.
     pub backend: Option<BackendKind>,
+    /// Overrides the top-level `backends` list for this verb.
+    pub backends: Option<Vec<BackendKind>>,
     /// How long a call holds before returning a running job.
     pub wait_seconds: Option<u64>,
     /// Hard limit on a job.
@@ -70,6 +72,7 @@ impl VerbDefaults {
     fn over(self, base: VerbDefaults) -> VerbDefaults {
         VerbDefaults {
             backend: self.backend.or(base.backend),
+            backends: self.backends.or(base.backends),
             wait_seconds: self.wait_seconds.or(base.wait_seconds),
             timeout_seconds: self.timeout_seconds.or(base.timeout_seconds),
             max_findings: self.max_findings.or(base.max_findings),
@@ -237,6 +240,14 @@ impl File {
         if self.backends.as_ref().is_some_and(Vec::is_empty) {
             out.push("backends: must list at least one backend".into());
         }
+        for (name, v) in verbs {
+            if v.as_ref()
+                .and_then(|v| v.backends.as_ref())
+                .is_some_and(Vec::is_empty)
+            {
+                out.push(format!("{name}.backends: must list at least one backend"));
+            }
+        }
         let mut at_least_one = |key: String, v: Option<u64>| {
             if v == Some(0) {
                 out.push(format!("{key}: must be at least 1"));
@@ -378,6 +389,18 @@ fn verb_of(file: &File, verb: Verb) -> VerbDefaults {
     .unwrap_or_default()
 }
 
+impl Verb {
+    /// The verb's config table name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Verb::Ask => "ask",
+            Verb::Review => "review",
+            Verb::Challenge => "challenge",
+            Verb::Delegate => "delegate",
+        }
+    }
+}
+
 impl Config {
     /// A config of one file, with no source path.
     #[cfg(test)]
@@ -411,27 +434,55 @@ impl Config {
     /// A configured backend that `backends` does not allow is skipped.
     pub fn backend(&self, verb: Verb) -> Option<BackendKind> {
         self.first(|f| verb_of(f, verb).backend.or(f.default_backend))
-            .filter(|b| self.allows(*b))
+            .filter(|b| self.allows_for(verb, *b))
     }
 
-    /// The backends secondo may use, from the first file that sets
-    /// `backends`; `None` allows every one.
+    /// The top-level `backends` list, in order; `None` allows every one.
     pub fn backends(&self) -> Option<Vec<BackendKind>> {
         self.file.backends.clone().filter(|b| !b.is_empty())
     }
 
-    /// Whether `backends` allows `kind`.
-    pub fn allows(&self, kind: BackendKind) -> bool {
-        self.backends().is_none_or(|b| b.contains(&kind))
+    /// The `backends` list for a verb, in order of preference: in each
+    /// file, the verb's list, then the top-level one. `None` allows every
+    /// backend.
+    pub fn backends_for(&self, verb: Verb) -> Option<Vec<BackendKind>> {
+        self.first(|f| verb_of(f, verb).backends.or_else(|| f.backends.clone()))
+            .filter(|b| !b.is_empty())
     }
 
-    /// The file that sets `backends`, for messages.
+    /// Whether the verb's `backends` list allows `kind`.
+    pub fn allows_for(&self, verb: Verb, kind: BackendKind) -> bool {
+        self.backends_for(verb).is_none_or(|b| b.contains(&kind))
+    }
+
+    /// The file that sets the top-level `backends`, for messages.
     pub fn backends_source(&self) -> String {
+        self.source_of(|f| f.backends.is_some())
+    }
+
+    /// The file and key that set the verb's `backends` list, for messages.
+    pub fn backends_source_for(&self, verb: Verb) -> String {
         // Layers are repository first, sources user first.
+        let mut sources = self.sources.iter().rev();
+        for f in self.layers() {
+            let file = sources
+                .next()
+                .map_or_else(|| "the secondo config".into(), |p| p.display().to_string());
+            if verb_of(f, verb).backends.is_some() {
+                return format!("`{}.backends` in {file}", verb.name());
+            }
+            if f.backends.is_some() {
+                return format!("`backends` in {file}");
+            }
+        }
+        "`backends` in the secondo config".into()
+    }
+
+    fn source_of(&self, set: impl Fn(&File) -> bool) -> String {
         self.layers
             .iter()
             .zip(self.sources.iter().rev())
-            .find(|(f, _)| f.backends.is_some())
+            .find(|(f, _)| set(f))
             .map_or_else(
                 || "the secondo config".into(),
                 |(_, p)| p.display().to_string(),
@@ -886,6 +937,7 @@ mod tests {
         ] {
             let VerbDefaults {
                 backend,
+                backends,
                 wait_seconds,
                 timeout_seconds,
                 max_findings,
@@ -902,7 +954,10 @@ mod tests {
                 assert!(worktree_include.is_some(), "[delegate] worktree_include");
             }
             assert!(
-                backend.is_some() && wait_seconds.is_some() && timeout_seconds.is_some(),
+                backend.is_some()
+                    && backends.is_some()
+                    && wait_seconds.is_some()
+                    && timeout_seconds.is_some(),
                 "[{name}]"
             );
             if name == "review" || name == "challenge" {

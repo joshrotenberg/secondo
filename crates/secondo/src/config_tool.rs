@@ -650,7 +650,10 @@ mod tests {
             c.backends(),
             Some(vec![secondo_backends::BackendKind::Claude])
         );
-        assert!(!c.allows(secondo_backends::BackendKind::Codex));
+        assert!(!c.allows_for(
+            crate::config::Verb::Review,
+            secondo_backends::BackendKind::Codex
+        ));
         assert!(c.backends_source().ends_with(".secondo.toml"));
         // An empty list is a config error, so it is refused.
         let out = run(
