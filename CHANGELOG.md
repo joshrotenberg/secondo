@@ -2,6 +2,60 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.0] - 2026-12-20
+
+### Bug Fixes
+
+- **mcp:** Classify a Codex token refresh that says to sign in again as backend_signed_out ([#312](https://github.com/joshrotenberg/secondo/pull/312))
+- **delegate:** Serialize worktree claim takeover with a file lock ([#336](https://github.com/joshrotenberg/secondo/pull/336))
+- **delegate:** Group paths left out past the .worktreeinclude cap by directory, smallest first ([#339](https://github.com/joshrotenberg/secondo/pull/339))
+- **mcp:** The orphan sweep stops a group with SIGTERM before SIGKILL ([#348](https://github.com/joshrotenberg/secondo/pull/348))
+- **delegate:** Record a worktree_copy path as copied only if something was written ([#353](https://github.com/joshrotenberg/secondo/pull/353))
+- **delegate:** Recognize copies under names the filesystem folds ([#357](https://github.com/joshrotenberg/secondo/pull/357))
+- **cli:** Remove the uninstalled scope's own Claude Code marketplace declaration ([#304](https://github.com/joshrotenberg/secondo/pull/304))
+- **delegate:** Keep worktree_copy paths out of the result branch's history ([#308](https://github.com/joshrotenberg/secondo/pull/308))
+- **config:** Pass over an empty .git directory when finding the repository config ([#315](https://github.com/joshrotenberg/secondo/pull/315))
+- **delegate:** Keep take to commands and put the note in take_note ([#319](https://github.com/joshrotenberg/secondo/pull/319))
+- **delegate:** Keep a worktree_copy file's content out of the result under another name or case ([#324](https://github.com/joshrotenberg/secondo/pull/324))
+- **delegate:** Name .worktreeinclude, not worktree_copy, in warnings for its matches ([#326](https://github.com/joshrotenberg/secondo/pull/326))
+- **delegate:** Keep the shallowest .worktreeinclude matches past the cap and name the ones left out ([#330](https://github.com/joshrotenberg/secondo/pull/330))
+- **delegate:** Match short copies elsewhere only when the run moved or changed the copy ([#331](https://github.com/joshrotenberg/secondo/pull/331))
+- **mcp:** Say a job was stopped by server shutdown, not cancelled by a caller ([#332](https://github.com/joshrotenberg/secondo/pull/332))
+- **mcp:** Stop a backend's process group when its server is killed ([#333](https://github.com/joshrotenberg/secondo/pull/333))
+- **delegate:** Check a worktree_copy source still resolves inside the workspace just before copying ([#334](https://github.com/joshrotenberg/secondo/pull/334))
+- **mcp:** Stop slot waiters when stdin closes ([#335](https://github.com/joshrotenberg/secondo/pull/335))
+- **delegate:** Build the patch and result from a branch its server made before dying ([#337](https://github.com/joshrotenberg/secondo/pull/337))
+- **delegate:** Keep orphaned work when its checkout is no longer the job's repository ([#340](https://github.com/joshrotenberg/secondo/pull/340))
+- **delegate:** Release and refresh a worktree claim only for its own job ([#341](https://github.com/joshrotenberg/secondo/pull/341))
+- **delegate:** Hold the claim lock through cleanup and through removal on finish ([#343](https://github.com/joshrotenberg/secondo/pull/343))
+- **delegate:** Name a continuation's worktree by its resolved path ([#347](https://github.com/joshrotenberg/secondo/pull/347))
+- **delegate:** Say a waiting continuation's worktree was taken over, not that the queue was full ([#349](https://github.com/joshrotenberg/secondo/pull/349))
+- **delegate:** Hold the claim lock while a continuation waits for a slot ([#351](https://github.com/joshrotenberg/secondo/pull/351))
+- **delegate:** End a git call at its deadline when a child holds its output open ([#352](https://github.com/joshrotenberg/secondo/pull/352))
+- **delegate:** Fingerprint worktree_copy files when copying ([#354](https://github.com/joshrotenberg/secondo/pull/354))
+- **delegate:** Keep moved copied symlinks out of the result ([#355](https://github.com/joshrotenberg/secondo/pull/355))
+- **review:** Give quiet backends ten minutes before the idle timeout ([#358](https://github.com/joshrotenberg/secondo/pull/358))
+
+### Documentation
+
+- **mcp:** Explain the workspace argument and point cwd at it ([#295](https://github.com/joshrotenberg/secondo/pull/295))
+- **mcp:** Say how wait values above 600 are handled ([#322](https://github.com/joshrotenberg/secondo/pull/322))
+- **review:** Explain the review model default and where results show it ([#359](https://github.com/joshrotenberg/secondo/pull/359))
+
+### Features
+
+- **delegate:** Read .worktreeinclude for worktree_copy ([#298](https://github.com/joshrotenberg/secondo/pull/298))
+- **delegate:** Collect an orphaned job's partial work before cleanup ([#306](https://github.com/joshrotenberg/secondo/pull/306))
+- **mcp:** Let a paid call wait for a free job slot ([#320](https://github.com/joshrotenberg/secondo/pull/320))
+- **cli:** Install the host plugin from files embedded in the binary ([#325](https://github.com/joshrotenberg/secondo/pull/325))
+- **review:** Allow git reads, mark unconfirmed findings, read changed files first ([#360](https://github.com/joshrotenberg/secondo/pull/360))
+
+### Testing
+
+- **ci:** Count an unreaped zombie as stopped in the process cleanup checks ([#317](https://github.com/joshrotenberg/secondo/pull/317))
+
+
+
 ## [0.2.0] - 2026-12-20
 
 ### Bug Fixes
