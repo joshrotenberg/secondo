@@ -269,8 +269,19 @@ pub fn render_claude(claude_dir: Option<&Path>, workspace: &Path) -> String {
 fn plugin_version_note(manifest: &Path, update: &str) -> Option<String> {
     let manifest = read_json(manifest)?;
     let binary = env!("CARGO_PKG_VERSION");
+    // Major, minor and patch; a pre-release or build suffix is ignored.
+    let numbers = |v: &str| -> Option<Vec<u64>> {
+        v.split(['-', '+'])
+            .next()?
+            .split('.')
+            .map(|n| n.parse().ok())
+            .collect()
+    };
     match manifest.get("version").and_then(Value::as_str) {
         Some(v) if v == binary => None,
+        Some(v) if numbers(v).is_some() && numbers(v) > numbers(binary) => Some(format!(
+            "  plugin version {v} is newer than secondo {binary}; its commands, skills and hooks may expect tools this binary lacks\n  next: update the secondo binary the way you installed it, for example `cargo install secondo`\n"
+        )),
         Some(v) => Some(format!(
             "  plugin version {v} differs from secondo {binary}; its commands, skills and hooks may not match this binary\n  next: {update}\n"
         )),
@@ -610,6 +621,13 @@ mod tests {
         write(&manifest, r#"{"name":"secondo"}"#);
         let out = render_claude(Some(&claude), ws);
         assert!(out.contains("predates versioned releases"), "{out}");
+
+        // A plugin ahead of the binary: update the binary, not the plugin.
+        write(&manifest, r#"{"name":"secondo","version":"999.0.0"}"#);
+        let out = render_claude(Some(&claude), ws);
+        assert!(out.contains("999.0.0 is newer than secondo"), "{out}");
+        assert!(out.contains("cargo install secondo"), "{out}");
+        assert!(!out.contains("claude plugin update"), "{out}");
 
         let codex = dir.path().join("codex");
         write(
