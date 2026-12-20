@@ -746,6 +746,31 @@ async fn challenge_text_with_claude_returns_a_verdict() {
 }
 
 #[tokio::test]
+async fn an_unparseable_review_keeps_its_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    // The plain ask fixture: text, not findings.
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let (envelope, is_error, _) = server
+        .call("secondo_review", json!({"backend": "claude"}))
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert!(envelope["raw"].is_string(), "{envelope}");
+    assert!(
+        envelope["warnings"]
+            .to_string()
+            .contains("output_unparseable"),
+        "{envelope}"
+    );
+    assert_eq!(
+        envelope["result"]["coverage"]["files_reviewed"],
+        json!(["notes.txt"]),
+        "{envelope}"
+    );
+    server.close().await;
+}
+
+#[tokio::test]
 async fn config_native_falls_back_to_claude_when_codex_is_missing() {
     let dir = tempfile::tempdir().unwrap();
     work_repo(dir.path());

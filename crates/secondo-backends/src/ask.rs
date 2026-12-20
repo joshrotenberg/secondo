@@ -357,7 +357,11 @@ impl Shape {
                         }
                         (Some(value), None, warnings)
                     }
-                    _ => (None, Some(text), vec!["output_unparseable".to_string()]),
+                    _ => (
+                        extra_only(extra),
+                        Some(text),
+                        vec!["output_unparseable".to_string()],
+                    ),
                 }
             }
             Shape::NativeReview {
@@ -374,10 +378,31 @@ impl Shape {
                     }
                     (Some(value), None, warnings)
                 }
-                None => (None, Some(text), vec!["output_unparseable".to_string()]),
+                None => (
+                    extra_only(extra),
+                    Some(text),
+                    vec!["output_unparseable".to_string()],
+                ),
             },
         }
     }
+}
+
+impl Shape {
+    /// What secondo knows whatever the backend printed, for a result that
+    /// does not parse.
+    fn known(&self) -> Option<Value> {
+        match self {
+            Shape::Answer => None,
+            Shape::Findings { extra, .. } | Shape::NativeReview { extra, .. } => extra_only(extra),
+        }
+    }
+}
+
+/// What secondo knows whatever the backend printed (coverage, reviewer),
+/// kept beside `raw` when the output does not parse.
+fn extra_only(extra: &Map<String, Value>) -> Option<Value> {
+    (!extra.is_empty()).then(|| Value::Object(extra.clone()))
 }
 
 /// Where `codex exec review` looks.
@@ -1179,6 +1204,7 @@ impl OutputParser for ClaudeParser {
                 if !self.unparsed.is_empty() && parsed.raw.is_none() {
                     parsed.raw = Some(self.unparsed.join("\n"));
                     parsed.warnings.push("output_unparseable".to_string());
+                    parsed.result = parsed.result.take().or_else(|| self.shape.known());
                 }
                 if exit.stopped.is_none() && parsed.result.is_none() && parsed.raw.is_none() {
                     parsed.error = Some(backend_failed(exit, "claude"));
@@ -1333,8 +1359,8 @@ impl OutputParser for CodexParser {
             ..Parsed::default()
         };
         let answer = self.final_answer.or(self.last_message);
+        let shape = self.shape.unwrap_or(Shape::Answer);
         if let Some(answer) = answer {
-            let shape = self.shape.unwrap_or(Shape::Answer);
             let (result, raw, warnings) = shape.result(answer, None);
             parsed.result = result;
             parsed.raw = raw;
@@ -1343,6 +1369,7 @@ impl OutputParser for CodexParser {
         if !self.unparsed.is_empty() && parsed.raw.is_none() {
             parsed.raw = Some(self.unparsed.join("\n"));
             parsed.warnings.push("output_unparseable".to_string());
+            parsed.result = parsed.result.take().or_else(|| shape.known());
         }
         let failure = self.failure.clone();
         if exit.stopped.is_none() {
@@ -1692,9 +1719,33 @@ command = 'C:\tools\secondo.exe'
         p.line(r#"{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Looks fine to me."}}"#);
         let parsed = Box::new(p).finish(&ok_exit());
         assert!(parsed.error.is_none());
-        assert!(parsed.result.is_none());
+        // Coverage is known whatever the backend printed.
+        assert_eq!(
+            parsed.result,
+            Some(json!({"coverage": {"files_reviewed": ["notes.txt"]}}))
+        );
         assert_eq!(parsed.raw.as_deref(), Some("Looks fine to me."));
         assert!(parsed.warnings.iter().any(|w| w == "output_unparseable"));
+    }
+
+    #[test]
+    fn stdout_that_is_not_json_keeps_coverage() {
+        let mut p = CodexParser::new(vec![], findings_shape());
+        p.line("not an event");
+        let parsed = Box::new(p).finish(&ok_exit());
+        assert_eq!(parsed.raw.as_deref(), Some("not an event"));
+        assert_eq!(
+            parsed.result,
+            Some(json!({"coverage": {"files_reviewed": ["notes.txt"]}}))
+        );
+        let mut p = ClaudeParser::new(None, vec![], findings_shape());
+        p.line("not an event");
+        let parsed = Box::new(p).finish(&ok_exit());
+        assert_eq!(parsed.raw.as_deref(), Some("not an event"));
+        assert_eq!(
+            parsed.result,
+            Some(json!({"coverage": {"files_reviewed": ["notes.txt"]}}))
+        );
     }
 
     #[test]
