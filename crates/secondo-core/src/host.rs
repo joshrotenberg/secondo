@@ -71,11 +71,16 @@ pub fn running(pid: u32) -> bool {
         return false;
     }
     #[cfg(target_os = "linux")]
-    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        // The state follows the command name, which is in parentheses and
-        // may itself hold spaces or parentheses.
-        if let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) {
-            return rest.split_whitespace().next() != Some("Z");
+    if let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) {
+        // The fields follow the command name, which is in parentheses and
+        // may hold spaces, parentheses or bytes that are not UTF-8. A
+        // zombie main thread with other threads left is still working, so
+        // only a zombie with one thread counts as stopped.
+        if let Some(i) = stat.iter().rposition(|&b| b == b')') {
+            let rest = String::from_utf8_lossy(&stat[i + 1..]);
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            // Field 3 is the state and field 20 the thread count.
+            return !(fields.first() == Some(&"Z") && fields.get(17) == Some(&"1"));
         }
     }
     true
@@ -287,7 +292,6 @@ pub fn parent_pid() -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     /// An exited child that is not reaped yet is a zombie: alive to signal
     /// 0, but not running (#303).
     #[cfg(target_os = "linux")]
@@ -296,17 +300,18 @@ mod tests {
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let pid = child.id();
         for _ in 0..100 {
-            if !running(pid) {
+            if !super::running(pid) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(alive(pid), "not reaped yet");
-        assert!(!running(pid));
+        assert!(super::alive(pid), "not reaped yet");
+        assert!(!super::running(pid));
         child.wait().unwrap();
-        assert!(running(std::process::id()));
+        assert!(super::running(std::process::id()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn start_time_is_stable_and_alive_works() {
         let me = std::process::id();

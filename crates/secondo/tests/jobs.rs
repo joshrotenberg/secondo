@@ -1482,7 +1482,7 @@ async fn a_killed_servers_jobs_are_stopped_by_the_next_server() {
     first.child.wait().await.unwrap();
     // SIGKILL gives the server no chance to clean up: the backend survives.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(secondo_core::alive(pid), "backend died with the server");
+    assert!(alive(pid), "backend died with the server");
 
     // Its own fakes: on Linux the running fake binary cannot be overwritten.
     let other = dir.path().join("second");
