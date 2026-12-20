@@ -588,9 +588,11 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         tokio::task::spawn_blocking(move || {
             let mut start = git::prepare_delegate(&ws, base.as_deref(), include, &d, &wt)?;
             let (copied, mut warnings) = git::copy_ignored(&start, &ws, &copy, &from_include);
-            let (fingerprints, unprinted) = git::copy_fingerprints(&start, &copied);
-            warnings.extend(unprinted);
-            start.copied_blobs = fingerprints;
+            let fingerprints = git::copy_fingerprints(&start, &copied);
+            warnings.extend(fingerprints.warnings);
+            start.copied_blobs = fingerprints.blobs;
+            start.copied_links = fingerprints.links;
+            start.copied_lf_digests = fingerprints.lf_digests;
             start.copied = copied;
             Ok((start, warnings))
         })
@@ -1279,6 +1281,8 @@ mod tests {
             includes_uncommitted: true,
             copied: vec![],
             copied_blobs: vec![],
+            copied_links: vec![],
+            copied_lf_digests: vec![],
         };
         let apply = &take_steps(&start, "secondo/j-1")[0];
         let out = std::process::Command::new("sh")
