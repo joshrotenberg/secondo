@@ -234,6 +234,34 @@ fn plugin_install_runs_the_host_cli() {
         .output()
         .unwrap();
     assert!(!out.status.success());
+
+    // --scope means nothing for a snippet, as for Codex.
+    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+        .args(["plugin", "install", "--host", "other", "--scope", "local"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--scope is for Claude Code"));
+
+    // `all` with one host missing says it skipped it.
+    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+        .args(["plugin", "install", "--host", "all"])
+        .env("SECONDO_CODEX_BIN", &fake)
+        .env_remove("SECONDO_CLAUDE_BIN")
+        .env("PATH", dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("Skipping claude: not found on PATH (or set SECONDO_CLAUDE_BIN)."),
+        "{stdout}"
+    );
 }
 
 #[test]
