@@ -1,0 +1,84 @@
+# Delegate
+
+`secondo_delegate` is experimental in 0.1. It takes a `task` and runs the
+other agent in a temporary git worktree under the state directory. The
+worktree starts at `HEAD` plus your uncommitted changes and untracked files
+(`include_uncommitted`, on by default), or at `base`. Your working tree, index
+and branch are not touched.
+
+Writes are limited to the worktree. When `workspace` is a subdirectory of
+the repository, the agent runs in the worktree's copy of it and may still
+write anywhere in the worktree.
+
+- **Codex** runs with `workspace-write`, with `/tmp` and `$TMPDIR` taken out
+  of its writable roots; the job gets its own `TMPDIR` in the job directory,
+  removed when the job ends. The job's writable roots are set to the worktree
+  and that directory, so `writable_roots` from your own Codex config do not
+  apply to it.
+- **Claude Code** runs with `acceptEdits` and file edits allowed only under
+  the worktree (`Edit(./**)`). Bash runs inside Claude Code's sandbox with
+  `failIfUnavailable` (so on Linux without bubblewrap or socat the job fails
+  and names them), with unsandboxed commands off and no write access to your
+  repository's `.git` at all. Claude Code's sandbox also lets Bash write in
+  its own temporary directory, `/tmp/claude-<uid>` (it sets `TMPDIR` there),
+  which other Claude Code sessions on the machine share; secondo cannot
+  narrow that. On Windows, where that sandbox does not exist, Bash is not
+  allowed and the result says so.
+
+Neither agent can stage or commit in the worktree; secondo commits the
+changes to the job branch. `sandbox: "inherit"` leaves sandboxing to the
+CLI's own config, and `sandbox: "full"` needs `allow_full_access = true` in
+the user config.
+
+The worktree has your tracked files (and, by default, your uncommitted and
+untracked ones), but not ignored ones. List those the task needs in
+`worktree_copy`, such as `[".env", "node_modules"]`, relative to the
+workspace; `[delegate] worktree_copy` in the config adds to it. They are
+copied (cloned on APFS and on Linux filesystems with reflinks) before the
+backend starts, up to 200,000 files or 120 seconds. A path that leaves the
+workspace or names `.git` is refused. A path that the job's base commit does
+not ignore, that has tracked files, or whose place in the worktree is taken
+is skipped with a warning. Copies never go in the job's commit, even if the
+run edits `.gitignore`. Inside a copied directory only files, directories
+and, on Unix, symlinks are copied.
+
+When the job ends, secondo commits what is left in the worktree to the branch
+`secondo/<job-id>`, removes the worktree and keeps the branch. The result adds
+`branch`, `commit` (the branch tip), `base`, `changed_files`, `diff_stat`,
+`diff` (the resource URI) and
+`take`, the commands to bring the change in: `git cherry-pick` or
+`git diff --no-relative ... | git -C "$(git rev-parse --show-toplevel)" apply`,
+which applies from the repository root so that a run from a subdirectory does
+not skip files outside it. The commands assume a POSIX shell or PowerShell. A job that changed nothing makes no branch. Work
+from a job that failed or timed out is collected the same way.
+
+To build on a delegate job, pass its ID as `continue_from`. secondo
+resumes that job's backend session in a fresh worktree at the same path
+(Claude Code finds a session by its directory), starting from the earlier
+result. The new work goes on a new branch on top of the earlier one; the
+result names `continued_from`, and its `take` brings in the whole chain.
+The backend and workspace come from the earlier job, and `base` and
+`include_uncommitted` do not apply. A chain is linear: a job can be
+continued once, so continue the latest job in the chain, one at a time. A
+second `continue_from` on the same job is refused and names the job to
+continue instead, and one started while another is still running is
+refused until that one ends. Delegate jobs keep their backend session for
+this, so they show up in the CLI's own session list.
+
+The result also lists the shell commands the backend ran: `commands` (the
+first 100, each with `command` cut to 300 characters, `exit_code` and
+`status`), `commands_total` and `commands_resource`, which has them all
+(up to 2,000, each up to 2,000 characters; a cut one has `truncated`). They
+come from the CLI's event log: Claude Code `Bash` tool calls and Codex
+`command_execution` items. Claude Code reports an exit code only for a
+failed command, read from its "Exit code N" message. `status` is
+`completed`, `failed`, `declined` (refused before it ran), `background`
+(started in the background; its outcome is not in the log) or `unknown`
+(still running when the job stopped).
+
+When a server starts, it removes worktree directories that jobs left behind
+(a killed server, say) an hour after the job ended, and deletes the `secondo/<job-id>` branches of
+delegate jobs that finished more than `[delegate] branch_ttl_days` ago
+(default 7, user config only, 0 keeps them). A branch that moved past the
+commit secondo made, or that is checked out, rebased or bisected, is kept. A
+user config that fails to load deletes no branches.

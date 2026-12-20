@@ -1,0 +1,126 @@
+# Reference
+
+Tools, jobs, reviews, sessions, resources and `secondo doctor`. Setup is in the
+[README](../README.md); delegate, hooks and configuration have their own pages.
+
+## secondo doctor
+
+`secondo doctor` reports which backend CLIs are installed, their versions and
+whether they are signed in, then checks the config files, the state directory
+and the host plugins. It runs only each CLI's `--version` and status command,
+never a model. The report starts like this:
+
+```text
+claude: 2.1.353 (tested), signed in (claude.ai)
+  path: /Users/you/.local/bin/claude
+codex: 0.177.4 (tested), signed in (ChatGPT)
+  path: /Users/you/.local/bin/codex
+config:
+  user: /Users/you/.config/secondo/config.toml (none)
+  ...
+```
+
+It exits 1 when:
+
+- no installed backend can run a job (none is installed, or every installed
+  one reports it is signed out);
+- `SECONDO_CLAUDE_BIN` or `SECONDO_CODEX_BIN` points at a missing file;
+- on macOS and Linux, Claude Code is older than 2.1.83 (the first release
+  that refuses to run Bash when its sandbox cannot start) or its version
+  cannot be read or compared; `secondo_delegate` refuses sandboxed work on
+  such a Claude Code;
+- a setup check prints a `problem:` line.
+
+## Choosing a backend
+
+Without a `backend` argument, secondo picks the provider that is not the host:
+Codex from Claude Code, Claude Code from Codex. If that one is not installed,
+it uses the host's own provider; `secondo_backends` shows which are
+installed. The same provider is a supported setup in its own right: Claude
+Code reviewing Claude Code's work gets an independent view, because the
+backend is a new process with none of the session's context. To choose it,
+pass `backend`, or set `default_backend` in the config (or `backend` under a
+verb table such as `[review]` for that tool only), for example with
+`secondo_config`.
+
+## Jobs
+
+A call holds for up to `wait_seconds` (default 120, at most 600). If the job
+is still running then, the result names it, and `secondo_job_result`
+collects it later. Every job runs in its own process group (a Job Object on
+Windows), and cancel, timeout, an inactivity watchdog and server exit kill
+the whole tree.
+
+## Reviews
+
+A review reads a snapshot, not the live tree. Secondo records the changes as a
+commit built from a copy of the index (untracked files included, your index and
+tree untouched), checks it out in a detached worktree under the state
+directory, and removes the worktree when the job ends. The diff goes to a file
+in the job directory; past `max_diff_bytes` (default 1 MiB) it is cut and
+`coverage.truncated` is set. Binary files, symlinks and submodules are listed
+in `coverage.files_skipped` with the reason. Both backends return the same
+findings schema: `verdict`, `summary`, and findings with `severity`
+(`critical`, `high`, `medium`, `low`), `confidence`, `file`, lines, `body` and
+`recommendation`, each with an `id` and a `fingerprint` that secondo adds.
+
+`native: true` runs Codex's built-in reviewer (`codex exec review`) on the
+same snapshot and maps its findings into the same schema. It always runs on
+Codex: when the configured or default backend is Claude Code, the review moves
+to Codex and the result warns; an explicit `backend: "claude"` with
+`native: true` is refused. `native = true` in config applies only to reviews
+whose named, configured or default backend is Codex, and in 0.1.0 it needs
+Codex installed: without it the review fails with `backend_missing`
+([#268](https://github.com/joshrotenberg/secondo/issues/268)). Codex's reviewer reports no confidence or
+recommendation field, and it takes no instructions together with a commit or
+base, so `focus`, `context`, `context_paths` and `from_job` are dropped with a
+warning.
+
+## Context and sessions
+
+Every paid tool takes `context` (text), `context_paths` (files packed into
+the prompt, each cut at 256 KiB and 1 MiB in all) and `from_job` (a finished
+job whose result is added to the prompt, for example a review to discuss).
+`continue_from` resumes a backend session instead of starting fresh: give a
+secondo job ID, or a Claude Code session ID or Codex thread ID with
+`backend`. Asks, and challenges of text or files, keep their sessions;
+reviews do not, so they cannot be continued. An unknown session is
+`session_not_found`; secondo never silently starts over.
+
+## Resources and prompts
+
+For clients that read MCP resources, each job's files are available by URI:
+
+| Resource | Contents |
+|---|---|
+| `secondo://jobs/{id}/result` | The result envelope as JSON: final once the job has finished, its current state while it runs |
+| `secondo://jobs/{id}/log` | The backend's raw output, one JSON event per line; the last 1 MiB |
+| `secondo://jobs/{id}/diff` | The diff a review (or a challenge of git changes) read, or the change a delegate job made |
+| `secondo://jobs/{id}/commands` | The shell commands a delegate job's backend ran, as JSON |
+
+Resources are read on demand; secondo does not offer resource subscriptions.
+
+For hosts without the plugin's slash commands, the server also offers one MCP
+prompt per verb. Each returns an instruction to call the matching tool:
+
+| Prompt | Arguments |
+|---|---|
+| `secondo_ask` | `question` (required) |
+| `secondo_review` | `target` (`working_tree`, `staged`, `branch` or `commit`), `base` (needed for `branch`), `commit`, `focus` |
+| `secondo_challenge` | `subject` (required, text), `focus` |
+| `secondo_delegate` | `task` (required), `from_job` |
+
+## Feedback
+
+In Claude Code, `/secondo:feedback` drafts a bug report, feature request or
+comment, shows it to you, and opens the issue only after you say so. In
+Codex, ask for secondo feedback and the `secondo-feedback` skill does the
+same. Without a host, open an
+[issue](https://github.com/joshrotenberg/secondo/issues/new/choose) and paste
+the output of `secondo feedback`.
+
+It prints the secondo and backend versions, the OS, the `secondo doctor`
+report and the last 10 jobs (ID, kind, backend, state, duration, error code,
+sandbox), with your home directory shown as `~`. It holds no prompts,
+results or job error messages. Read it before you post it: the doctor report
+names your config and repository paths and quotes config file errors.
