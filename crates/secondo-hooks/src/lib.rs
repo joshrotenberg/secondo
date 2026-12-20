@@ -186,7 +186,16 @@ pub fn user_line(info: &JobInfo, envelope: Option<&Envelope>) -> String {
 
 /// The envelope in a `PostToolUse` response of a secondo tool: the
 /// envelope itself, its `structuredContent`, or a text block holding it.
+/// Claude Code sends an MCP tool's result as a JSON string (#399), which
+/// is parsed first.
 pub fn envelope_in(response: &Value) -> Option<Envelope> {
+    if let Some(text) = response.as_str() {
+        let parsed = serde_json::from_str::<Value>(text).ok()?;
+        // Once: a string inside the string is not a response.
+        return (!parsed.is_string())
+            .then(|| envelope_in(&parsed))
+            .flatten();
+    }
     let try_value = |v: &Value| serde_json::from_value::<Envelope>(v.clone()).ok();
     if let Some(e) = try_value(response).filter(|e| e.job.is_some() || e.error.is_some()) {
         return Some(e);
@@ -416,6 +425,20 @@ pub fn output_with(event_name: &str, lines: &[String], user: &[String]) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_envelope_sent_as_a_json_string_is_read() {
+        let envelope = json!({"ok": true, "job": {"id": "j-1", "kind": "review",
+            "state": "completed", "backend": "codex", "workspace": "/w",
+            "resolved": {"sandbox": "read_only", "mode": "cross"},
+            "created_at": "2026-12-20T00:00:00Z"}});
+        let text = envelope.to_string();
+        let found = envelope_in(&Value::String(text.clone())).expect("string form");
+        assert_eq!(found.job.unwrap().id, "j-1");
+        // A string holding a string is not an envelope; nor is plain text.
+        assert!(envelope_in(&Value::String(Value::String(text).to_string())).is_none());
+        assert!(envelope_in(&json!("not json")).is_none());
+    }
     use secondo_core::{ErrorCode, ErrorInfo, Resolved};
 
     fn info(state: JobState, kind: &str) -> JobInfo {
