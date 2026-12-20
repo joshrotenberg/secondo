@@ -2681,6 +2681,9 @@ async fn delegate_copies_ignored_paths_into_the_worktree() {
     std::fs::create_dir_all(work.join("node_modules/pkg")).unwrap();
     std::fs::write(work.join("node_modules/pkg/index.js"), "x\n").unwrap();
     std::fs::write(work.join("fresh.txt"), "untracked\n").unwrap();
+    // A link to a directory, copied as is, is not something the run made.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("pkg", work.join("node_modules/alias")).unwrap();
     // The run copies what it sees into tracked files, so the branch shows it.
     let codex = format!(
         "#version codex-cli 0.177.4\n#copy .env=seen-env.txt\n#copy node_modules/pkg/index.js=seen-pkg.txt\n#write node_modules/pkg/extra.js=made by the run\n#write .gitignore=# emptied by the run\n{CODEX_FIXTURE}"
@@ -2743,7 +2746,7 @@ async fn delegate_copies_ignored_paths_into_the_worktree() {
     );
     // A file the run made under a copied path is named, not the copies.
     assert!(
-        warnings.contains("left out 1 file(s) the run created or changed under worktree_copy paths, which never go in the commit: node_modules/pkg/extra.js"),
+        warnings.contains("left out 1 file(s) the run created or changed under worktree_copy paths (compared with the workspace now), which never go in the commit: node_modules/pkg/extra.js"),
         "{warnings}"
     );
     // The run emptied .gitignore; the copies still stay out of the commit.

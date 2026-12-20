@@ -378,6 +378,39 @@ pub fn protected_git_paths(worktree: &Path) -> Vec<PathBuf> {
     vec![common]
 }
 
+/// Whether two paths hold the same entry, without following links: two
+/// links with the same target, or two regular files with the same bytes
+/// (sizes compared first).
+fn same_entry(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) else {
+        return false;
+    };
+    if ma.file_type().is_symlink() && mb.file_type().is_symlink() {
+        return std::fs::read_link(a).ok() == std::fs::read_link(b).ok();
+    }
+    if !(ma.is_file() && mb.is_file()) || ma.len() != mb.len() {
+        return false;
+    }
+    same_bytes(a, b).unwrap_or(false)
+}
+
+/// Compare two files in chunks.
+fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let (mut fa, mut fb) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    let (mut ba, mut bb) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    loop {
+        let n = fa.read(&mut ba)?;
+        if n == 0 {
+            return Ok(fb.read(&mut bb[..1])? == 0);
+        }
+        fb.read_exact(&mut bb[..n])?;
+        if ba[..n] != bb[..n] {
+            return Ok(false);
+        }
+    }
+}
+
 /// The repository root of `workspace`.
 pub fn repo_root(workspace: &Path) -> Result<PathBuf, ErrorInfo> {
     git_line(workspace, &["rev-parse", "--show-toplevel"], &[])
@@ -1375,19 +1408,15 @@ pub fn collect_delegate(
             .collect();
         // What the run made there: staged files that are not a plain copy
         // of the workspace's file.
-        let mut args = vec!["diff", "--cached", "--name-only", "-z", "--"];
+        // Against the base, where nothing under them was tracked, so files
+        // the run committed itself count too.
+        let mut args = vec!["diff", "--cached", "--name-only", "-z", &start.base, "--"];
         args.extend(paths.iter().map(String::as_str));
         let staged = run_wt(&args, &[]).map_err(|e| fail("git diff --cached failed", e))?;
         left_out_under_copies = staged
             .split('\0')
             .filter(|n| !n.is_empty())
-            .filter(|n| {
-                let made = wt.join(n);
-                let source = root.join(n);
-                !made.is_file()
-                    || !source.is_file()
-                    || std::fs::read(&made).ok() != std::fs::read(&source).ok()
-            })
+            .filter(|n| !same_entry(&wt.join(n), &root.join(n)))
             .map(str::to_string)
             .collect();
         let mut args = vec!["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--"];
@@ -1620,7 +1649,8 @@ pub fn copy_ignored(start: &DelegateStart, paths: &[PathBuf]) -> (Vec<PathBuf>, 
             // An untracked file of the workspace that include_uncommitted
             // brought in (as part of the snapshot commit) is there already.
             let present = start.includes_uncommitted
-                && wt.join(rel).exists()
+                && src.is_file()
+                && wt.join(rel).is_file()
                 && git(&start.repo_root, &["ls-files", "--", &shown], &[])
                     .is_ok_and(|out| out.trim().is_empty());
             warnings.push(if present {
@@ -1859,6 +1889,30 @@ pub fn remove_worktree(root: &Path, worktree: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_entry_compares_links_and_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n);
+        std::fs::write(p("a"), "same").unwrap();
+        std::fs::write(p("b"), "same").unwrap();
+        std::fs::write(p("c"), "diff").unwrap();
+        std::fs::write(p("d"), "longer").unwrap();
+        assert!(same_entry(&p("a"), &p("b")));
+        assert!(!same_entry(&p("a"), &p("c")));
+        assert!(!same_entry(&p("a"), &p("d")));
+        assert!(!same_entry(&p("a"), &p("missing")));
+        #[cfg(unix)]
+        {
+            std::fs::create_dir(p("dir")).unwrap();
+            std::os::unix::fs::symlink("dir", p("l1")).unwrap();
+            std::os::unix::fs::symlink("dir", p("l2")).unwrap();
+            std::os::unix::fs::symlink("a", p("l3")).unwrap();
+            assert!(same_entry(&p("l1"), &p("l2")));
+            assert!(!same_entry(&p("l1"), &p("l3")));
+            assert!(!same_entry(&p("l3"), &p("a")), "a link is not its target");
+        }
+    }
 
     fn run(dir: &Path, args: &[&str]) {
         git(dir, args, &SNAPSHOT_IDENTITY).unwrap();

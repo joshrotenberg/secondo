@@ -690,8 +690,8 @@ fn collect(
                     shown.push(&more);
                 }
                 envelope.warnings.push(format!(
-                    "left out {n} file(s) the run created or changed under worktree_copy paths, \
-                     which never go in the commit: {}",
+                    "left out {n} file(s) the run created or changed under worktree_copy paths \
+                     (compared with the workspace now), which never go in the commit: {}",
                     shown.join(", ")
                 ));
             }
