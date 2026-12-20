@@ -1523,10 +1523,12 @@ async fn sigterm_stops_the_server_and_its_jobs() {
     assert!(status.success(), "{status}");
     assert!(gone(pid).await, "backend {pid} outlived the server");
     let db = secondo_core::db::Db::open(&dir.path().join("state").join("state.db")).unwrap();
-    assert_eq!(
-        db.get(&id).unwrap().unwrap().info.state.as_str(),
-        "cancelled"
-    );
+    let record = db.get(&id).unwrap().unwrap();
+    assert_eq!(record.info.state.as_str(), "cancelled");
+    // The result says the server stopped it, not that someone cancelled
+    // it (#328).
+    let error = record.envelope.unwrap().error.unwrap();
+    assert!(error.message.contains("when it shut down"), "{error:?}");
 }
 
 #[cfg(unix)]

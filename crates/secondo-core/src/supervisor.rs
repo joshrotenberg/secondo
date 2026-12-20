@@ -1132,10 +1132,15 @@ impl Supervisor {
         let mut parsed = parser.finish(&exit);
         let state = match stopped {
             Some(StopReason::Cancelled) => {
-                parsed.error = Some(ErrorInfo::new(
-                    ErrorCode::JobCancelled,
-                    "the job was cancelled",
-                ));
+                // A server shutting down cancels its jobs: say so, so a host
+                // does not tell the user they cancelled it (#328).
+                let message = if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+                    "the secondo server stopped this job when it shut down (no one called \
+                     secondo_job_cancel); any partial output is included"
+                } else {
+                    "the job was cancelled"
+                };
+                parsed.error = Some(ErrorInfo::new(ErrorCode::JobCancelled, message));
                 JobState::Cancelled
             }
             Some(StopReason::Timeout) => {
