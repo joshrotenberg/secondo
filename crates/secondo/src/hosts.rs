@@ -130,7 +130,19 @@ pub fn render_state(dir: Result<&Path, &str>) -> (String, bool) {
     let _ = writeln!(out, "  directory: {}", dir.display());
     if !dir.exists() {
         // Created on the first paid call; check the nearest parent instead.
-        let parent = dir.ancestors().find(|p| p.exists());
+        // The nearest entry that is there at all: a broken symlink counts,
+        // and blocks creation as a file does.
+        let parent = dir
+            .ancestors()
+            .find(|p| std::fs::symlink_metadata(p).is_ok());
+        if let Some(p) = parent.filter(|p| !p.is_dir()) {
+            let _ = writeln!(
+                out,
+                "  problem: cannot be created: {} is not a directory",
+                p.display()
+            );
+            return (out, false);
+        }
         let ok = parent.is_some_and(writable);
         if ok {
             let _ = writeln!(out, "  not created yet; it will be on the first job");
@@ -138,6 +150,10 @@ pub fn render_state(dir: Result<&Path, &str>) -> (String, bool) {
             let _ = writeln!(out, "  problem: cannot be created");
         }
         return (out, ok);
+    }
+    if !dir.is_dir() {
+        let _ = writeln!(out, "  problem: not a directory");
+        return (out, false);
     }
     if !writable(dir) {
         let _ = writeln!(out, "  problem: not writable");
@@ -504,6 +520,30 @@ mod tests {
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn state_dir_that_is_a_file_is_not_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state");
+        std::fs::write(&file, "").unwrap();
+        let (out, ok) = render_state(Ok(&file));
+        assert!(!ok && out.contains("problem: not a directory"), "{out}");
+        let (out, ok) = render_state(Ok(&file.join("secondo")));
+        assert!(
+            !ok && out.contains("cannot be created:") && out.contains("is not a directory"),
+            "{out}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_dir_that_is_a_broken_symlink_cannot_be_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("state");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &link).unwrap();
+        let (out, ok) = render_state(Ok(&link));
+        assert!(!ok && out.contains("is not a directory"), "{out}");
     }
 
     #[test]

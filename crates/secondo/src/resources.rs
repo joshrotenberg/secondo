@@ -130,7 +130,7 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
             "Job diff",
             "diff.patch",
             "text/x-diff",
-            "The diff a review job (or a challenge of git changes) read.",
+            "The diff a review job (or a challenge of git changes) read, or the change a delegate job made.",
             false,
         ),
         file(
