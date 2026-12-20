@@ -57,6 +57,16 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - run: cargo package --locked --workspace
+      - name: Every crate ships the license texts
+        run: |
+          for dir in crates/*/; do
+            crate=$(basename "$dir")
+            for f in LICENSE-MIT LICENSE-APACHE; do
+              cmp "$f" "$dir$f"
+              cargo package --list --locked -p "$crate" | grep -qx "$f" \
+                || { echo "$crate does not package $f"; exit 1; }
+            done
+          done
 
   deny:
     name: cargo-deny
