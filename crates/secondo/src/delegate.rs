@@ -587,7 +587,10 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         let include = cont.is_none() && input.include_uncommitted.unwrap_or(true);
         tokio::task::spawn_blocking(move || {
             let mut start = git::prepare_delegate(&ws, base.as_deref(), include, &d, &wt)?;
-            let (copied, warnings) = git::copy_ignored(&start, &ws, &copy, &from_include);
+            let (copied, mut warnings) = git::copy_ignored(&start, &ws, &copy, &from_include);
+            let (fingerprints, unprinted) = git::copy_fingerprints(&start, &copied);
+            warnings.extend(unprinted);
+            start.copied_blobs = fingerprints;
             start.copied = copied;
             Ok((start, warnings))
         })
@@ -1275,6 +1278,7 @@ mod tests {
             git_dir: repo.join(".git"),
             includes_uncommitted: true,
             copied: vec![],
+            copied_blobs: vec![],
         };
         let apply = &take_steps(&start, "secondo/j-1")[0];
         let out = std::process::Command::new("sh")
