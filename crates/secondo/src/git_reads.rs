@@ -1387,7 +1387,7 @@ mod tests {
         // The named directory, by its full path.
         let named_real = std::fs::canonicalize(&named).unwrap();
         let md = text(&glob("*.md", Some(named.display().to_string())).await);
-        assert_eq!(md, format!("{}/doc.md\n", named_real.display()));
+        assert_eq!(md, format!("{}\n", named_real.join("doc.md").display()));
         // Nothing else outside, directly or through a symlink.
         let up = glob("*", Some(dir.path().display().to_string())).await;
         assert!(up.is_error && !text(&up).contains("canary"), "{up:?}");
