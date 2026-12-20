@@ -1,5 +1,42 @@
 //! The `secondo` binary: `serve`, `hook`, `doctor` and the CLI verbs.
 
+/// `print!` that does not panic when stdout is closed, as in
+/// `secondo doctor | head -1`: the rest of the output is dropped. Any other
+/// write error (a full disk) stops the command with a message.
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        crate::written(write!(std::io::stdout().lock(), $($arg)*));
+    }};
+}
+
+/// `println!` that does not panic when stdout is closed.
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        crate::written(writeln!(std::io::stdout().lock(), $($arg)*));
+    }};
+}
+
+/// `eprintln!` that does not panic when stderr is closed (`2>&1 | head`).
+macro_rules! errln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
+/// A closed reader drops the rest of the output; another write error
+/// stops the command.
+pub(crate) fn written(result: std::io::Result<()>) {
+    if let Err(e) = result
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        errln!("secondo: could not write the output: {e}");
+        std::process::exit(1);
+    }
+}
+
 mod config;
 mod config_tool;
 mod context;
@@ -139,7 +176,7 @@ fn main() -> ExitCode {
                 },
         } => return plugin::uninstall(host, scope, dry_run),
         Cmd::Version => {
-            println!("secondo {}", env!("CARGO_PKG_VERSION"));
+            outln!("secondo {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
         other => other,
@@ -150,7 +187,7 @@ fn main() -> ExitCode {
     {
         Ok(runtime) => runtime.block_on(real_main(command)),
         Err(e) => {
-            eprintln!("secondo: could not start the async runtime: {e}");
+            errln!("secondo: could not start the async runtime: {e}");
             ExitCode::FAILURE
         }
     }
@@ -178,7 +215,7 @@ async fn real_main(command: Cmd) -> ExitCode {
             let doctor = format!("{}{setup}", doctor::render(&probes));
             let state_dir = secondo_core::default_state_dir().ok();
             let jobs = feedback::recent_jobs(state_dir.as_deref());
-            print!(
+            out!(
                 "{}",
                 feedback::render(
                     &probes,
@@ -193,14 +230,14 @@ async fn real_main(command: Cmd) -> ExitCode {
             let Some(probes) = probe_or_interrupt().await else {
                 return ExitCode::from(130);
             };
-            print!("{}", doctor::render(&probes));
+            out!("{}", doctor::render(&probes));
             let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let (report, setup_ok) = hosts::render_setup(
                 &hosts::SetupPaths::from_env(),
                 &cwd,
                 config::user_path().as_deref(),
             );
-            print!("{report}");
+            out!("{report}");
             let overridden: Vec<_> = [
                 secondo_backends::BackendKind::Claude,
                 secondo_backends::BackendKind::Codex,

@@ -216,7 +216,7 @@ pub fn run_steps(
 ) -> Result<Vec<String>, String> {
     let mut warnings = Vec::new();
     for step in steps {
-        println!("$ {program} {}", step.args.join(" "));
+        outln!("$ {program} {}", step.args.join(" "));
         if dry_run {
             continue;
         }
@@ -270,7 +270,7 @@ fn hosts_for_all(cmd: &str) -> Result<Vec<Host>, String> {
             Ok(_) => found.push(host),
             // A broken override is a mistake to point out, not an absent host.
             Err(e) if host.override_bin().is_some() => {
-                eprintln!("{cmd}: warning: skipping {}: {e}", host.name());
+                errln!("{cmd}: warning: skipping {}: {e}", host.name());
             }
             Err(_) => {}
         }
@@ -298,10 +298,16 @@ fn act_on(
     let all = steps(host, action, scope);
     let run = |steps: &[Step]| {
         run_steps(program, steps, dry_run, |args| {
+            // The child's stdout is passed on through secondo, so a closed
+            // reader (`| head`) cannot stop a step that did its work.
             Command::new(program)
                 .args(args)
-                .status()
-                .map(|s| s.success())
+                .stdout(std::process::Stdio::piped())
+                .output()
+                .map(|o| {
+                    out!("{}", String::from_utf8_lossy(&o.stdout));
+                    o.status.success()
+                })
                 .map_err(|e| e.to_string())
         })
     };
@@ -316,7 +322,7 @@ fn act_on(
             Host::Claude => format!("claude's {} scope", scope.unwrap_or(Scope::User).as_str()),
             Host::Codex => "codex".to_string(),
         };
-        println!("secondo's plugin is not installed in {place}; nothing to remove.");
+        outln!("secondo's plugin is not installed in {place}; nothing to remove.");
     } else {
         warnings.extend(run(plugin_step)?);
     }
@@ -333,7 +339,7 @@ fn act_on(
         match left {
             Some(v) if v.is_empty() => {}
             Some(v) => {
-                println!(
+                outln!(
                     "Kept the {MARKETPLACE_NAME} marketplace: Claude Code still has {} other install(s) of secondo, in another scope or project.",
                     v.len()
                 );
@@ -361,7 +367,7 @@ fn act(action: Action, hosts: &[Host], scope: Option<Scope>, dry_run: bool) -> E
             match host.locate() {
                 Ok(path) => path.display().to_string(),
                 Err(e) => {
-                    eprintln!("{cmd}: {e}");
+                    errln!("{cmd}: {e}");
                     failed = true;
                     continue;
                 }
@@ -370,16 +376,16 @@ fn act(action: Action, hosts: &[Host], scope: Option<Scope>, dry_run: bool) -> E
         match act_on(host, action, &program, scope, dry_run) {
             Ok(warnings) => {
                 for w in warnings {
-                    eprintln!("{cmd}: warning: {w}");
+                    errln!("{cmd}: warning: {w}");
                 }
                 if action == Action::Install && host == Host::Codex {
-                    println!(
+                    outln!(
                         "Codex runs plugin hooks only after you trust them: open /hooks in Codex and trust secondo's."
                     );
                 }
             }
             Err(e) => {
-                eprintln!("{cmd}: {e}");
+                errln!("{cmd}: {e}");
                 failed = true;
             }
         }
@@ -389,16 +395,16 @@ fn act(action: Action, hosts: &[Host], scope: Option<Scope>, dry_run: bool) -> E
     }
     match action {
         Action::Install => {
-            println!("secondo needs the secondo binary on PATH; `secondo doctor` checks the setup.")
+            outln!("secondo needs the secondo binary on PATH; `secondo doctor` checks the setup.")
         }
-        Action::Uninstall => println!("Done; the secondo binary and its state are left in place."),
+        Action::Uninstall => outln!("Done; the secondo binary and its state are left in place."),
     }
     ExitCode::SUCCESS
 }
 
 fn check_scope(host: Host, scope: Option<Scope>, cmd: &str) -> Result<(), ExitCode> {
     if host == Host::Codex && scope.is_some() {
-        eprintln!("{cmd}: --scope is for Claude Code; Codex plugins have no scope");
+        errln!("{cmd}: --scope is for Claude Code; Codex plugins have no scope");
         return Err(ExitCode::from(2));
     }
     Ok(())
@@ -408,7 +414,7 @@ fn check_scope(host: Host, scope: Option<Scope>, cmd: &str) -> Result<(), ExitCo
 pub fn install(host: PluginHost, scope: Option<Scope>, dry_run: bool) -> ExitCode {
     let one = match host {
         PluginHost::Other => {
-            println!("Add this to your MCP client's config:\n\n{OTHER_SNIPPET}");
+            outln!("Add this to your MCP client's config:\n\n{OTHER_SNIPPET}");
             return ExitCode::SUCCESS;
         }
         PluginHost::Claude => Some(Host::Claude),
@@ -442,7 +448,7 @@ fn run(action: Action, one: Option<Host>, scope: Option<Scope>, dry_run: bool) -
         None => match hosts_for_all(&cmd) {
             Ok(hosts) => hosts,
             Err(e) => {
-                eprintln!("{cmd}: {e}");
+                errln!("{cmd}: {e}");
                 return ExitCode::FAILURE;
             }
         },
@@ -452,7 +458,7 @@ fn run(action: Action, one: Option<Host>, scope: Option<Scope>, dry_run: bool) -
     let hosts: Vec<Host> = if one.is_none() && matches!(scope, Some(Scope::Project | Scope::Local))
     {
         if hosts.contains(&Host::Codex) {
-            println!(
+            outln!(
                 "Skipping codex: --scope project|local is for Claude Code, and Codex plugins are user-wide."
             );
         }
