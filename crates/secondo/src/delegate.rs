@@ -592,6 +592,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
             warnings.extend(fingerprints.warnings);
             start.copied_blobs = fingerprints.blobs;
             start.copied_links = fingerprints.links;
+            start.copied_lf_digests = fingerprints.lf_digests;
             start.copied = copied;
             Ok((start, warnings))
         })
@@ -1281,6 +1282,7 @@ mod tests {
             copied: vec![],
             copied_blobs: vec![],
             copied_links: vec![],
+            copied_lf_digests: vec![],
         };
         let apply = &take_steps(&start, "secondo/j-1")[0];
         let out = std::process::Command::new("sh")
