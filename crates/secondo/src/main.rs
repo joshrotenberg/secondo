@@ -1,5 +1,22 @@
 //! The `secondo` binary: `serve`, `hook`, `doctor` and the CLI verbs.
 
+/// `print!` that does not panic when stdout is closed, as in
+/// `secondo doctor | head -1`: the rest of the output is dropped.
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stdout().lock(), $($arg)*);
+    }};
+}
+
+/// `println!` that does not panic when stdout is closed.
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout().lock(), $($arg)*);
+    }};
+}
+
 mod config;
 mod config_tool;
 mod context;
@@ -139,7 +156,7 @@ fn main() -> ExitCode {
                 },
         } => return plugin::uninstall(host, scope, dry_run),
         Cmd::Version => {
-            println!("secondo {}", env!("CARGO_PKG_VERSION"));
+            outln!("secondo {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
         other => other,
@@ -178,7 +195,7 @@ async fn real_main(command: Cmd) -> ExitCode {
             let doctor = format!("{}{setup}", doctor::render(&probes));
             let state_dir = secondo_core::default_state_dir().ok();
             let jobs = feedback::recent_jobs(state_dir.as_deref());
-            print!(
+            out!(
                 "{}",
                 feedback::render(
                     &probes,
@@ -193,14 +210,14 @@ async fn real_main(command: Cmd) -> ExitCode {
             let Some(probes) = probe_or_interrupt().await else {
                 return ExitCode::from(130);
             };
-            print!("{}", doctor::render(&probes));
+            out!("{}", doctor::render(&probes));
             let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let (report, setup_ok) = hosts::render_setup(
                 &hosts::SetupPaths::from_env(),
                 &cwd,
                 config::user_path().as_deref(),
             );
-            print!("{report}");
+            out!("{report}");
             let overridden: Vec<_> = [
                 secondo_backends::BackendKind::Claude,
                 secondo_backends::BackendKind::Codex,

@@ -155,3 +155,27 @@ fn hook_help_prints_help() {
         );
     }
 }
+
+#[test]
+fn doctor_exits_quietly_when_stdout_is_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+        .arg("doctor")
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("CODEX_HOME", dir.path().join("codex-home"))
+        .env("CLAUDE_CONFIG_DIR", dir.path().join("claude-home"))
+        .env("SECONDO_STATE_DIR", dir.path().join("state"))
+        .env("SECONDO_CLAUDE_BIN", dir.path().join("no-claude"))
+        .env("SECONDO_CODEX_BIN", dir.path().join("no-codex"))
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    // The doctor's own status: no backend can run here.
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+}
