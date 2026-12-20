@@ -82,8 +82,10 @@ the stop gate's limits:
 - none while a review for that host is running;
 - one request per commit (or per head and base for a pull request).
 
-The commit and pull request triggers read Claude Code's `PreToolUse` (for
-`Bash` only) and `PostToolUse` events. Codex support waits on a check that its TUI shows a hook's
+The commit and pull request triggers read Claude Code's `PreToolUse` and
+`PostToolUseFailure` (both for `Bash` only) and `PostToolUse` events. A call
+that commits and then fails, such as `git commit -q && git push` with the
+push refused, still asks for a review of the commit. Codex support waits on a check that its TUI shows a hook's
 `systemMessage` (#390). Each request can start a paid review.
 
 ## What the user sees

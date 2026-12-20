@@ -106,7 +106,7 @@ impl Event {
         match self.hook_event_name.as_str() {
             "SessionStart" => Kind::SessionStart,
             "SessionEnd" => Kind::SessionEnd,
-            "UserPromptSubmit" | "PostToolUse" => Kind::Inbox,
+            "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure" => Kind::Inbox,
             "Stop" => Kind::Stop,
             "PreToolUse" => Kind::BeforeTool,
             _ => Kind::Other,
