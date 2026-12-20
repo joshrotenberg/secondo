@@ -615,7 +615,7 @@ impl Supervisor {
     /// already running across every server.
     pub fn start(self: &Arc<Self>, mut req: JobRequest) -> Result<JobInfo, ErrorInfo> {
         let on_finish = req.on_finish.take();
-        match self.start_inner(req, on_finish, false) {
+        match self.start_inner(req, on_finish, false, &|| true) {
             Ok(info) => Ok(info),
             Err(Refused::Error(e)) => Err(e),
             // Handed back only when asked to keep it.
@@ -640,7 +640,15 @@ impl Supervisor {
         let result = loop {
             // One last try at the deadline takes a slot freed before it.
             let last = Instant::now() >= deadline;
-            match self.start_inner(req, on_finish, true) {
+            // Asked once a slot is found, inside the write transaction: a
+            // try that waited for the lock past the deadline, or past a
+            // cancel or shutdown, takes no slot.
+            let admit = || {
+                !self.is_closing()
+                    && (wait.is_zero()
+                        || (Instant::now() <= deadline + SLOT_POLL && keep_waiting()))
+            };
+            match self.start_inner(req, on_finish, true, &admit) {
                 Ok(info) => break Ok(info),
                 Err(Refused::Error(e)) => break Err(e),
                 Err(Refused::Full(r, f)) => {
@@ -659,6 +667,14 @@ impl Supervisor {
         self.waiting
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         result
+    }
+
+    /// Refuse new jobs from now on, and stop calls waiting for a slot,
+    /// without cancelling running jobs: for when the client has gone and
+    /// [`Supervisor::shutdown`] comes once the requests have drained.
+    pub fn close_admission(&self) {
+        self.closing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn is_closing(&self) -> bool {
@@ -691,6 +707,7 @@ impl Supervisor {
         mut req: JobRequest,
         mut on_finish: Option<OnFinish>,
         keep_when_full: bool,
+        admit: &dyn Fn() -> bool,
     ) -> Result<JobInfo, Refused> {
         let cleanup = |on_finish: &mut Option<OnFinish>| {
             if let Some(f) = on_finish.take() {
@@ -719,7 +736,7 @@ impl Supervisor {
         };
         let inserted = self
             .db
-            .insert_job_within_limit(&info, &self.server_id, self.max_jobs(), now_ms())
+            .insert_job_admitted(&info, &self.server_id, self.max_jobs(), now_ms(), admit)
             .map_err(|e| ErrorInfo::new(ErrorCode::Internal, e));
         let inserted = match inserted {
             Ok(inserted) => inserted,

@@ -562,6 +562,57 @@ async fn a_call_can_wait_for_a_free_job_slot() {
     busy.close().await;
 }
 
+#[tokio::test]
+async fn closing_stdin_stops_a_slot_wait_and_removes_its_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let limit = [("SECONDO_MAX_JOBS", "1")];
+    let mut busy = Server::start(dir.path(), "#hang\n", &codex_script(), &limit).await;
+    let (first, _, _) = busy
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "wait_seconds": 0}),
+        )
+        .await;
+    assert_eq!(first["job"]["state"], "running");
+
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let work = work_repo(&other);
+    let env = [
+        ("SECONDO_MAX_JOBS", "1"),
+        ("SECONDO_STATE_DIR", state.to_str().unwrap()),
+    ];
+    let mut waiting = Server::start(&other, &claude_script(), &codex_script(), &env).await;
+    waiting
+        .send(
+            json!({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {
+                "name": "secondo_delegate",
+                "arguments": {"task": "t", "workspace": work, "backend": "codex",
+                              "wait_for_slot_seconds": 120},
+            }}),
+        )
+        .await;
+    // The delegate prepares its worktree, then waits for the slot.
+    for _ in 0..100 {
+        if worktrees_left(dir.path()) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(worktrees_left(dir.path()), 1, "the delegate worktree");
+
+    // The client goes away: the server stops the wait and exits.
+    drop(waiting.stdin.take());
+    let status = tokio::time::timeout(Duration::from_secs(10), waiting.child.wait())
+        .await
+        .expect("the server exits once stdin closes")
+        .unwrap();
+    assert!(status.success(), "{status:?}");
+    assert_eq!(worktrees_left(dir.path()), 0, "the worktree is removed");
+    busy.close().await;
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .args(args)
