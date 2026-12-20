@@ -296,11 +296,16 @@ fn handle(host: Host) -> Option<String> {
                         .any(|n| t.ends_with(n))
                 })
                 && let Some(envelope) = event.tool_response.as_ref().and_then(envelope_in)
-                && let Some(info) = &envelope.job
-                && (info.kind == "review" || info.kind == "challenge")
-                && info.state != secondo_core::JobState::Running
+                && let Some(claimed) = &envelope.job
+                // Only a job secondo recorded, told from its own record: a
+                // tool of another server with the same name could return
+                // anything (#404).
+                && let Ok(Some(record)) = db.get(&claimed.id)
+                && record.info.kind == claimed.kind
+                && (record.info.kind == "review" || record.info.kind == "challenge")
+                && record.info.state.is_terminal()
             {
-                user.push(user_line(info, Some(&envelope)));
+                user.push(user_line(&record.info, record.envelope.as_ref()));
             }
         }
         Kind::Stop => {

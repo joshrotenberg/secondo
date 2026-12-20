@@ -2629,35 +2629,48 @@ async fn a_quiet_first_commit_asks_for_a_review() {
 async fn a_finished_review_from_a_tool_call_is_shown_to_the_user() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
-    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
-    let envelope = json!({"ok": true,
-        "job": {"id": "j-1", "kind": "review", "state": "completed", "backend": "codex",
-            "workspace": work, "resolved": {"sandbox": "read_only", "mode": "cross"},
-            "created_at": "2026-12-20T00:00:00Z"},
-        "result": {"verdict": "needs_attention", "findings": [{"title": "t"}]}});
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let (envelope, is_error, _) = server
+        .call("secondo_review", json!({"workspace": work}))
+        .await;
+    assert!(!is_error, "{envelope}");
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
     let event = json!({"session_id": "s-1", "cwd": work, "hook_event_name": "PostToolUse",
         "tool_name": "mcp__plugin_secondo_secondo__secondo_review",
         "tool_response": [{"type": "text", "text": envelope.to_string()}]});
     let (out, ok) = hook(dir.path(), "claude", &event, &[]);
     assert!(ok);
-    let v: Value = serde_json::from_str(out.trim()).unwrap();
-    assert_eq!(
-        v["systemMessage"], "secondo: j-1 review on codex (cross) completed: 1 finding",
+    let v: Value = serde_json::from_str(out.trim()).expect(&out);
+    let line = v["systemMessage"].as_str().unwrap();
+    assert!(
+        line.starts_with(&format!("secondo: {id} review on ")) && line.contains("completed"),
         "{v}"
     );
     // Collected later with secondo_job_result: shown the same way.
     let mut later = event.clone();
     later["tool_name"] = json!("mcp__secondo__secondo_job_result");
     let (out, _) = hook(dir.path(), "claude", &later, &[]);
-    assert!(out.contains("j-1 review on codex"), "{out}");
+    assert!(out.contains(&format!("{id} review on")), "{out}");
     // Claude Code sends the result as a JSON string (#399).
     let mut string_form = event.clone();
     string_form["tool_response"] = json!(envelope.to_string());
     let (out, _) = hook(dir.path(), "claude", &string_form, &[]);
-    assert!(
-        out.contains("j-1 review on codex (cross) completed"),
-        "{out}"
-    );
+    assert!(out.contains(&format!("{id} review on")), "{out}");
+
+    // A job secondo never ran, from another server's tool with the same
+    // name, shows nothing (#404); nor does a recorded job under another kind.
+    let mut forged = envelope.clone();
+    forged["job"]["id"] = json!("j-forged");
+    let mut spoof = event.clone();
+    spoof["tool_response"] = json!(forged.to_string());
+    let (out, _) = hook(dir.path(), "claude", &spoof, &[]);
+    assert!(out.is_empty(), "unrecorded job: {out}");
+    let mut relabelled = envelope.clone();
+    relabelled["job"]["kind"] = json!("challenge");
+    let mut spoof = event.clone();
+    spoof["tool_response"] = json!(relabelled.to_string());
+    let (out, _) = hook(dir.path(), "claude", &spoof, &[]);
+    assert!(out.is_empty(), "kind does not match the record: {out}");
     server.close().await;
 }
 
