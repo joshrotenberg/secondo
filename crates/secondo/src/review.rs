@@ -283,6 +283,9 @@ struct Run {
     persist_session: bool,
     /// The backend session to resume.
     resume: Option<String>,
+    /// Files and directories outside `cwd` the backend may read: the paths
+    /// a challenge names.
+    read_paths: Vec<PathBuf>,
 }
 
 async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Envelope, ErrorInfo> {
@@ -303,20 +306,25 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
         warnings,
         persist_session,
         resume,
+        read_paths,
     } = run;
     // A review reads a snapshot, so it may run git reads in it (issue 153).
-    let git_reads = match (kind == "review" && cleanup.is_some())
-        .then(std::env::current_exe)
-        .transpose()
-    {
+    // A challenge reads repository content too, from a snapshot or the
+    // workspace, so its reads are served the same way (#374).
+    let served = (kind == "review" && cleanup.is_some()) || kind == "challenge";
+    let git_reads = match served.then(std::env::current_exe).transpose() {
         Ok(program) => program.map(|program| GitReads {
             program,
-            // The review's diff, which the prompt names (written by
-            // `git::prepare` into the job directory).
-            files: vec![slot.dir.join("diff.patch")],
+            // The diff, which the prompt names (written by `git::prepare`
+            // into the job directory), or the paths a challenge names.
+            files: if cleanup.is_some() {
+                vec![slot.dir.join("diff.patch")]
+            } else {
+                read_paths
+            },
         }),
-        // Without it a Claude review would fall back to the built-in file
-        // tools, which read outside the snapshot (#363).
+        // Without it a Claude review or challenge would fall back to the
+        // built-in file tools, which read anything (#363, #374).
         Err(e) if backend == BackendKind::Claude => {
             if let Some((root, wt)) = &cleanup {
                 git::remove_worktree(root, wt);
@@ -324,7 +332,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
             let _ = std::fs::remove_dir_all(&slot.dir);
             return Err(ErrorInfo::new(
                 ErrorCode::Internal,
-                format!("could not find the secondo binary to serve the review's reads: {e}"),
+                format!("could not find the secondo binary to serve the job's reads: {e}"),
             ));
         }
         Err(_) => None,
@@ -619,6 +627,7 @@ async fn start_review(
         warnings: packed.warnings.clone(),
         persist_session: false,
         resume: None,
+        read_paths: Vec::new(),
         native: native.then(|| match target {
             Target::Branch { .. } => NativeTarget::Base(prepared.base.clone()),
             _ => NativeTarget::Commit(prepared.snapshot.clone()),
@@ -766,6 +775,7 @@ async fn start_challenge(
         // Challenges of text or files keep their session for continue_from.
         persist_session: subject.target.is_none(),
         resume: resume.map(|r| r.session),
+        read_paths: Vec::new(),
     };
 
     let mut prepared = None;
@@ -779,6 +789,7 @@ async fn start_challenge(
         run.prompt = findings::challenge_prompt(&Subject::Text(text), context, focus);
     } else if let Some(paths) = &subject.paths {
         let paths = check_paths(&workspace, paths)?;
+        run.read_paths = paths.iter().map(|p| workspace.join(p)).collect();
         run.prompt = findings::challenge_prompt(&Subject::Paths(&paths), context, focus);
         run.extra.insert("paths".into(), json!(paths));
     } else {

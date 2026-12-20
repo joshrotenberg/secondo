@@ -470,8 +470,8 @@ const MAX_LINE: usize = 64 * 1024;
 fn confine(root: &Path, files: &[PathBuf], value: &str) -> Result<PathBuf, String> {
     let refused = || {
         format!(
-            "`{value}` is refused: only files in the snapshot under review, and the review's \
-             diff, can be read"
+            "`{value}` is refused: only files in the repository under review (or its \
+             snapshot) and the files the job names can be read"
         )
     };
     if value.is_empty() || value.contains('\0') {
@@ -498,8 +498,9 @@ fn confine(root: &Path, files: &[PathBuf], value: &str) -> Result<PathBuf, Strin
             },
         );
     };
-    // `root` and `files` were resolved once, when the server started.
-    let allowed = real.starts_with(root) || files.contains(&real);
+    // `root` and `files` were resolved once, when the server started. A
+    // `--file` may be a directory a challenge names.
+    let allowed = real.starts_with(root) || files.iter().any(|f| real.starts_with(f));
     if allowed { Ok(real) } else { Err(refused()) }
 }
 
@@ -609,6 +610,21 @@ async fn grep(root: PathBuf, a: GrepArgs) -> CallToolResult {
         Ok(a) => a,
         Err(e) => return CallToolResult::error(e),
     };
+    let args = if in_git_tree(&root).await {
+        args
+    } else {
+        // Outside git (a challenge of a plain directory): search the files.
+        args.into_iter()
+            .filter(|a| a != "--no-recurse-submodules")
+            .map(|a| {
+                if a == "--untracked" {
+                    "--no-index".into()
+                } else {
+                    a
+                }
+            })
+            .collect()
+    };
     match git(&root, &args).await {
         Ok(out) => capped(out),
         // git grep exits 1, saying nothing, when nothing matches.
@@ -671,6 +687,47 @@ pub fn glob_match(pat: &[u8], name: &[u8]) -> bool {
     ok[name.len()]
 }
 
+/// Whether `root` is in a git work tree.
+async fn in_git_tree(root: &Path) -> bool {
+    git(
+        root,
+        &["rev-parse".to_string(), "--is-inside-work-tree".to_string()],
+    )
+    .await
+    .is_ok_and(|o| o.trim_ascii() == b"true")
+}
+
+/// The files under `start`, as paths relative to `root` separated by NUL,
+/// like `git ls-files -z`, stopping past `cap` bytes. Symlinks are not
+/// followed and `.git` is skipped.
+fn walk_files(root: &Path, start: &Path, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut queue = vec![start.to_path_buf()];
+    while let Some(dir) = queue.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let p = entry.path();
+            if kind.is_dir() {
+                if entry.file_name() != ".git" {
+                    queue.push(p);
+                }
+            } else if let Ok(rel) = p.strip_prefix(root) {
+                out.extend_from_slice(rel.to_string_lossy().as_bytes());
+                out.push(0);
+                if out.len() > cap {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The most paths `glob` lists.
 const MAX_GLOB: usize = 2000;
 
@@ -705,7 +762,22 @@ async fn glob(root: PathBuf, a: GlobArgs) -> CallToolResult {
             Err(e) => return CallToolResult::error(e),
         }
     }
-    let mut out = match git_capped(&root, &args, MAX_LIST).await {
+    let listed = if in_git_tree(&root).await {
+        git_capped(&root, &args, MAX_LIST).await
+    } else {
+        let start = match &a.path {
+            Some(p) => match path(p) {
+                Ok(p) => root.join(p),
+                Err(e) => return CallToolResult::error(e),
+            },
+            None => root.clone(),
+        };
+        let root = root.clone();
+        tokio::task::spawn_blocking(move || Ok(walk_files(&root, &start, MAX_LIST)))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
+    };
+    let mut out = match listed {
         Ok(o) => o,
         Err(e) => return CallToolResult::error(format!("could not list files: {e}")),
     };
@@ -1161,6 +1233,58 @@ mod tests {
         assert_eq!(rs, "src/a.rs\n");
         let txt = text(&glob("**/*.txt").await);
         assert!(txt.contains("new.txt") && !txt.contains("canary"), "{txt}");
+    }
+
+    /// A challenge of a plain directory, with a path it names outside it:
+    /// grep and glob work without git, and `read` reaches a named
+    /// directory's files and nothing beside it (#374).
+    #[tokio::test]
+    async fn a_challenge_reads_a_plain_directory_and_the_paths_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("plain");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join(".git-not")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "// NEEDLE here\n").unwrap();
+        let named = dir.path().join("named");
+        std::fs::create_dir(&named).unwrap();
+        std::fs::write(named.join("doc.md"), "NAMED\n").unwrap();
+        std::fs::write(dir.path().join("canary.txt"), "CANARY\n").unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let files = vec![std::fs::canonicalize(&named).unwrap()];
+        let read = |p: &str| {
+            read_file(
+                &root,
+                &files,
+                &ReadArgs {
+                    path: p.to_string(),
+                    ..Default::default()
+                },
+            )
+        };
+        let doc = read(&named.join("doc.md").display().to_string());
+        assert!(text(&doc).contains("NAMED"), "{doc:?}");
+        let canary = read(&dir.path().join("canary.txt").display().to_string());
+        assert!(canary.is_error && !text(&canary).contains("CANARY"));
+        let found = text(
+            &grep(
+                root.clone(),
+                GrepArgs {
+                    pattern: "NEEDLE".into(),
+                    ..Default::default()
+                },
+            )
+            .await,
+        );
+        assert!(found.contains("src/a.rs:1:"), "{found}");
+        let rs = glob(
+            root.clone(),
+            GlobArgs {
+                pattern: "*.rs".into(),
+                path: None,
+            },
+        )
+        .await;
+        assert_eq!(text(&rs), "src/a.rs\n", "{rs:?}");
     }
 
     #[tokio::test]

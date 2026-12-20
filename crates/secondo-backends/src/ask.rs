@@ -273,10 +273,11 @@ const GIT_READS_SERVER: &str = "secondo_git";
 
 /// Put before a review prompt that has the git-read tools.
 const CLAUDE_GIT_READS_NOTE: &str = "Your tools are the secondo_git tools: read, grep and \
-     glob, which read the snapshot under review and the diff file, and log, show, blame and \
-     diff, which read the repository's committed history. They are the only way to read \
-     files: there are no other file tools and no shell, so do not try to run tests or \
-     builds, and do not try to read anything outside the snapshot.\n\n";
+     glob, which read the files under review (your working directory, and any diff file or \
+     path the prompt names), and log, show, blame and diff, which read the repository's \
+     committed history. They are the only way to read files: there are no other file tools \
+     and no shell, so do not try to run tests or builds, and do not try to read anything \
+     else.\n\n";
 
 /// Claude Code's built-in file tools, which a review does not get: they
 /// read any file the user can, and a user's allow rules would widen any
