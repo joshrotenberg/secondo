@@ -241,7 +241,7 @@ mod tests {
             .parse()
             .unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err());
+        assert!(!secondo_core::running(pid as u32));
     }
 
     #[cfg(unix)]
@@ -268,7 +268,7 @@ mod tests {
             .parse()
             .unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+        let alive = secondo_core::running(pid as u32);
         assert!(!alive, "the probe's child is still running");
     }
 
@@ -293,7 +293,7 @@ mod tests {
             .parse()
             .unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+        let alive = secondo_core::running(pid as u32);
         assert!(!alive, "the probe's child is still running");
     }
 

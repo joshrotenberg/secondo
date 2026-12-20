@@ -2556,7 +2556,7 @@ mod tests {
             .parse()
             .unwrap();
         std::thread::sleep(Duration::from_millis(100));
-        let alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+        let alive = crate::host::running(pid as u32);
         assert!(!alive, "the child git started is still running");
     }
 

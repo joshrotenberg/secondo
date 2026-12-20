@@ -210,14 +210,10 @@ fn codex_script() -> String {
     format!("#version codex-cli 0.177.4\n{CODEX_FIXTURE}")
 }
 
+/// An exited child that nothing has reaped does not count (#303).
 #[cfg(unix)]
 fn alive(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    secondo_core::running(pid)
 }
 
 /// On Windows, `start_time` opens the process and checks it has not
