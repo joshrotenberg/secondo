@@ -89,6 +89,21 @@ pub struct Coverage {
     pub diff_bytes: u64,
 }
 
+impl Coverage {
+    /// The changed files a reviewer can read: those in the diff, then
+    /// those the size limit cut out of it.
+    pub fn readable_files(&self) -> Vec<String> {
+        let mut files = self.files_reviewed.clone();
+        files.extend(
+            self.files_skipped
+                .iter()
+                .filter(|s| s.reason == "size_limit")
+                .map(|s| s.path.clone()),
+        );
+        files
+    }
+}
+
 /// A changed file that was not reviewed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SkippedFile {
@@ -572,6 +587,9 @@ fn write_diff(
         "--no-ext-diff",
         "--no-renames",
         "--no-textconv",
+        // One header per submodule, whatever diff.submodule says, so the
+        // headers of a cut diff line up with `--raw`.
+        "--submodule=short",
     ];
     if binary {
         args.push("--binary");
@@ -645,11 +663,16 @@ pub(crate) fn coverage_from(raw: &str, numstat: &str, in_diff: Option<usize>) ->
         }
         let Some(path) = fields.next() else { break };
         let cut_off = in_diff.is_some_and(|n| index >= n);
-        index += 1;
         // ":<old mode> <new mode> <old sha> <new sha> <status>"
         let mut parts = meta.trim_start_matches(':').split(' ');
         let old_mode = parts.next().unwrap_or_default();
         let new_mode = parts.next().unwrap_or_default();
+        // A change of type (file, symlink, submodule) is written as a
+        // deletion and a creation, with a header each.
+        let kind = |mode: &str| u32::from_str_radix(mode, 8).unwrap_or(0) & 0o170_000;
+        let type_change =
+            kind(old_mode) != 0 && kind(new_mode) != 0 && kind(old_mode) != kind(new_mode);
+        index += if type_change { 2 } else { 1 };
         let is = |mode: &str| new_mode == mode || (new_mode == "000000" && old_mode == mode);
         let reason = if is("160000") {
             Some("submodule")
@@ -2947,6 +2970,32 @@ mod tests {
         let p = prepare(repo.path(), &Target::WorkingTree, &job, &wt, 1 << 20).unwrap();
         assert!(!p.coverage.truncated);
         assert_eq!(p.coverage.files_reviewed.len(), 4);
+        remove_worktree(&p.repo_root, &wt);
+    }
+
+    /// A file turned into a symlink is written with two headers; the count
+    /// must not run one file ahead after it.
+    #[cfg(unix)]
+    #[test]
+    fn a_type_change_before_the_cut_counts_two_headers() {
+        let repo = repo();
+        // a.txt (committed) becomes a symlink and sorts first.
+        std::fs::remove_file(repo.path().join("a.txt")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", repo.path().join("a.txt")).unwrap();
+        std::fs::write(repo.path().join("b-big.txt"), "x\n".repeat(5000)).unwrap();
+        std::fs::write(repo.path().join("c.txt"), "y\n").unwrap();
+        let (_s, job, wt) = scratch();
+        let p = prepare(repo.path(), &Target::WorkingTree, &job, &wt, 1000).unwrap();
+        assert!(p.coverage.truncated);
+        assert_eq!(p.coverage.files_reviewed, vec!["b-big.txt"]);
+        let skipped: Vec<_> = p
+            .coverage
+            .files_skipped
+            .iter()
+            .map(|s| (s.path.as_str(), s.reason.as_str()))
+            .collect();
+        assert_eq!(skipped, vec![("a.txt", "symlink"), ("c.txt", "size_limit")]);
+        assert_eq!(p.coverage.readable_files(), vec!["b-big.txt", "c.txt"]);
         remove_worktree(&p.repo_root, &wt);
     }
 
