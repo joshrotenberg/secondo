@@ -7,13 +7,13 @@ Call the `secondo_delegate` MCP tool with the task.
 
 Arguments: $ARGUMENTS
 
-- Pass the words as `task`. If they end with `from j-<id>` (a secondo job
-  ID), pass that ID as `from_job` and leave it out of `task`, so the agent
-  sees that job's result (such as a review whose findings to fix).
-- If they end with `continue j-<id>` (an earlier delegate job), pass that ID
-  as `continue_from` and leave it out of `task`. The agent resumes that
-  job's session and the change builds on its branch. Both may be given, in
-  either order.
+- Pass the words as `task`. They may end with `from j-<id>`,
+  `continue j-<id>`, or both in either order; take each out of `task`:
+  - `from j-<id>` (any secondo job): pass the ID as `from_job`, so the agent
+    sees that job's result (such as a review whose findings to fix).
+  - `continue j-<id>` (an earlier delegate job): pass the ID as
+    `continue_from`. The agent resumes that job's session and the change
+    builds on its branch.
 - No arguments: ask the user what to delegate, and stop.
 
 The change comes back on a branch and as a diff; nothing is applied to the

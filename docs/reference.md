@@ -141,7 +141,7 @@ prompt per verb. Each returns an instruction to call the matching tool:
 | `secondo_ask` | `question` (required) |
 | `secondo_review` | `target` (`working_tree`, `staged`, `branch` or `commit`), `base` (needed for `branch`), `commit`, `focus` |
 | `secondo_challenge` | `subject` (required, text), `focus` |
-| `secondo_delegate` | `task` (required), `from_job` |
+| `secondo_delegate` | `task` (required), `from_job`, `continue_from` |
 
 ## Feedback
 
