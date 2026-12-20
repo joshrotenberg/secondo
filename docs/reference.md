@@ -97,7 +97,11 @@ Secondo narrows the backends in layers ([ADR 12](adr/0012-choose-backends-in-lay
 3. **Allowed:** `backends` in the user config or the repository's
    `.secondo.toml` lists the backends secondo may use, in order of
    preference. A tool's table can set its own list (`[review] backends`),
-   which wins over the top-level one. For Claude only in one project, set
+   which wins over the top-level one. When both files set a list, the
+   repository's keeps only the backends the user's also lists, in the
+   repository's order: a repository can narrow or reorder the user's list
+   but cannot turn back on a backend the user left out. If the two have
+   nothing in common, the user's list applies. For Claude only in one project, set
    `backends = ["claude"]` in its `.secondo.toml` (or ask the agent to,
    through `secondo_config`). A call or `continue_from` that names another
    backend is refused, and a configured `default_backend`, per-tool
