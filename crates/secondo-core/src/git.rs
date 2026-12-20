@@ -1401,31 +1401,58 @@ pub fn collect_delegate(
     // changed .gitignore. Nothing under them was tracked at the base.
     let mut left_out_under_copies = Vec::new();
     if !start.copied.is_empty() {
-        let paths: Vec<String> = start
-            .copied
-            .iter()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .collect();
+        // Copied names are paths, not patterns (`cache[1].dat` must not
+        // match a `cache1.dat` the run made), and go on stdin: a long list
+        // would pass Windows' command-line limit.
+        let mut pathspecs = Vec::new();
+        for p in &start.copied {
+            pathspecs.extend_from_slice(git_spelling(p).as_bytes());
+            pathspecs.push(0);
+        }
+        let literal = in_wt(&[("GIT_LITERAL_PATHSPECS", "1")]);
+        let literal: Vec<(&str, &str)> = literal.iter().map(|(k, v)| (*k, v.as_str())).collect();
         // What the run made there: staged files that are not a plain copy
         // of the workspace's file.
         // Against the base, where nothing under them was tracked, so files
         // the run committed itself count too.
-        let mut args = vec!["diff", "--cached", "--name-only", "-z", &start.base, "--"];
-        args.extend(paths.iter().map(String::as_str));
-        // Copied names are paths, not patterns: `cache[1].dat` must not
-        // match a `cache1.dat` the run made.
-        let staged = run_wt(&args, &[("GIT_LITERAL_PATHSPECS", "1")])
-            .map_err(|e| fail("git diff --cached failed", e))?;
-        left_out_under_copies = staged
+        let copied: Vec<String> = start.copied.iter().map(|p| git_spelling(p)).collect();
+        let under_copy = |n: &str| {
+            copied.iter().any(|c| {
+                n == c
+                    || (n.len() > c.len()
+                        && n.starts_with(c.as_str())
+                        && n.as_bytes()[c.len()] == b'/')
+            })
+        };
+        let staged = git_raw(
+            wt,
+            &["diff", "--cached", "--name-only", "-z", &start.base],
+            &literal,
+            None,
+        )
+        .map_err(|e| fail("git diff --cached failed", e))?;
+        left_out_under_copies = String::from_utf8_lossy(&staged)
             .split('\0')
+            .filter(|n| under_copy(n))
             .filter(|n| !n.is_empty())
             .filter(|n| !same_entry(&wt.join(n), &root.join(n)))
             .map(str::to_string)
             .collect();
-        let mut args = vec!["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--"];
-        args.extend(paths.iter().map(String::as_str));
-        run_wt(&args, &[("GIT_LITERAL_PATHSPECS", "1")])
-            .map_err(|e| fail("git rm --cached failed", e))?;
+        git_raw(
+            wt,
+            &[
+                "rm",
+                "-r",
+                "-q",
+                "--cached",
+                "--ignore-unmatch",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ],
+            &literal,
+            Some(&pathspecs),
+        )
+        .map_err(|e| fail("git rm --cached failed", e))?;
     }
     // Leave out links into the caller's .git, home directory and so on, so
     // taking the result cannot create them: a new one is unstaged, a
@@ -1558,6 +1585,17 @@ const COPY_MAX_TIME: std::time::Duration = std::time::Duration::from_secs(120);
 /// `workspace`, stays inside it after symlinks are resolved, and names no
 /// `.git` entry. Returns the requested paths relative to the repository
 /// root, and the ones that do not exist.
+/// A relative path as git spells it: `/` between components. Only
+/// Windows separates with `\\`; on Unix it is a filename character.
+fn git_spelling(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if cfg!(windows) {
+        s.replace('\\', "/")
+    } else {
+        s.into_owned()
+    }
+}
+
 /// The most `.worktreeinclude` matches a delegate job copies.
 pub const MAX_WORKTREE_INCLUDE: usize = 1000;
 
@@ -1598,32 +1636,26 @@ pub fn worktree_include(workspace: &Path) -> Result<(Vec<String>, Vec<String>), 
             return Ok((Vec::new(), warning));
         }
     };
+    // git lists a directory that holds a match as well as the match; keep
+    // a directory only when nothing inside it is listed, so it matched as
+    // a whole. Sorted, a directory's entries come right after it. Done on
+    // the bytes, so an entry that is not UTF-8 still counts.
+    let mut listed: Vec<&[u8]> = raw.split(|b| *b == 0).filter(|s| !s.is_empty()).collect();
+    listed.sort();
     let mut warnings = Vec::new();
-    let mut listed: Vec<String> = Vec::new();
-    for s in raw.split(|b| *b == 0).filter(|s| !s.is_empty()) {
-        match std::str::from_utf8(s) {
-            Ok(s) => listed.push(s.to_string()),
+    let mut entries: Vec<String> = Vec::new();
+    for (i, e) in listed.iter().enumerate() {
+        if e.ends_with(b"/") && listed.get(i + 1).is_some_and(|next| next.starts_with(e)) {
+            continue;
+        }
+        match std::str::from_utf8(e) {
+            Ok(s) => entries.push(s.to_string()),
             Err(_) => warnings.push(format!(
                 ".worktreeinclude match `{}` is not UTF-8 and was not copied",
-                String::from_utf8_lossy(s)
+                String::from_utf8_lossy(e)
             )),
         }
     }
-    // git lists a directory that holds a match as well as the match; keep
-    // a directory only when nothing inside it is listed, so it matched as
-    // a whole. Sorted, a directory's entries come right after it.
-    listed.sort();
-    let entries: Vec<&String> = listed
-        .iter()
-        .enumerate()
-        .filter(|(i, e)| {
-            !e.ends_with('/')
-                || !listed
-                    .get(i + 1)
-                    .is_some_and(|next| next.starts_with(e.as_str()))
-        })
-        .map(|(_, e)| e)
-        .collect();
     let root_c = std::fs::canonicalize(&root).unwrap_or(root);
     let ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let ws_in_repo = ws
@@ -1631,7 +1663,7 @@ pub fn worktree_include(workspace: &Path) -> Result<(Vec<String>, Vec<String>), 
         .unwrap_or(Path::new(""))
         .to_path_buf();
     let mut out = Vec::new();
-    for e in entries {
+    for e in &entries {
         // git writes `/` on every platform, which `Path` reads there too.
         let path = Path::new(e.trim_end_matches('/'));
         let Ok(rel) = path.strip_prefix(&ws_in_repo) else {
@@ -1755,8 +1787,15 @@ pub fn copy_ignored(start: &DelegateStart, paths: &[PathBuf]) -> (Vec<PathBuf>, 
     let mut copied = Vec::new();
     let mut warnings = Vec::new();
     for rel in paths {
-        let shown = rel.to_string_lossy().replace('\\', "/");
+        let shown = git_spelling(rel);
         let src = start.repo_root.join(rel);
+        // Inside a path copied already: that copy brought it.
+        if copied
+            .iter()
+            .any(|c: &PathBuf| rel != c && rel.starts_with(c))
+        {
+            continue;
+        }
         // A directory pattern (`node_modules/`) matches a path that does not
         // exist in the worktree yet only with the trailing slash.
         let probe = if src.is_dir() {
@@ -2084,7 +2123,17 @@ mod tests {
         assert!(
             warnings[0].contains("inside the .worktreeinclude match `deps/`"),
             "{warnings:?}"
-        );
+        ); // On Unix a backslash is part of a name and stays one.
+        #[cfg(unix)]
+        {
+            std::fs::write(root.join(".worktreeinclude"), "*.env\n").unwrap();
+            std::fs::write(root.join("local\\cache.env"), "x").unwrap();
+            assert_eq!(worktree_include(root).unwrap().0, ["local\\cache.env"]);
+            assert_eq!(
+                super::git_spelling(Path::new("local\\cache.env")),
+                "local\\cache.env"
+            );
+        }
     }
 
     #[test]

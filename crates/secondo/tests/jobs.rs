@@ -2741,17 +2741,23 @@ async fn delegate_copies_what_worktreeinclude_lists() {
     std::fs::write(work.join(".env"), "TOKEN=fake\n").unwrap();
     std::fs::create_dir_all(work.join("node_modules/pkg")).unwrap();
     std::fs::write(work.join("node_modules/pkg/index.js"), "x\n").unwrap();
+    std::fs::write(work.join("node_modules/top.js"), "top\n").unwrap();
     std::fs::create_dir_all(work.join("sub")).unwrap();
     std::fs::write(work.join("sub/run.log"), "log\n").unwrap();
     std::fs::write(work.join("top.log"), "not listed\n").unwrap();
     // Listed but not ignored by git: skipped with a warning.
     std::fs::write(work.join("loose.txt"), "loose\n").unwrap();
     let codex = format!(
-        "#version codex-cli 0.177.4\n#copy .env=seen-env.txt\n#copy node_modules/pkg/index.js=seen-pkg.txt\n#copy sub/run.log=seen-log.txt\n#write cache1.dat=made by the run\n{CODEX_FIXTURE}"
+        "#version codex-cli 0.177.4\n#copy .env=seen-env.txt\n#copy node_modules/pkg/index.js=seen-pkg.txt\n#copy sub/run.log=seen-log.txt\n#copy node_modules/top.js=seen-top.txt\n#write cache1.dat=made by the run\n{CODEX_FIXTURE}"
     );
     let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    // A file asked for inside an included directory does not keep the rest
+    // of that directory out.
     let (envelope, is_error, _) = server
-        .call("secondo_delegate", json!({"task": "t", "workspace": work}))
+        .call(
+            "secondo_delegate",
+            json!({"task": "t", "workspace": work, "worktree_copy": ["node_modules/pkg/index.js"]}),
+        )
         .await;
     assert!(!is_error, "{envelope}");
     let branch = envelope["result"]["branch"].as_str().unwrap();
@@ -2760,6 +2766,7 @@ async fn delegate_copies_what_worktreeinclude_lists() {
         ("seen-pkg.txt", "x\n"),
         ("seen-log.txt", "log\n"),
         ("cache1.dat", "made by the run\n"),
+        ("seen-top.txt", "top\n"),
     ] {
         assert_eq!(git(&work, &["show", &format!("{branch}:{file}")]), want);
     }

@@ -445,6 +445,9 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                 copy.push(f);
             }
         }
+        // A directory before what is inside it, so an asked-for file does
+        // not take the place of the included directory that holds it.
+        copy.sort_by_key(|p| p.components().count());
     }
     let packed = crate::context::pack(
         &sup,
