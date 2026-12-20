@@ -6,12 +6,12 @@
 //! The tools take typed fields, never raw git arguments: secondo builds
 //! each command from a fixed option list, puts revisions before a `--` it
 //! adds itself, and refuses a revision that starts with `-` and a path that
-//! is absolute or leaves the repository. Every read is of committed
-//! objects (`blame` and `diff` name revisions, never the working tree), so
-//! no clean filter runs. Git runs without a shell through
-//! [`git::git_command`] (no hooks, fsmonitor or optional locks), with
+//! is absolute or leaves the repository. Each revision is resolved to a
+//! commit first, so every read is of committed objects, never the working
+//! tree or the index, and no clean filter runs. Git runs without a shell,
+//! in this server's process group, with fsmonitor, optional locks,
 //! external diff and text conversion helpers, signature checks, the pager
-//! and lazy fetches off, and stops with its whole process group after
+//! and fetches off. Output is capped and each command stops after
 //! [`TIME_LIMIT`].
 
 use std::path::{Component, Path, PathBuf};
