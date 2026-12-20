@@ -778,6 +778,11 @@ async fn review_returns_findings_and_removes_the_worktree() {
     let stdin = server.file("secondo-fake-codex.stdin").unwrap();
     assert!(stdin.contains("diff.patch"));
     assert!(stdin.contains("the claim"));
+    assert!(
+        stdin.contains("read the changed files listed below"),
+        "{stdin}"
+    );
+    assert!(stdin.contains("`git blame`"), "a review may run git reads");
 
     // The job's worktree is gone and the caller's tree is untouched.
     assert_eq!(worktrees_left(dir.path()), 0);

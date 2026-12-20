@@ -304,6 +304,8 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
         persist_session,
         resume,
     } = run;
+    // A review reads a snapshot, so it may run git reads in it (issue 153).
+    let git_reads = kind == "review" && cleanup.is_some();
     let checked = app
         .config(&workspace)
         .and_then(|config| check_sandbox(&config, common.sandbox, cleanup.is_some()));
@@ -351,6 +353,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
         }
     } else {
         ask_job(AskRequest {
+            git_reads,
             protect: Vec::new(),
             write_root: None,
             tmp_dir: None,
@@ -550,7 +553,10 @@ async fn start_review(
             .max(1),
     )
     .await?;
+    // Codex's read-only sandbox lets it run commands without writing;
+    // Claude Code is told about its git reads in its own note.
     let prompt = findings::review_prompt(
+        backend == BackendKind::Codex,
         &target.describe(),
         &prepared.diff_path.display().to_string(),
         &prepared.coverage.readable_files(),

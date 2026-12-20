@@ -267,9 +267,45 @@ const CLAUDE_READ_ONLY_NOTE: &str = "You have the Read, Grep and Glob tools only
      to run something, say that you did not run it and that any result comes from reading the \
      files, never present it as command output. Otherwise do not mention the missing shell.\n\n";
 
+/// The git commands a review may run (issue 153): reads of the history and
+/// the changes, nothing that runs tests or builds.
+const CLAUDE_GIT_READS: &str =
+    "Read,Grep,Glob,Bash(git log:*),Bash(git show:*),Bash(git blame:*),Bash(git diff:*)";
+
+/// Flags that make those commands write a file (`--output`) or run a
+/// program the repository's config names (`--ext-diff`, `--textconv`).
+/// Denied anywhere in the command, on top of the sandbox's write ban.
+const CLAUDE_GIT_READS_DENIED: &str = "Bash(*--output*),Bash(*--ext-diff*),Bash(*--textconv*)";
+
+/// Put before a review prompt that may run git reads.
+const CLAUDE_GIT_READS_NOTE: &str = "You have the Read, Grep and Glob tools, and Bash for \
+     `git log`, `git show`, `git blame` and `git diff` only, to check the history of the code \
+     you review. Other commands are denied: do not run tests, builds or anything that writes. \
+     Run each git command on its own, not in a pipeline. If a command is denied, do not \
+     retry it: read the files instead.\n\n";
+
+/// Claude Code settings for a review that may run git reads: Bash runs
+/// only in the sandbox, which may not write to the snapshot, and is not
+/// allowed just for being sandboxed.
+fn claude_git_reads_settings(snapshot: &Path) -> String {
+    serde_json::json!({
+        "sandbox": {
+            "enabled": true,
+            "autoAllowBashIfSandboxed": false,
+            "allowUnsandboxedCommands": false,
+            "failIfUnavailable": true,
+            "filesystem": {"denyWrite": [snapshot]},
+        }
+    })
+    .to_string()
+}
+
 /// An ask job to build.
 #[derive(Debug, Clone)]
 pub struct AskRequest {
+    /// A read-only review in a snapshot: Claude Code may also run git
+    /// reads (`git log`, `show`, `blame`, `diff`) where its sandbox exists.
+    pub git_reads: bool,
     /// Paths a write job must not change, for example the caller's git
     /// data when the workspace is a linked worktree. Claude Code: denied
     /// to sandboxed Bash.
@@ -688,6 +724,20 @@ pub(crate) fn claude_job(req: AskRequest) -> AskJob {
     if !req.persist_session {
         args.push("--no-session-persistence".to_string());
     }
+    let git_reads = req.git_reads
+        && CLAUDE_SANDBOX_AVAILABLE
+        && req.write == Write::None
+        && !req.inherit_sandbox;
+    if git_reads {
+        set_pair(&mut args, "--allowedTools", CLAUDE_GIT_READS);
+        set_pair(&mut args, "--tools", "Read,Grep,Glob,Bash");
+        args.extend([
+            "--disallowedTools".to_string(),
+            CLAUDE_GIT_READS_DENIED.to_string(),
+            "--settings".to_string(),
+            claude_git_reads_settings(&req.workspace),
+        ]);
+    }
     if req.inherit_sandbox {
         drop_pairs(&mut args, &CLAUDE_READ_ONLY);
     } else {
@@ -718,7 +768,9 @@ pub(crate) fn claude_job(req: AskRequest) -> AskJob {
     }
     args.extend(req.extra_args.iter().cloned());
     let read_only = req.write == Write::None && !req.inherit_sandbox && !tools_changed;
-    let prompt = if read_only {
+    let prompt = if read_only && git_reads {
+        format!("{CLAUDE_GIT_READS_NOTE}{}", req.prompt)
+    } else if read_only {
         format!("{CLAUDE_READ_ONLY_NOTE}{}", req.prompt)
     } else if req.resume.is_some() && req.write == Write::None {
         // An earlier read-only turn of the session may have said there is
@@ -1909,6 +1961,7 @@ command = 'C:\tools\secondo.exe'
             check_root: None,
         };
         let base = AskRequest {
+            git_reads: false,
             protect: Vec::new(),
             write_root: None,
             tmp_dir: None,
@@ -1951,9 +2004,76 @@ command = 'C:\tools\secondo.exe'
     }
 
     #[test]
+    fn a_claude_review_may_run_git_reads_in_a_sandbox_that_cannot_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = AskRequest {
+            git_reads: true,
+            protect: Vec::new(),
+            write_root: None,
+            tmp_dir: None,
+            backend: BackendKind::Claude,
+            program: PathBuf::from("claude"),
+            workspace: dir.path().to_path_buf(),
+            prompt: "review".into(),
+            model: None,
+            effort: None,
+            profile: None,
+            codex_home: None,
+            cli_version: None,
+            structured: None,
+            persist_session: false,
+            resume: None,
+            warnings: vec![],
+            extra_args: vec![],
+            inherit_sandbox: false,
+            write: Write::None,
+        };
+        let job = ask_job(req.clone());
+        let args = job.spec.args;
+        let value = |flag: &str| {
+            args.windows(2)
+                .filter(|w| w[0] == flag)
+                .map(|w| w[1].clone())
+                .collect::<Vec<_>>()
+        };
+        let stdin = job.spec.stdin.unwrap();
+        if !CLAUDE_SANDBOX_AVAILABLE {
+            assert_eq!(value("--tools"), ["Read,Grep,Glob"]);
+            assert!(stdin.starts_with(CLAUDE_READ_ONLY_NOTE));
+            return;
+        }
+        assert_eq!(value("--tools"), ["Read,Grep,Glob,Bash"]);
+        assert_eq!(value("--allowedTools"), [CLAUDE_GIT_READS]);
+        assert_eq!(value("--permission-mode"), ["dontAsk"]);
+        let denied = value("--disallowedTools");
+        assert_eq!(denied.len(), 1);
+        for flag in ["--output", "--ext-diff", "--textconv"] {
+            assert!(denied[0].contains(&format!("Bash(*{flag}*)")), "{denied:?}");
+        }
+        let settings: Value = serde_json::from_str(&value("--settings")[0]).unwrap();
+        let sandbox = &settings["sandbox"];
+        assert_eq!(sandbox["enabled"], true);
+        assert_eq!(sandbox["autoAllowBashIfSandboxed"], false);
+        assert_eq!(sandbox["allowUnsandboxedCommands"], false);
+        assert_eq!(sandbox["failIfUnavailable"], true);
+        assert_eq!(
+            sandbox["filesystem"]["denyWrite"][0],
+            dir.path().display().to_string()
+        );
+        assert!(stdin.starts_with(CLAUDE_GIT_READS_NOTE));
+        // A write job never gets the git-read rules.
+        let write = ask_job(AskRequest {
+            write: Write::Workspace,
+            ..req
+        });
+        assert!(!write.spec.args.iter().any(|a| a == CLAUDE_GIT_READS));
+    }
+
+    #[test]
     fn only_read_only_claude_prompts_say_there_is_no_shell() {
         let dir = tempfile::tempdir().unwrap();
         let base = AskRequest {
+            git_reads: false,
             protect: Vec::new(),
             write_root: None,
             tmp_dir: None,
@@ -2089,6 +2209,7 @@ command = 'C:\tools\secondo.exe'
     fn inherit_drops_the_read_only_flags() {
         let dir = tempfile::tempdir().unwrap();
         let base = AskRequest {
+            git_reads: false,
             protect: Vec::new(),
             write_root: None,
             tmp_dir: None,
@@ -2147,6 +2268,7 @@ command = 'C:\tools\secondo.exe'
 fn write_modes_open_exactly_the_sandbox_asked_for() {
     let dir = tempfile::tempdir().unwrap();
     let req = |backend, write, resume: Option<&str>| AskRequest {
+        git_reads: false,
         protect: Vec::new(),
         write_root: None,
         tmp_dir: None,

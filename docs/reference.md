@@ -148,8 +148,22 @@ in the job directory; past `max_diff_bytes` (default 1 MiB) it is cut and
 `coverage.truncated` is set. Binary files, symlinks and submodules are listed
 in `coverage.files_skipped` with the reason. Both backends return the same
 findings schema: `verdict`, `summary`, and findings with `severity`
-(`critical`, `high`, `medium`, `low`), `confidence`, `file`, lines, `body` and
-`recommendation`, each with an `id` and a `fingerprint` that secondo adds.
+(`critical`, `high`, `medium`, `low`), `confidence`, `verified`, `file`, lines,
+`body` and `recommendation`, each with an `id` and a `fingerprint` that secondo
+adds. `verified` is false for a problem the reviewer reports but could not
+confirm from the code or its history, so the asking agent checks it.
+
+The reviewer reads the diff, then the changed files, and other files only to
+check a problem it found. It may run `git log`, `git show`, `git blame` and
+`git diff` in the snapshot, and nothing else: no tests or builds. On Codex
+the read-only sandbox keeps those commands from writing. On Claude Code
+(macOS and Linux) they are the only commands allowed, Bash runs in Claude
+Code's sandbox with writes to the snapshot denied, and `--output`,
+`--ext-diff` and `--textconv` are refused; elsewhere a Claude Code review
+has Read, Grep and Glob only. A `PreToolUse` hook in your Claude Code
+settings that rewrites commands (prefixing `git log` with a wrapper, say)
+makes them stop matching the allowed rules, so they are denied and the
+reviewer reads the files instead.
 
 `native: true` runs Codex's built-in reviewer (`codex exec review`) on the
 same snapshot and maps its findings into the same schema. It always runs on

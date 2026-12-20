@@ -12,7 +12,8 @@ Arguments: $ARGUMENTS
 - Any other words: pass them as `focus`.
 
 When the result comes back, check each finding against the code before you
-report it. Tell the user the verdict, the findings you confirmed, and the
+report it, starting with any marked `verified: false`, which the reviewer
+could not confirm. Tell the user the verdict, the findings you confirmed, and the
 ones you rejected and why. End with one line giving the model
 (`job.resolved.model`, or "the CLI's default model" when it is absent) and
 the tokens (`usage.input_tokens` and `usage.output_tokens`, or "not

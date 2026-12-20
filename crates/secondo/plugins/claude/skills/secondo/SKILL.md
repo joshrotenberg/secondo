@@ -68,7 +68,8 @@ that job's branch.
 
 - Findings are claims from another agent, not facts. Check each one
   against the code before acting on it, and say which ones you checked and
-  which you rejected and why.
+  which you rejected and why. A finding with `verified: false` is one the
+  reviewer could not confirm: check it first.
 - A review sees a snapshot of the changes, including untracked files, and
   never edits your files.
 - Report the verdict and the findings you agree with to the user; do not
