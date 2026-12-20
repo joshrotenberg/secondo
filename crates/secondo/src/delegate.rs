@@ -694,18 +694,22 @@ fn collect(
     }
 }
 
+/// `git apply` from the repository root, wherever it is run: from a
+/// subdirectory, plain `git apply` skips every path outside it and exits 0.
+pub const APPLY_FROM_ROOT: &str = "git -C \"$(git rev-parse --show-toplevel)\" apply";
+
 /// How to bring the change into the caller's tree.
 fn take_steps(start: &DelegateStart, branch: &str) -> Vec<String> {
     let base = &start.base;
     if start.includes_uncommitted {
         vec![
-            format!("git diff --binary {base} {branch} | git apply"),
+            format!("git diff --binary --no-relative {base} {branch} | {APPLY_FROM_ROOT}"),
             "The branch starts from a snapshot of your uncommitted changes, so apply it to a tree that still has them.".to_string(),
         ]
     } else {
         vec![
             format!("git cherry-pick {base}..{branch}"),
-            format!("git diff --binary {base} {branch} | git apply"),
+            format!("git diff --binary --no-relative {base} {branch} | {APPLY_FROM_ROOT}"),
         ]
     }
 }
@@ -713,6 +717,62 @@ fn take_steps(start: &DelegateStart, branch: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The apply step brings in files outside the directory it runs in.
+    #[cfg(unix)]
+    #[test]
+    fn take_apply_from_a_subdirectory_applies_every_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        // Would make a diff run from pkg/ leave out the root file.
+        git(&["config", "diff.relative", "true"]);
+        std::fs::create_dir(repo.join("pkg")).unwrap();
+        std::fs::write(repo.join("README.md"), "# mono\n").unwrap();
+        std::fs::write(repo.join("pkg/mod.py"), "x = 1\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "init"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        git(&["switch", "-qc", "secondo/j-1"]);
+        std::fs::write(repo.join("README.md"), "# mono\nmore\n").unwrap();
+        std::fs::write(repo.join("pkg/mod.py"), "x = 2\n").unwrap();
+        git(&["commit", "-qam", "change"]);
+        git(&["switch", "-q", "main"]);
+        let start = DelegateStart {
+            repo_root: repo.to_path_buf(),
+            base,
+            worktree: repo.join("wt"),
+            git_dir: repo.join(".git"),
+            includes_uncommitted: true,
+            copied: vec![],
+        };
+        let apply = &take_steps(&start, "secondo/j-1")[0];
+        let out = std::process::Command::new("sh")
+            .args(["-c", apply])
+            .current_dir(repo.join("pkg"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("README.md")).unwrap(),
+            "# mono\nmore\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("pkg/mod.py")).unwrap(),
+            "x = 2\n"
+        );
+    }
 
     #[test]
     fn read_only_and_unallowed_full_access_are_refused() {

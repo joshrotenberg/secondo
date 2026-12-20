@@ -2410,7 +2410,10 @@ async fn cleanup_removes_leftover_worktrees_and_expired_branches() {
     assert!(pruned["result"]["branch"].is_null(), "{pruned}");
     let take = pruned["result"]["take"].to_string();
     assert!(
-        take.contains("git apply") && take.contains("diff.patch") && !take.contains("cherry-pick"),
+        take.contains("rev-parse --show-toplevel")
+            && take.contains(" apply ")
+            && take.contains("diff.patch")
+            && !take.contains("cherry-pick"),
         "{take}"
     );
     assert!(
