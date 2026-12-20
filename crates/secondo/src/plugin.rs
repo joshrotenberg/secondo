@@ -365,7 +365,32 @@ fn act_on(
             }
         }
     }
-    if marketplace_present(host) == Some(false) {
+    // Where the marketplace is to be removed. Claude Code: no install is
+    // left, so from the user scope, where every install adds it, as well as
+    // the project or local scope this call names. Its project files are
+    // left alone unless the call names them.
+    let marketplace_steps: Vec<Step> = match host {
+        Host::Codex if marketplace_present(host) == Some(false) => Vec::new(),
+        Host::Codex => marketplace_step.to_vec(),
+        Host::Claude => {
+            let remove = |s: Scope| {
+                step(
+                    &["plugin", "marketplace", "remove", MARKETPLACE_NAME],
+                    Some(s),
+                    true,
+                )
+            };
+            let mut steps = Vec::new();
+            if marketplace_present(host) != Some(false) {
+                steps.push(remove(Scope::User));
+            }
+            if let Some(s @ (Scope::Project | Scope::Local)) = scope {
+                steps.push(remove(s));
+            }
+            steps
+        }
+    };
+    if marketplace_steps.is_empty() {
         if present == Some(false) {
             nothing();
         }
@@ -376,24 +401,14 @@ fn act_on(
             "secondo's plugin is not installed in {place}; removing the {MARKETPLACE_NAME} marketplace it left."
         );
     }
-    // No install is left, so Claude Code's marketplace goes from every
-    // scope it was declared in, not only the one this call names.
-    let marketplace_step = match host {
-        Host::Claude => vec![step(
-            &["plugin", "marketplace", "remove", MARKETPLACE_NAME],
-            None,
-            true,
-        )],
-        Host::Codex => marketplace_step.to_vec(),
-    };
-    warnings.extend(run(&marketplace_step)?);
+    warnings.extend(run(&marketplace_steps)?);
     Ok(warnings)
 }
 
 /// Whether the host still has secondo's marketplace: for Codex, in its
-/// config.toml; for Claude Code, declared in a settings scope that applies
-/// here, or in its list of cloned marketplaces. `None` when that cannot be
-/// told.
+/// config.toml; for Claude Code, at user level (declared in its user
+/// settings, or in its list of cloned marketplaces). `None` when that
+/// cannot be told.
 fn marketplace_present(host: Host) -> Option<bool> {
     let paths = crate::hosts::SetupPaths::from_env();
     match host {
@@ -412,33 +427,28 @@ fn marketplace_present(host: Host) -> Option<bool> {
         }
         Host::Claude => {
             let dir = paths.claude_dir?;
-            let has = |path: std::path::PathBuf, key: Option<&str>| {
-                let Ok(text) = std::fs::read_to_string(path) else {
-                    return false;
+            // A missing file holds nothing; one that cannot be read or
+            // parsed cannot tell.
+            let has = |path: std::path::PathBuf, key: Option<&str>| -> Option<bool> {
+                let text = match std::fs::read_to_string(path) {
+                    Ok(t) => t,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+                    Err(_) => return None,
                 };
-                let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-                    return false;
-                };
+                let value = serde_json::from_str::<serde_json::Value>(&text).ok()?;
                 let table = match key {
                     Some(k) => &value[k],
                     None => &value,
                 };
-                table.get(MARKETPLACE_NAME).is_some()
+                Some(table.get(MARKETPLACE_NAME).is_some())
             };
-            let mut found = has(dir.join("settings.json"), Some("extraKnownMarketplaces"))
-                || has(dir.join("plugins").join("known_marketplaces.json"), None);
-            if let Ok(cwd) = std::env::current_dir() {
-                found = found
-                    || has(
-                        cwd.join(".claude").join("settings.json"),
-                        Some("extraKnownMarketplaces"),
-                    )
-                    || has(
-                        cwd.join(".claude").join("settings.local.json"),
-                        Some("extraKnownMarketplaces"),
-                    );
+            let settings = has(dir.join("settings.json"), Some("extraKnownMarketplaces"));
+            let known = has(dir.join("plugins").join("known_marketplaces.json"), None);
+            match (settings, known) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
             }
-            Some(found)
         }
     }
 }
