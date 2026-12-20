@@ -427,7 +427,20 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
     } else {
         new_text
     };
-    write_atomic(&target, &new_text)?;
+    // A removal that leaves nothing, not even a comment, writes no empty
+    // file: none is created, and the repository's own file (not one behind
+    // a link) is deleted, so a set then a remove leaves the tree as it was.
+    let existed = target.exists();
+    if req.value.is_null() && new_text.trim_start_matches('\u{feff}').trim().is_empty() {
+        if repository && existed && target == path {
+            std::fs::remove_file(&target)
+                .map_err(|e| invalid(format!("could not remove {}: {e}", path.display())))?;
+        } else if existed {
+            write_atomic(&target, &new_text)?;
+        }
+    } else {
+        write_atomic(&target, &new_text)?;
+    }
     Ok(Change {
         key: req.key.clone(),
         path: path.display().to_string(),
@@ -706,6 +719,60 @@ mod tests {
         assert_eq!(shadow("review.codex.model").as_deref(), Some("codex.model"));
         assert_eq!(shadow("ask.wait_seconds"), None);
         assert_eq!(shadow("review.codex.effort"), None);
+    }
+
+    /// A set then a remove leaves no empty `.secondo.toml` behind (#384).
+    #[test]
+    fn removing_the_last_setting_deletes_an_empty_repository_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("cfg").join("config.toml");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(ws.join(".git").join("refs")).unwrap();
+        std::fs::write(ws.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let file = ws.join(".secondo.toml");
+        let list = Value::from(vec!["claude"]);
+
+        let out = run(
+            Some(&user),
+            &ws,
+            Some(&set("backends", list, Scope::Repository)),
+        );
+        assert!(out.ok, "{:?}", out.error);
+        assert!(file.exists());
+        let out = run(
+            Some(&user),
+            &ws,
+            Some(&set("backends", Value::Null, Scope::Repository)),
+        );
+        assert!(out.ok, "{:?}", out.error);
+        assert!(!file.exists(), "{:?}", std::fs::read_to_string(&file));
+
+        // Removing a key that is not there creates no file.
+        let out = run(
+            Some(&user),
+            &ws,
+            Some(&set("backends", Value::Null, Scope::Repository)),
+        );
+        assert!(out.ok, "{:?}", out.error);
+        assert!(!file.exists());
+        let out = run(
+            Some(&user),
+            &ws,
+            Some(&set("wait_seconds", Value::Null, Scope::User)),
+        );
+        assert!(out.ok, "{:?}", out.error);
+        assert!(!user.exists());
+
+        // A file with a comment left in it stays.
+        std::fs::write(&file, "# ours\nwait_seconds = 30\n").unwrap();
+        let out = run(
+            Some(&user),
+            &ws,
+            Some(&set("wait_seconds", Value::Null, Scope::Repository)),
+        );
+        assert!(out.ok, "{:?}", out.error);
+        assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "# ours");
     }
 
     #[test]
