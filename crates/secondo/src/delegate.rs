@@ -410,7 +410,53 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
             copy_paths.push(p.clone());
         }
     }
-    let (copy, missing) = git::check_worktree_copy(&workspace, &copy_paths)?;
+    let (mut copy, missing) = git::check_worktree_copy(&workspace, &copy_paths)?;
+    // `.worktreeinclude` matches are checked one by one: one that fails is
+    // skipped, it does not refuse the job. git runs here, so off the async
+    // workers.
+    let mut include_warnings = Vec::new();
+    if config.worktree_include() {
+        let ws = workspace.clone();
+        let asked_paths = copy_paths.clone();
+        let asked = copy.clone();
+        let (found, warnings) = tokio::task::spawn_blocking(move || {
+            let (matches, mut warnings) = git::worktree_include(&ws)?;
+            let matches: Vec<String> = matches
+                .into_iter()
+                .filter(|p| !asked_paths.contains(p))
+                .collect();
+            let mut found = Vec::new();
+            for (p, checked) in git::check_worktree_copy_each(&ws, &matches)? {
+                match checked {
+                    // Holds a path asked for by name, which would take its
+                    // place: the asked-for path wins, as it always has.
+                    Ok(Some(path)) if asked.iter().any(|a| a.starts_with(&path)) => {
+                        warnings.push(format!(
+                            ".worktreeinclude match `{p}` was not copied because worktree_copy names a path inside it; list `{p}` in worktree_copy to copy all of it"
+                        ))
+                    }
+                    Ok(Some(path)) => found.push(path),
+                    // Listed by git but not resolvable: a dangling link.
+                    Ok(None) => warnings.push(format!(
+                        ".worktreeinclude match `{p}` was not copied: it does not resolve to a file or directory"
+                    )),
+                    Err(e) => warnings.push(format!(
+                        ".worktreeinclude match `{p}` was not copied: {}",
+                        e.message
+                    )),
+                }
+            }
+            Ok::<_, ErrorInfo>((found, warnings))
+        })
+        .await
+        .map_err(|e| ErrorInfo::new(ErrorCode::Internal, format!("worktree_include: {e}")))??;
+        include_warnings = warnings;
+        for f in found {
+            if !copy.contains(&f) {
+                copy.push(f);
+            }
+        }
+    }
     let packed = crate::context::pack(
         &sup,
         &workspace,
@@ -530,6 +576,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
             )
             .chain(copy_warnings)
             .chain(inherited_warnings)
+            .chain(include_warnings)
             .collect(),
         model: input.model.or(defaults.model),
         effort: input.effort.or(defaults.effort),

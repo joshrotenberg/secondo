@@ -53,6 +53,16 @@ paths as the config reads now), checked against the earlier job's result:
 a path that result no longer ignores, or that no longer passes the checks
 above, is skipped with a warning.
 
+If the repository root has a `.worktreeinclude` file (`.gitignore` syntax,
+the file Claude Code reads for its own worktrees), the untracked files and
+directories it matches inside the workspace are copied too, at most 1,000
+entries. A wholly matched directory, such as `node_modules/`, is one entry.
+Each match goes through the checks above, and one that fails is skipped
+with a warning rather than refusing the job. A match that holds a path
+`worktree_copy` names is skipped with a warning, since the named path
+takes its place; list the match in `worktree_copy` to copy all of it. `[delegate] worktree_include =
+false` turns this off.
+
 When the job ends, secondo commits what is left in the worktree to the branch
 `secondo/<job-id>`, removes the worktree and keeps the branch. The result adds
 `branch`, `commit` (the branch tip), `base`, `changed_files`, `diff_stat`,
