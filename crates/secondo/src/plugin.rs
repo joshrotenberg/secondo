@@ -483,6 +483,12 @@ fn run(action: Action, one: Option<Host>, scope: Option<Scope>, dry_run: bool) -
     } else {
         hosts
     };
+    if hosts.is_empty() {
+        errln!(
+            "{cmd}: no host left to act on: Claude Code was not found, and Codex has no project or local scope"
+        );
+        return ExitCode::FAILURE;
+    }
     act(action, &hosts, scope, dry_run)
 }
 
