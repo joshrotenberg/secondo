@@ -672,8 +672,29 @@ pub(crate) fn claude_job(req: AskRequest) -> AskJob {
         );
     }
     args.extend(req.extra_args.iter().cloned());
-    let prompt = if req.write == Write::None && !req.inherit_sandbox {
+    // Extra arguments that change the tools or the permission mode make
+    // the note untrue, so it is left out.
+    let tools_changed = req.extra_args.iter().any(|a| {
+        let flag = a.split('=').next().unwrap_or(a);
+        matches!(
+            flag,
+            "--allowedTools"
+                | "--allowed-tools"
+                | "--tools"
+                | "--permission-mode"
+                | "--dangerously-skip-permissions"
+        )
+    });
+    let read_only = req.write == Write::None && !req.inherit_sandbox && !tools_changed;
+    let prompt = if read_only {
         format!("{CLAUDE_READ_ONLY_NOTE}{}", req.prompt)
+    } else if req.resume.is_some() && req.write == Write::None {
+        // An earlier read-only turn of the session may have said there is
+        // no shell. (Write jobs never had the note.)
+        format!(
+            "The earlier limit to the Read, Grep and Glob tools no longer applies.\n\n{}",
+            req.prompt
+        )
     } else {
         req.prompt
     };
@@ -776,9 +797,9 @@ pub(crate) fn codex_job(req: AskRequest) -> AskJob {
     }
 }
 
-/// Claude Code in print mode, read-only: Read, Grep and Glob plus Claude
-/// Code's built-in read-only command set, no MCP servers, so no secondo
-/// inside the child. Not `--bare`: it ignores subscription logins.
+/// Claude Code in print mode, read-only: Read, Grep and Glob only (under
+/// `dontAsk`, Bash is denied, even `ls` and `git status`), no MCP servers,
+/// so no secondo inside the child. Not `--bare`: it ignores subscription logins.
 pub(crate) fn claude_ask_args(
     session_id: &str,
     model: Option<&str>,
@@ -1860,9 +1881,20 @@ command = 'C:\tools\secondo.exe'
                 inherit_sandbox: true,
                 ..base.clone()
             },
+            AskRequest {
+                extra_args: vec!["--allowedTools".into(), "Bash".into()],
+                ..base.clone()
+            },
         ] {
             assert_eq!(stdin(other), "the task");
         }
+        // A resumed session that is no longer read-only is told so.
+        let resumed = stdin(AskRequest {
+            inherit_sandbox: true,
+            resume: Some("s-1".into()),
+            ..base.clone()
+        });
+        assert!(resumed.starts_with("The earlier limit"), "{resumed}");
     }
 
     #[test]
