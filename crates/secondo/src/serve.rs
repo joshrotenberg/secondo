@@ -893,11 +893,11 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
     let inherit_sandbox = check_sandbox(&config, input.sandbox, false)?;
     let host = ctx.client_info().map(|i| i.name);
     let (backend, program) = choose_backend(
-        resume
-            .as_ref()
-            .map(|r| r.backend)
-            .or(input.backend)
-            .or(config.backend(Verb::Ask)),
+        requested(
+            resume.as_ref().map(|r| r.backend),
+            input.backend,
+            config.backend(Verb::Ask),
+        ),
         host.as_deref(),
         &app.probe,
         &config,
@@ -1281,13 +1281,39 @@ pub(crate) async fn default_choice(
 
 /// The requested backend, or [`default_choice`]. A requested backend that
 /// `backends` does not allow is refused.
+/// Where a requested backend came from, for the message when `backends`
+/// refuses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// The call's `backend`.
+    Call,
+    /// The job or session `continue_from` names.
+    Continued,
+    /// `native`, which runs on Codex.
+    Native,
+}
+
+/// The backend to request: the continued job's, else the call's, else the
+/// config's, with where it came from. The config's is already one
+/// `backends` allows (`Config::backend`), so it counts as the call's.
+pub(crate) fn requested(
+    continued: Option<BackendKind>,
+    call: Option<BackendKind>,
+    config: Option<BackendKind>,
+) -> Option<(BackendKind, Source)> {
+    continued
+        .map(|k| (k, Source::Continued))
+        .or(call.map(|k| (k, Source::Call)))
+        .or(config.map(|k| (k, Source::Call)))
+}
+
 pub(crate) async fn choose_backend(
-    requested: Option<BackendKind>,
+    requested: Option<(BackendKind, Source)>,
     host: Option<&str>,
     probe: &ProbeConfig,
     config: &crate::config::Config,
 ) -> Result<(BackendKind, PathBuf), ErrorInfo> {
-    if let Some(kind) = requested {
+    if let Some((kind, source)) = requested {
         if !config.allows(kind) {
             let names: Vec<_> = config
                 .backends()
@@ -1295,15 +1321,26 @@ pub(crate) async fn choose_backend(
                 .iter()
                 .map(|k| k.program())
                 .collect();
-            return Err(ErrorInfo::new(
-                ErrorCode::InvalidArgument,
-                format!(
-                    "`backends` in {} allows only {}, so {} is not used; leave out `backend`, or change `backends` with secondo_config",
-                    config.backends_source(),
-                    names.join(", "),
-                    kind.program()
+            let (allowed, kind_name) = (names.join(", "), kind.program());
+            let where_ = config.backends_source();
+            let message = match source {
+                Source::Call => format!(
+                    "`backends` in {where_} allows only {allowed}, so {kind_name} is not used; \
+                     leave out `backend`, or change `backends` with secondo_config"
                 ),
-            ));
+                Source::Continued => format!(
+                    "`continue_from` continues a {kind_name} session, which `backends` in \
+                     {where_} does not allow (only {allowed}); change `backends` with \
+                     secondo_config to continue it, or start a new job without \
+                     `continue_from` and without a `backend` it does not allow"
+                ),
+                Source::Native => format!(
+                    "`native` runs on {kind_name}, but `backends` in {where_} allows only \
+                     {allowed}; leave out `native` and any `backend` it does not allow, or \
+                     change `backends` with secondo_config"
+                ),
+            };
+            return Err(ErrorInfo::new(ErrorCode::InvalidArgument, message));
         }
         return executable(kind, probe)
             .map(|path| (kind, path))
@@ -2201,9 +2238,14 @@ mod tests {
                 .unwrap();
             assert_eq!(kind, BackendKind::Codex);
         }
-        let err = choose_backend(Some(BackendKind::Claude), None, &only_codex, &all)
-            .await
-            .unwrap_err();
+        let err = choose_backend(
+            Some((BackendKind::Claude, Source::Call)),
+            None,
+            &only_codex,
+            &all,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.code, ErrorCode::BackendMissing);
 
         // A Codex key in the environment counts as signed in; the rest
@@ -2234,10 +2276,56 @@ mod tests {
             "{}",
             choice.reason
         );
-        let err = choose_backend(Some(BackendKind::Claude), None, &both, &pinned)
-            .await
-            .unwrap_err();
+        let err = choose_backend(
+            Some((BackendKind::Claude, Source::Call)),
+            None,
+            &both,
+            &pinned,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidArgument);
         assert!(err.message.contains("allows only codex"), "{}", err.message);
+        assert!(
+            err.message.contains("leave out `backend`"),
+            "{}",
+            err.message
+        );
+        // A continued job names no `backend` to leave out (#382).
+        let err = choose_backend(
+            requested(Some(BackendKind::Claude), None, None),
+            None,
+            &both,
+            &pinned,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(
+            err.message.contains("claude")
+                && err.message.contains("without `continue_from`")
+                && err.message.contains("continues a claude session")
+                && !err.message.contains("leave out"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn the_continued_job_wins_then_the_call_then_the_config() {
+        use BackendKind::{Claude, Codex};
+        assert_eq!(
+            requested(Some(Codex), Some(Claude), Some(Claude)),
+            Some((Codex, Source::Continued))
+        );
+        assert_eq!(
+            requested(None, Some(Claude), Some(Codex)),
+            Some((Claude, Source::Call))
+        );
+        assert_eq!(
+            requested(None, None, Some(Codex)),
+            Some((Codex, Source::Call))
+        );
+        assert_eq!(requested(None, None, None), None);
     }
 }
