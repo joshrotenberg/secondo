@@ -1345,8 +1345,8 @@ impl Supervisor {
                     format!(
                         "the backend printed nothing for {} seconds; any partial output is \
                          included. A backend that reasons at length can be quiet that long: \
-                         raise idle_timeout_seconds (or SECONDO_IDLE_TIMEOUT_SECONDS) if it \
-                         was still working",
+                         if it was still working, raise idle_timeout_seconds in the user \
+                         config, or SECONDO_IDLE_TIMEOUT_SECONDS, which wins where set",
                         self.idle_timeout().as_secs()
                     ),
                 ));

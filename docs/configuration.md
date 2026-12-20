@@ -17,6 +17,11 @@ default and marks the user-only ones. A short example:
 default_backend = "codex"   # when a call names none
 wait_seconds = 120
 timeout_seconds = 1800
+# User file only:
+max_jobs = 4
+idle_timeout_seconds = 600
+allow_extra_args = false    # accept `extra_args` on calls
+allow_full_access = false   # accept full access for delegate
 
 [claude]                    # per backend, since model names differ
 model = "opus"
@@ -30,11 +35,6 @@ max_findings = 20
 [review.codex]              # overrides [codex] for reviews
 effort = "xhigh"
 
-# User file only:
-max_jobs = 4
-idle_timeout_seconds = 600
-allow_extra_args = false    # accept `extra_args` on calls
-allow_full_access = false   # accept full access for delegate
 
 [hooks]                     # session and inbox: either file
 session = true
