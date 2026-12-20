@@ -82,6 +82,31 @@ pub struct Setting {
     pub value: Value,
     /// The file it comes from; the repository file wins over the user file.
     pub source: Scope,
+    /// For a per-tool key in the user file: the repository file's
+    /// top-level key that applies instead, because each file is resolved
+    /// before the next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadowed_by: Option<String>,
+}
+
+/// The top-level key that a per-tool key falls back to, such as
+/// `default_backend` for `ask.backend` or `codex.model` for
+/// `review.codex.model`.
+fn top_level_of(key: &str) -> Option<String> {
+    let (verb, rest) = key.split_once('.')?;
+    if !["ask", "review", "challenge", "delegate"].contains(&verb) {
+        return None;
+    }
+    match rest {
+        "backend" => Some("default_backend".into()),
+        "wait_seconds" | "timeout_seconds" => Some(rest.into()),
+        _ => {
+            let (backend, field) = rest.split_once('.')?;
+            (["claude", "codex"].contains(&backend)
+                && ["model", "effort", "profile"].contains(&field))
+            .then(|| rest.to_string())
+        }
+    }
 }
 
 /// What a `set` changed.
@@ -176,6 +201,7 @@ pub fn run_locked(
                         key,
                         value,
                         source: scope,
+                        shadowed_by: None,
                     }),
                 }
             }
@@ -189,6 +215,19 @@ pub fn run_locked(
                 .unwrap_or_default(),
             path: path.display().to_string(),
         });
+    }
+    let from_repo: Vec<String> = settings
+        .iter()
+        .filter(|s| s.source == Scope::Repository)
+        .map(|s| s.key.clone())
+        .collect();
+    for s in &mut settings {
+        if s.source == Scope::User
+            && let Some(top) = top_level_of(&s.key)
+            && from_repo.contains(&top)
+        {
+            s.shadowed_by = Some(top);
+        }
     }
     settings.sort_by(|a, b| a.key.cmp(&b.key));
     ConfigOutput {
@@ -514,6 +553,37 @@ mod tests {
             file,
             unknown: Unknown::default(),
         }
+    }
+
+    #[test]
+    fn user_per_tool_key_is_marked_shadowed_by_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        std::fs::write(
+            &user,
+            "[ask]\nbackend = \"codex\"\nwait_seconds = 0\n[review.codex]\nmodel = \"a\"\neffort = \"low\"\n",
+        )
+        .unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::write(
+            ws.join(".secondo.toml"),
+            "default_backend = \"claude\"\n[codex]\nmodel = \"b\"\n",
+        )
+        .unwrap();
+        let out = run(Some(&user), &ws, None);
+        let shadow = |key: &str| {
+            out.settings
+                .iter()
+                .find(|s| s.key == key)
+                .unwrap()
+                .shadowed_by
+                .clone()
+        };
+        assert_eq!(shadow("ask.backend").as_deref(), Some("default_backend"));
+        assert_eq!(shadow("review.codex.model").as_deref(), Some("codex.model"));
+        assert_eq!(shadow("ask.wait_seconds"), None);
+        assert_eq!(shadow("review.codex.effort"), None);
     }
 
     #[test]
