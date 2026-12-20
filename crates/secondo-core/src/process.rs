@@ -40,9 +40,15 @@ pub(crate) struct Tree {
 /// this server holds: when the server exits, even by SIGKILL, the read
 /// ends and the group is stopped, as a server exit does. When the job ends
 /// normally the server kills the guard first, before the pipe closes.
+///
+/// No `--` before the group: dash refuses it. SIGKILL goes only to a group
+/// still there after the grace period, checked every half second, which
+/// narrows the chance of its ID being reused meanwhile.
 #[cfg(unix)]
 const GUARD_SCRIPT: &str = "trap '' INT HUP TERM; while read -r _; do :; done; \
-    kill -TERM -- \"-$1\" 2>/dev/null; sleep 5; kill -KILL -- \"-$1\" 2>/dev/null";
+    kill -TERM \"-$1\" 2>/dev/null || exit 0; i=0; \
+    while [ $i -lt 10 ]; do kill -0 \"-$1\" 2>/dev/null || exit 0; sleep 0.5; i=$((i+1)); done; \
+    kill -KILL \"-$1\" 2>/dev/null";
 
 /// Start the guard for the group led by `pid`. Best effort: without one,
 /// the next server's orphan sweep stops the group.
