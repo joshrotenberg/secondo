@@ -74,6 +74,9 @@ allow_full_access = false
 # timeout_seconds = 1800
 # max_findings = 20    # review and challenge: keep at most this many findings; default no limit
 native = false         # review only: Codex's built-in reviewer (codex exec review)
+# No model set means the CLI's own default, often its largest model. Reviews
+# read a lot of the repository, so a smaller model here cuts their cost; each
+# result shows the model in job.resolved.model and the tokens in usage.
 # [review.claude]
 # model = "opus"
 # [review.codex]
