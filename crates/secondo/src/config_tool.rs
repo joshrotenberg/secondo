@@ -316,11 +316,16 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
     if std::fs::metadata(&target).is_ok_and(|m| m.permissions().readonly()) {
         return Err(invalid(format!("{} is read-only", path.display())));
     }
+    let mut found = true;
     let old_text = match std::fs::read_to_string(&target) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            found = false;
+            String::new()
+        }
         Err(e) => return Err(invalid(format!("could not read {}: {e}", path.display()))),
     };
+    let read_text = old_text.clone();
     // Edit without a byte order mark and with LF line endings; write both
     // back as the file had them.
     let bom = old_text.starts_with('\u{feff}');
@@ -427,7 +432,28 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
     } else {
         new_text
     };
-    write_atomic(&target, &new_text)?;
+    // A removal that empties the file (nothing left, not even a comment)
+    // writes no empty file. The repository's own file, not one behind a
+    // link, is deleted, so a set then a remove leaves the tree as it was. A
+    // file that was missing or already empty when read is left as it is:
+    // only what this removal emptied is cleaned up.
+    let emptied = req.value.is_null() && new_text.trim_start_matches('\u{feff}').trim().is_empty();
+    if emptied {
+        let had_settings = found && !old_text.trim().is_empty();
+        // The entry read was the file itself, and it still holds what was
+        // read: a file put in its place meanwhile is not deleted.
+        let own_file = target == path
+            && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+            && std::fs::read_to_string(path).is_ok_and(|now| now == read_text);
+        if had_settings && repository && own_file {
+            std::fs::remove_file(path)
+                .map_err(|e| invalid(format!("could not remove {}: {e}", path.display())))?;
+        } else if had_settings {
+            write_atomic(&target, &new_text)?;
+        }
+    } else {
+        write_atomic(&target, &new_text)?;
+    }
     Ok(Change {
         key: req.key.clone(),
         path: path.display().to_string(),
@@ -706,6 +732,77 @@ mod tests {
         assert_eq!(shadow("review.codex.model").as_deref(), Some("codex.model"));
         assert_eq!(shadow("ask.wait_seconds"), None);
         assert_eq!(shadow("review.codex.effort"), None);
+    }
+
+    /// A set then a remove leaves no empty `.secondo.toml` behind (#384).
+    #[test]
+    fn removing_the_last_setting_deletes_an_empty_repository_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("cfg").join("config.toml");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(ws.join(".git").join("refs")).unwrap();
+        std::fs::write(ws.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let file = ws.join(".secondo.toml");
+        let list = Value::from(vec!["claude"]);
+
+        let out = run(
+            Some(&user),
+            &ws,
+            Some(&set("backends", list, Scope::Repository)),
+        );
+        assert!(out.ok, "{:?}", out.error);
+        assert!(file.exists());
+        let out = run(
+            Some(&user),
+            &ws,
+            Some(&set("backends", Value::Null, Scope::Repository)),
+        );
+        assert!(out.ok, "{:?}", out.error);
+        assert!(!file.exists(), "{:?}", std::fs::read_to_string(&file));
+
+        // Removing a key that is not there creates no file.
+        let out = run(
+            Some(&user),
+            &ws,
+            Some(&set("backends", Value::Null, Scope::Repository)),
+        );
+        assert!(out.ok, "{:?}", out.error);
+        assert!(!file.exists());
+        let out = run(
+            Some(&user),
+            &ws,
+            Some(&set("wait_seconds", Value::Null, Scope::User)),
+        );
+        assert!(out.ok, "{:?}", out.error);
+        assert!(!user.exists());
+
+        // A linked file stays, empty: the link's target may be shared.
+        #[cfg(unix)]
+        {
+            let shared = dir.path().join("shared.toml");
+            std::fs::write(&shared, "wait_seconds = 30\n").unwrap();
+            std::os::unix::fs::symlink(&shared, &file).unwrap();
+            let out = run(
+                Some(&user),
+                &ws,
+                Some(&set("wait_seconds", Value::Null, Scope::Repository)),
+            );
+            assert!(out.ok, "{:?}", out.error);
+            assert!(file.symlink_metadata().unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read_to_string(&shared).unwrap(), "");
+            std::fs::remove_file(&file).unwrap();
+        }
+
+        // A file with a comment left in it stays.
+        std::fs::write(&file, "# ours\nwait_seconds = 30\n").unwrap();
+        let out = run(
+            Some(&user),
+            &ws,
+            Some(&set("wait_seconds", Value::Null, Scope::Repository)),
+        );
+        assert!(out.ok, "{:?}", out.error);
+        assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "# ours");
     }
 
     #[test]
