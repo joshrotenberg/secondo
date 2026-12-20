@@ -2053,6 +2053,8 @@ pub fn copy_ignored(
     paths: &[PathBuf],
     from_include: &[PathBuf],
 ) -> (Vec<PathBuf>, Vec<String>) {
+    let repo_real =
+        std::fs::canonicalize(&start.repo_root).unwrap_or_else(|_| start.repo_root.clone());
     let wt = &start.worktree;
     let (git_dir, work_tree) = (
         start.git_dir.to_string_lossy().into_owned(),
@@ -2139,6 +2141,13 @@ pub fn copy_ignored(
             warnings.push(format!("{source} `{shown}` was not copied: {e}"));
             continue;
         }
+        // Checked again just before copying: the workspace may have
+        // changed since the call's check, and a source or one of its
+        // parents swapped for a link must not read from outside (#300).
+        if let Err(why) = still_inside(&repo_real, &src) {
+            warnings.push(format!("{source} `{shown}` was not copied: {why}"));
+            continue;
+        }
         // The requested path itself may be a symlink inside the workspace:
         // copy what it points to, at the requested path.
         let result = match std::fs::metadata(&src) {
@@ -2164,6 +2173,22 @@ pub fn copy_ignored(
         ));
     }
     (copied, warnings)
+}
+
+/// Where `src` resolves now must be inside the repository at `repo_real`
+/// (canonical), and not in a `.git` directory.
+fn still_inside(repo_real: &Path, src: &Path) -> Result<(), String> {
+    let real = std::fs::canonicalize(src).map_err(|e| e.to_string())?;
+    let rel = real
+        .strip_prefix(repo_real)
+        .map_err(|_| "it now resolves outside the repository".to_string())?;
+    if rel
+        .components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+    {
+        return Err("it now resolves into a .git directory".to_string());
+    }
+    Ok(())
 }
 
 /// The destination must not exist, and every existing directory on the way
@@ -3416,6 +3441,33 @@ mod tests {
             2,
             "one parent: {parents}"
         );
+        remove_worktree(repo.path(), &wt);
+    }
+
+    /// A source swapped for a link outside the repository after the
+    /// call's check is not copied (#300).
+    #[cfg(unix)]
+    #[test]
+    fn a_source_swapped_for_an_outside_link_is_not_copied() {
+        let repo = repo();
+        std::fs::write(repo.path().join(".gitignore"), "cache\n").unwrap();
+        run(repo.path(), &["add", ".gitignore"]);
+        run(repo.path(), &["commit", "-q", "-m", "ignore"]);
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("id_rsa"), "private\n").unwrap();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        // Checked as a directory inside; now a link to outside.
+        std::os::unix::fs::symlink(outside.path(), repo.path().join("cache")).unwrap();
+        let (copied, warnings) = copy_ignored(&start, &[PathBuf::from("cache")], &[]);
+        assert!(copied.is_empty(), "{copied:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("resolves outside the repository")),
+            "{warnings:?}"
+        );
+        assert!(!wt.join("cache").exists());
         remove_worktree(repo.path(), &wt);
     }
 
