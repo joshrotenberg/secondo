@@ -1809,8 +1809,12 @@ pub const MAX_WORKTREE_INCLUDE: usize = 1000;
 /// The untracked paths the repository's `.worktreeinclude` matches,
 /// relative to `workspace` (matches outside it are left out), and
 /// warnings. A wholly matched directory is one entry and is not walked.
-/// No file, no matches; a file git cannot read is a warning.
-pub fn worktree_include(workspace: &Path) -> Result<(Vec<String>, Vec<String>), ErrorInfo> {
+/// No file, no matches; a file git cannot read is a warning. Matches in
+/// `skip` (paths the call copies anyway) are left out before the cap.
+pub fn worktree_include(
+    workspace: &Path,
+    skip: &[String],
+) -> Result<(Vec<String>, Vec<String>), ErrorInfo> {
     let root = repo_root(workspace)?;
     let file = root.join(".worktreeinclude");
     if !file.is_file() {
@@ -1869,7 +1873,7 @@ pub fn worktree_include(workspace: &Path) -> Result<(Vec<String>, Vec<String>), 
         .strip_prefix(&root_c)
         .unwrap_or(Path::new(""))
         .to_path_buf();
-    let mut out = Vec::new();
+    let mut out: Vec<(usize, std::borrow::Cow<str>)> = Vec::new();
     for e in &entries {
         // git writes `/` on every platform, which `Path` reads there too.
         let path = Path::new(e.trim_end_matches('/'));
@@ -1887,16 +1891,34 @@ pub fn worktree_include(workspace: &Path) -> Result<(Vec<String>, Vec<String>), 
             ));
             continue;
         }
-        out.push(rel.to_string_lossy().into_owned());
+        let rel_s = rel.to_string_lossy();
+        if skip.iter().any(|s| *s == rel_s) {
+            continue;
+        }
+        let rel_s = match rel_s {
+            std::borrow::Cow::Borrowed(_) => {
+                // Borrow from `entries`, so dropped matches cost no copy:
+                // `strip_prefix` gives a suffix of the path.
+                let trimmed = e.trim_end_matches('/');
+                std::borrow::Cow::Borrowed(&trimmed[trimmed.len() - rel.as_os_str().len()..])
+            }
+            owned => std::borrow::Cow::Owned(owned.into_owned()),
+        };
+        out.push((rel.components().count(), rel_s));
     }
     // Past the cap, the shallowest matches are kept: one broad pattern of
     // deep files should not push out a whole directory such as
     // `node_modules/`. The ones left out are named, so the caller can list
     // them in worktree_copy.
     if out.len() > MAX_WORKTREE_INCLUDE {
-        out.sort_by_key(|p| Path::new(p).components().count());
-        let dropped = out.split_off(MAX_WORKTREE_INCLUDE);
-        let mut shown: Vec<String> = dropped.iter().take(20).map(|p| format!("`{p}`")).collect();
+        // Stable: equal depths keep path order.
+        out.sort_by_key(|(depth, _)| *depth);
+        let dropped = &out[MAX_WORKTREE_INCLUDE..];
+        let mut shown: Vec<String> = dropped
+            .iter()
+            .take(20)
+            .map(|(_, p)| format!("`{p}`"))
+            .collect();
         if dropped.len() > 20 {
             shown.push(format!("and {} more", dropped.len() - 20));
         }
@@ -1906,9 +1928,13 @@ pub fn worktree_include(workspace: &Path) -> Result<(Vec<String>, Vec<String>), 
             dropped.len(),
             shown.join(", ")
         ));
-        out.sort();
+        out.truncate(MAX_WORKTREE_INCLUDE);
+        out.sort_by(|a, b| a.1.cmp(&b.1));
     }
-    Ok((out, warnings))
+    Ok((
+        out.into_iter().map(|(_, p)| p.into_owned()).collect(),
+        warnings,
+    ))
 }
 
 pub fn check_worktree_copy(
@@ -2357,7 +2383,7 @@ mod tests {
         for i in 0..MAX_WORKTREE_INCLUDE + 5 {
             std::fs::write(root.join(format!("gen/f{i:04}.tmp")), "x\n").unwrap();
         }
-        let (found, warnings) = worktree_include(root).unwrap();
+        let (found, warnings) = worktree_include(root, &[]).unwrap();
         assert_eq!(found.len(), MAX_WORKTREE_INCLUDE);
         assert!(found.contains(&"node_modules".to_string()), "{found:?}");
         assert!(found.contains(&"secret.txt".to_string()), "{found:?}");
@@ -2366,28 +2392,38 @@ mod tests {
             warnings[0].contains("the deepest 7 were not copied") && warnings[0].contains("`gen/f"),
             "{warnings:?}"
         );
+        // A path the call copies anyway does not take a slot.
+        let (found, warnings) = worktree_include(root, &["node_modules".to_string()]).unwrap();
+        assert!(!found.contains(&"node_modules".to_string()), "{found:?}");
+        assert!(
+            warnings[0].contains("the deepest 6 were not copied"),
+            "{warnings:?}"
+        );
     }
 
     #[test]
     fn worktree_include_keeps_whole_directories_and_single_matches() {
         let dir = repo();
         let root = dir.path();
-        assert_eq!(worktree_include(root).unwrap().0, Vec::<String>::new());
+        assert_eq!(worktree_include(root, &[]).unwrap().0, Vec::<String>::new());
         std::fs::write(root.join(".worktreeinclude"), "deps/\nsub/*.log\n").unwrap();
         std::fs::create_dir_all(root.join("deps/x")).unwrap();
         std::fs::write(root.join("deps/x/a.js"), "a").unwrap();
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("sub/run.log"), "l").unwrap();
         std::fs::write(root.join("sub/keep.txt"), "k").unwrap();
-        let (mut found, warnings) = worktree_include(root).unwrap();
+        let (mut found, warnings) = worktree_include(root, &[]).unwrap();
         found.sort();
         assert_eq!(found, ["deps", "sub/run.log"]);
         assert!(warnings.is_empty());
         // From a subdirectory, matches are relative to it.
-        assert_eq!(worktree_include(&root.join("sub")).unwrap().0, ["run.log"]);
+        assert_eq!(
+            worktree_include(&root.join("sub"), &[]).unwrap().0,
+            ["run.log"]
+        );
         // A workspace inside a whole-directory match copies none of it, and
         // says so.
-        let (found, warnings) = worktree_include(&root.join("deps/x")).unwrap();
+        let (found, warnings) = worktree_include(&root.join("deps/x"), &[]).unwrap();
         assert!(found.is_empty());
         assert!(
             warnings[0].contains("inside the .worktreeinclude match `deps/`"),
@@ -2397,7 +2433,7 @@ mod tests {
         {
             std::fs::write(root.join(".worktreeinclude"), "*.env\n").unwrap();
             std::fs::write(root.join("local\\cache.env"), "x").unwrap();
-            assert_eq!(worktree_include(root).unwrap().0, ["local\\cache.env"]);
+            assert_eq!(worktree_include(root, &[]).unwrap().0, ["local\\cache.env"]);
             assert_eq!(
                 super::git_spelling(Path::new("local\\cache.env")),
                 "local\\cache.env"
