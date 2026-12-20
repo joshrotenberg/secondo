@@ -24,8 +24,8 @@ working tree. When the result comes back:
   whether any failed.
 - If `branch` is null, nothing was changed (or collecting failed: see
   `warnings`). Report the agent's answer and any warnings instead.
-- Do not apply it yourself. Show the user the `take` commands and let them
-  decide.
+- Do not apply it yourself. Show the user the `take` commands, and
+  `take_note` when it is set, and let them decide.
 - If the job is still running, say so and collect it later with
   `secondo_job_result`.
 - Say that a follow-up change can build on this one with

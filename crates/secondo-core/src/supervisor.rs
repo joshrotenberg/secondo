@@ -1136,15 +1136,15 @@ fn pruned_envelope(record: &JobRecord, diff: &Path, deleted: bool) -> Option<Env
     let branch = result["branch"].as_str()?.to_string();
     // From the repository root: from a subdirectory, plain `git apply`
     // skips every path outside it and exits 0.
-    let mut take = vec![format!(
+    let take = vec![format!(
         "git -C \"$(git rev-parse --show-toplevel)\" apply '{}'",
         diff.display()
     )];
+    // `take` holds only commands; the note goes beside it.
     if result["includes_uncommitted"].as_bool() == Some(true) {
-        take.push(
+        result["take_note"] = serde_json::json!(
             "The diff starts from a snapshot of your uncommitted changes, so apply it to a \
              tree that still has them."
-                .to_string(),
         );
     }
     result["branch"] = serde_json::Value::Null;

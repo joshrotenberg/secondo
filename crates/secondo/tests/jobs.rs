@@ -1982,6 +1982,18 @@ async fn delegate_commits_to_a_branch_and_leaves_the_caller_alone() {
     let branch = format!("secondo/{id}");
     assert_eq!(result["branch"], branch.as_str());
     assert_eq!(result["includes_uncommitted"], true);
+    // `take` holds only commands; the note is beside it (#309).
+    let take = result["take"].as_array().unwrap();
+    assert!(
+        !take.is_empty() && take.iter().all(|t| t.as_str().unwrap().starts_with("git ")),
+        "{result}"
+    );
+    assert!(
+        result["take_note"]
+            .as_str()
+            .is_some_and(|n| n.contains("uncommitted changes")),
+        "{result}"
+    );
     assert_eq!(result["changed_files"], json!(["added.txt", "notes.txt"]));
     assert_eq!(result["diff"], format!("secondo://jobs/{id}/diff"));
     assert!(result["answer"].is_string(), "{result}");
