@@ -165,15 +165,50 @@ pub fn matches_dismissal(finding: &Map<String, Value>, fp: &str, dismissal: &Val
     total > 0 && shared * 3 >= total * 2
 }
 
-/// The most earlier dismissals listed in a review prompt.
+/// The most earlier dismissals listed in a review prompt, newest first.
 const MAX_PROMPT_DISMISSALS: usize = 50;
+
+/// The most characters of a dismissal's title, or of its note, in a prompt.
+const MAX_PROMPT_TEXT: usize = 200;
+
+/// How far, in lines, a tagged repeat may be from its dismissal (the code
+/// around it may have moved).
+const REPEAT_LINE_SLACK: i64 = 20;
+
+/// Whether a finding tagged as repeating `dismissal` is near enough to it.
+/// A dismissal with no lines matches anywhere in its file; one with lines
+/// needs a finding with lines near them.
+fn near_dismissal(finding: &Map<String, Value>, dismissal: &Value) -> bool {
+    let line = |v: Option<&Value>| v.and_then(Value::as_i64);
+    let Some(d_start) = line(dismissal.get("line_start")) else {
+        return true;
+    };
+    let d_end = line(dismissal.get("line_end")).unwrap_or(d_start);
+    let Some(f_start) = line(finding.get("line_start")) else {
+        return false;
+    };
+    let f_end = line(finding.get("line_end")).unwrap_or(f_start);
+    f_start <= d_end + REPEAT_LINE_SLACK && f_end + REPEAT_LINE_SLACK >= d_start
+}
 
 /// Tell the reviewer about earlier dismissals in the files under review,
 /// so it can tag a repeat with `repeats` however it words the title.
 pub fn push_dismissals(p: &mut String, dismissals: &[Value], files: &[String]) {
-    let text = |d: &Value, k: &str| d.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let text = |d: &Value, k: &str| {
+        let t = d
+            .get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .replace('\n', " ");
+        match t.char_indices().nth(MAX_PROMPT_TEXT) {
+            Some((at, _)) => format!("{}...", &t[..at]),
+            None => t,
+        }
+    };
+    // Stored oldest first; the newest are the likeliest to come back.
     let listed: Vec<&Value> = dismissals
         .iter()
+        .rev()
         .filter(|d| {
             files
                 .iter()
@@ -204,11 +239,11 @@ pub fn push_dismissals(p: &mut String, dismissals: &[Value], files: &[String]) {
             text(d, "fingerprint"),
             text(d, "file"),
             lines,
-            text(d, "title").replace('\n', " ")
+            text(d, "title")
         ));
         let note = text(d, "note");
         if !note.is_empty() {
-            p.push_str(&format!(" (dismissed: {})", note.replace('\n', " ")));
+            p.push_str(&format!(" (dismissed: {note})"));
         }
         p.push('\n');
     }
@@ -249,6 +284,7 @@ pub fn normalize(
                             d.get("fingerprint").and_then(Value::as_str) == Some(id)
                                 && obj.get("file").and_then(Value::as_str).is_some()
                                 && d.get("file") == obj.get("file")
+                                && near_dismissal(obj, d)
                         })
                     };
                     dismissals
@@ -805,7 +841,9 @@ mod tests {
             {"severity": "high", "title": "Mean is inflated", "file": "other.py",
              "line_start": 6, "line_end": 6, "body": "b", "repeats": "abcdabcdabcdabcd"},
             {"severity": "medium", "title": "avg raises ZeroDivisionError", "file": "m.py",
-             "line_start": 6, "line_end": 6, "body": "b", "repeats": null}
+             "line_start": 6, "line_end": 6, "body": "b", "repeats": null},
+            {"severity": "high", "title": "Parser drops input", "file": "m.py",
+             "line_start": 90, "line_end": 95, "body": "b", "repeats": "abcdabcdabcdabcd"}
         ]});
         let (out, _) = normalize(v, None, &Map::new(), &dismissals);
         let titles = |k: &str| -> Vec<String> {
@@ -819,7 +857,12 @@ mod tests {
         assert_eq!(titles("dismissed"), ["avg returns the mean plus 1"]);
         assert_eq!(
             titles("findings"),
-            ["Mean is inflated", "avg raises ZeroDivisionError"]
+            // Another file, no tag, or a tag far from the dismissed lines.
+            [
+                "Mean is inflated",
+                "avg raises ZeroDivisionError",
+                "Parser drops input"
+            ]
         );
         for k in ["findings", "dismissed"] {
             for f in out[k].as_array().unwrap() {

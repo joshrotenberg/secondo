@@ -596,7 +596,13 @@ async fn start_review(
     findings::push_dismissals(
         &mut prompt,
         &crate::dismiss::lookup(app, &workspace),
-        &prepared.coverage.readable_files(),
+        &prepared
+            .coverage
+            .files_reviewed
+            .iter()
+            .chain(prepared.coverage.files_skipped.iter().map(|s| &s.path))
+            .cloned()
+            .collect::<Vec<_>>(),
     );
     let mut run = Run {
         kind: "review",
