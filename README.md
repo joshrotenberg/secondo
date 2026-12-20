@@ -92,9 +92,13 @@ Codex runs plugin hooks only after you trust them in `/hooks`. The plugin's
 MCP entry sets `default_tools_approval_mode = "approve"` and a tool timeout
 above the longest wait.
 
-`secondo plugin install --host claude|codex` runs the same two commands
-(`--dry-run` prints them). Any other MCP client: `secondo plugin install
---host other` prints the server entry to add.
+`secondo plugin install --host claude|codex|all` runs the same two commands
+(`--dry-run` prints them; `all` means every host found on `PATH`). Running it
+again is safe. `--scope user|project|local` picks Claude Code's settings
+scope. `secondo plugin uninstall --host claude|codex|all` removes the plugin
+and its marketplace, and `secondo doctor` shows what is installed. Any other
+MCP client: `secondo plugin install --host other` prints the server entry to
+add.
 
 ### Environment
 

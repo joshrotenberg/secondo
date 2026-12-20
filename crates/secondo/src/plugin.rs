@@ -1,10 +1,18 @@
-//! `secondo plugin install --host claude|codex|other`: install the host
-//! plugin with the host's own CLI, or print an MCP config for other clients.
+//! `secondo plugin install|uninstall --host claude|codex|all|other`: add or
+//! remove the host plugin with the host's own CLI, or print an MCP config
+//! for other clients. `secondo doctor` reports what is installed.
 
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 /// Where both hosts find the plugin marketplaces.
 pub const MARKETPLACE: &str = "joshrotenberg/secondo";
+
+/// The marketplace's name once added, in both hosts.
+pub const MARKETPLACE_NAME: &str = "secondo";
+
+/// The plugin in both hosts' marketplaces.
+pub const PLUGIN_ID: &str = "secondo@secondo";
 
 /// The MCP config for clients without a plugin.
 pub const OTHER_SNIPPET: &str = r#"{
@@ -16,33 +24,6 @@ pub const OTHER_SNIPPET: &str = r#"{
   }
 }"#;
 
-/// The host CLI commands that install the plugin: program and arguments.
-pub fn commands(host: &str) -> Option<(String, Vec<Vec<&'static str>>)> {
-    let env = |name: &str, default: &str| {
-        std::env::var(name)
-            .ok()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| default.to_string())
-    };
-    match host {
-        "claude" => Some((
-            env("SECONDO_CLAUDE_BIN", "claude"),
-            vec![
-                vec!["plugin", "marketplace", "add", MARKETPLACE],
-                vec!["plugin", "install", "secondo@secondo"],
-            ],
-        )),
-        "codex" => Some((
-            env("SECONDO_CODEX_BIN", "codex"),
-            vec![
-                vec!["plugin", "marketplace", "add", MARKETPLACE],
-                vec!["plugin", "add", "secondo@secondo"],
-            ],
-        )),
-        _ => None,
-    }
-}
-
 /// The hosts `secondo plugin install` knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum PluginHost {
@@ -50,45 +31,375 @@ pub enum PluginHost {
     Claude,
     /// Codex
     Codex,
+    /// Every supported host found on PATH
+    All,
     /// Any other MCP client: print a config snippet
     Other,
 }
 
+/// The hosts `secondo plugin uninstall` knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum UninstallHost {
+    /// Claude Code
+    Claude,
+    /// Codex
+    Codex,
+    /// Every supported host found on PATH
+    All,
+}
+
+/// Claude Code's settings scope. Codex has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Scope {
+    /// Your user settings (Claude Code's default)
+    User,
+    /// The project's shared settings, `.claude/settings.json`
+    Project,
+    /// The project's local settings, `.claude/settings.local.json`
+    Local,
+}
+
+impl Scope {
+    fn as_str(self) -> &'static str {
+        match self {
+            Scope::User => "user",
+            Scope::Project => "project",
+            Scope::Local => "local",
+        }
+    }
+}
+
+/// Install or uninstall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Add the marketplace, then install the plugin.
+    Install,
+    /// Remove the plugin, then the marketplace.
+    Uninstall,
+}
+
+impl Action {
+    fn verb(self) -> &'static str {
+        match self {
+            Action::Install => "install",
+            Action::Uninstall => "uninstall",
+        }
+    }
+}
+
+/// A supported host with a plugin CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Host {
+    /// Claude Code
+    Claude,
+    /// Codex
+    Codex,
+}
+
+impl Host {
+    const ALL: [Host; 2] = [Host::Claude, Host::Codex];
+
+    fn name(self) -> &'static str {
+        match self {
+            Host::Claude => "claude",
+            Host::Codex => "codex",
+        }
+    }
+
+    fn env_var(self) -> &'static str {
+        match self {
+            Host::Claude => "SECONDO_CLAUDE_BIN",
+            Host::Codex => "SECONDO_CODEX_BIN",
+        }
+    }
+
+    /// The override from the environment, if set.
+    fn override_bin(self) -> Option<String> {
+        std::env::var(self.env_var()).ok().filter(|v| !v.is_empty())
+    }
+
+    /// The program as printed: the override, or the bare name.
+    fn program(self) -> String {
+        self.override_bin()
+            .unwrap_or_else(|| self.name().to_string())
+    }
+
+    /// Find the program: an override path as given, otherwise PATH.
+    fn locate(self) -> Result<PathBuf, String> {
+        match self.override_bin() {
+            Some(path) => {
+                let p = PathBuf::from(&path);
+                if p.is_file() {
+                    Ok(p)
+                } else {
+                    Err(format!(
+                        "{} is set to {path}, which does not exist",
+                        self.env_var()
+                    ))
+                }
+            }
+            None => which::which(self.name()).map_err(|_| {
+                format!(
+                    "`{}` is not on PATH; install it first, or set {}",
+                    self.name(),
+                    self.env_var()
+                )
+            }),
+        }
+    }
+}
+
+/// One host CLI call. A failed optional step warns and the command goes on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    /// Arguments after the program.
+    pub args: Vec<String>,
+    /// Whether a failure is only a warning.
+    pub optional: bool,
+}
+
+fn step(args: &[&str], scope: Option<Scope>, optional: bool) -> Step {
+    let mut args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+    if let Some(scope) = scope {
+        args.push("--scope".into());
+        args.push(scope.as_str().into());
+    }
+    Step { args, optional }
+}
+
+/// The host CLI calls for an action. `scope` is used only for Claude Code.
+pub fn steps(host: Host, action: Action, scope: Option<Scope>) -> Vec<Step> {
+    let scope = match host {
+        Host::Claude => scope,
+        Host::Codex => None,
+    };
+    match (host, action) {
+        // Adding a marketplace that is already there can fail; the install
+        // after it is what counts.
+        (Host::Claude, Action::Install) => vec![
+            step(&["plugin", "marketplace", "add", MARKETPLACE], scope, true),
+            step(&["plugin", "install", PLUGIN_ID], scope, false),
+        ],
+        (Host::Codex, Action::Install) => vec![
+            step(&["plugin", "marketplace", "add", MARKETPLACE], None, true),
+            step(&["plugin", "add", PLUGIN_ID], None, false),
+        ],
+        // The marketplace may hold nothing else of the user's, but removing
+        // it is tidying, not the point.
+        (Host::Claude, Action::Uninstall) => vec![
+            step(&["plugin", "uninstall", PLUGIN_ID], scope, false),
+            step(
+                &["plugin", "marketplace", "remove", MARKETPLACE_NAME],
+                scope,
+                true,
+            ),
+        ],
+        (Host::Codex, Action::Uninstall) => vec![
+            step(&["plugin", "remove", PLUGIN_ID], None, false),
+            step(
+                &["plugin", "marketplace", "remove", MARKETPLACE_NAME],
+                None,
+                true,
+            ),
+        ],
+    }
+}
+
+/// Run steps in order with `run`, which returns whether the call
+/// succeeded or why it could not run. Stops at the first failed required
+/// step. Returns the warnings, or the error.
+pub fn run_steps(
+    program: &str,
+    steps: &[Step],
+    dry_run: bool,
+    mut run: impl FnMut(&[String]) -> Result<bool, String>,
+) -> Result<Vec<String>, String> {
+    let mut warnings = Vec::new();
+    for step in steps {
+        println!("$ {program} {}", step.args.join(" "));
+        if dry_run {
+            continue;
+        }
+        let problem = match run(&step.args) {
+            Ok(true) => continue,
+            Ok(false) => format!("`{program} {}` failed", step.args.join(" ")),
+            Err(e) => format!("could not run {program}: {e}"),
+        };
+        if step.optional {
+            warnings.push(format!("{problem}; continuing"));
+        } else {
+            return Err(problem);
+        }
+    }
+    Ok(warnings)
+}
+
+fn hosts_for(all: bool, one: Option<Host>) -> Result<Vec<Host>, String> {
+    if !all {
+        return Ok(one.into_iter().collect());
+    }
+    let found: Vec<Host> = Host::ALL
+        .into_iter()
+        .filter(|h| h.locate().is_ok())
+        .collect();
+    if found.is_empty() {
+        return Err("found neither `claude` nor `codex` on PATH".into());
+    }
+    Ok(found)
+}
+
+fn act(action: Action, hosts: &[Host], scope: Option<Scope>, dry_run: bool) -> ExitCode {
+    let cmd = format!("secondo plugin {}", action.verb());
+    let mut failed = false;
+    for &host in hosts {
+        let program = if dry_run {
+            host.program()
+        } else {
+            match host.locate() {
+                Ok(path) => path.display().to_string(),
+                Err(e) => {
+                    eprintln!("{cmd}: {e}");
+                    failed = true;
+                    continue;
+                }
+            }
+        };
+        let result = run_steps(&program, &steps(host, action, scope), dry_run, |args| {
+            Command::new(&program)
+                .args(args)
+                .status()
+                .map(|s| s.success())
+                .map_err(|e| e.to_string())
+        });
+        match result {
+            Ok(warnings) => {
+                for w in warnings {
+                    eprintln!("{cmd}: warning: {w}");
+                }
+                if action == Action::Install && host == Host::Codex {
+                    println!(
+                        "Codex runs plugin hooks only after you trust them: open /hooks in Codex and trust secondo's."
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("{cmd}: {e}");
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        return ExitCode::FAILURE;
+    }
+    match action {
+        Action::Install => {
+            println!("secondo needs the secondo binary on PATH; `secondo doctor` checks the setup.")
+        }
+        Action::Uninstall => {
+            println!("The plugin is removed; the secondo binary and its state are left in place.")
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn check_scope(host: Host, scope: Option<Scope>, cmd: &str) -> Result<(), ExitCode> {
+    if host == Host::Codex && scope.is_some() {
+        eprintln!("{cmd}: --scope is for Claude Code; Codex plugins have no scope");
+        return Err(ExitCode::from(2));
+    }
+    Ok(())
+}
+
 /// Run `secondo plugin install`.
-pub fn install(host: PluginHost, dry_run: bool) -> ExitCode {
-    let h = match host {
+pub fn install(host: PluginHost, scope: Option<Scope>, dry_run: bool) -> ExitCode {
+    let one = match host {
         PluginHost::Other => {
             println!("Add this to your MCP client's config:\n\n{OTHER_SNIPPET}");
             return ExitCode::SUCCESS;
         }
-        PluginHost::Claude => "claude",
-        PluginHost::Codex => "codex",
+        PluginHost::Claude => Some(Host::Claude),
+        PluginHost::Codex => Some(Host::Codex),
+        PluginHost::All => None,
     };
-    let Some((program, steps)) = commands(h) else {
-        return ExitCode::FAILURE;
+    run(Action::Install, one, scope, dry_run)
+}
+
+/// Run `secondo plugin uninstall`.
+pub fn uninstall(host: UninstallHost, scope: Option<Scope>, dry_run: bool) -> ExitCode {
+    let one = match host {
+        UninstallHost::Claude => Some(Host::Claude),
+        UninstallHost::Codex => Some(Host::Codex),
+        UninstallHost::All => None,
     };
-    for step in &steps {
-        println!("$ {program} {}", step.join(" "));
-        if dry_run {
-            continue;
-        }
-        match Command::new(&program).args(step).status() {
-            Ok(s) if s.success() => {}
-            Ok(s) => {
-                eprintln!("secondo plugin install: {program} exited with {s}");
-                return ExitCode::FAILURE;
-            }
+    run(Action::Uninstall, one, scope, dry_run)
+}
+
+fn run(action: Action, one: Option<Host>, scope: Option<Scope>, dry_run: bool) -> ExitCode {
+    let cmd = format!("secondo plugin {}", action.verb());
+    if let Some(host) = one
+        && let Err(code) = check_scope(host, scope, &cmd)
+    {
+        return code;
+    }
+    // A dry run of `all` shows both hosts, found or not.
+    let hosts = if dry_run && one.is_none() {
+        Host::ALL.to_vec()
+    } else {
+        match hosts_for(one.is_none(), one) {
+            Ok(hosts) => hosts,
             Err(e) => {
-                eprintln!("secondo plugin install: could not run {program}: {e}");
+                eprintln!("{cmd}: {e}");
                 return ExitCode::FAILURE;
             }
         }
-    }
-    if host == PluginHost::Codex {
-        println!(
-            "Codex runs plugin hooks only after you trust them: open /hooks in Codex and trust secondo's."
+    };
+    act(action, &hosts, scope, dry_run)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_goes_to_claude_only() {
+        let claude = steps(Host::Claude, Action::Install, Some(Scope::Project));
+        assert!(
+            claude
+                .iter()
+                .all(|s| s.args.ends_with(&["--scope".into(), "project".into()]))
         );
+        let codex = steps(Host::Codex, Action::Install, Some(Scope::Project));
+        assert!(codex.iter().all(|s| !s.args.contains(&"--scope".into())));
+        let un = steps(Host::Codex, Action::Uninstall, None);
+        assert_eq!(un[0].args, ["plugin", "remove", PLUGIN_ID]);
+        assert_eq!(un[1].args, ["plugin", "marketplace", "remove", "secondo"]);
     }
-    println!("secondo needs the secondo binary on PATH; `secondo doctor` checks the setup.");
-    ExitCode::SUCCESS
+
+    #[test]
+    fn a_failed_optional_step_warns_and_a_required_one_stops() {
+        let install = steps(Host::Claude, Action::Install, None);
+        // The marketplace is already there: its add fails, the install runs.
+        let mut calls = 0;
+        let out = run_steps("claude", &install, false, |args| {
+            calls += 1;
+            Ok(args[1] != "marketplace")
+        });
+        assert_eq!(calls, 2);
+        let warnings = out.unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("marketplace add"), "{warnings:?}");
+
+        let out = run_steps("claude", &install, false, |args| {
+            Ok(args[1] == "marketplace")
+        });
+        assert!(out.unwrap_err().contains("plugin install secondo@secondo"));
+
+        let mut calls = 0;
+        let out = run_steps("claude", &install, true, |_| {
+            calls += 1;
+            Ok(false)
+        });
+        assert!(out.unwrap().is_empty());
+        assert_eq!(calls, 0, "a dry run runs nothing");
+    }
 }

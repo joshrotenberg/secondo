@@ -235,3 +235,113 @@ fn plugin_install_runs_the_host_cli() {
         .unwrap();
     assert!(!out.status.success());
 }
+
+#[test]
+fn plugin_uninstall_all_hosts_and_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join(format!(
+        "secondo-fake-codex{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    std::fs::copy(env!("CARGO_BIN_EXE_secondo"), &fake).unwrap();
+    std::fs::write(dir.path().join("secondo-fake-codex.script"), "").unwrap();
+    let secondo = |args: &[&str], env: &[(&str, &std::ffi::OsStr)]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_secondo"));
+        c.args(args)
+            .env_remove("SECONDO_CLAUDE_BIN")
+            .env_remove("SECONDO_CODEX_BIN")
+            .stdin(Stdio::null());
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let out = c.output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+
+    // Uninstall removes the plugin, then the marketplace.
+    let (code, stdout, stderr) = secondo(
+        &["plugin", "uninstall", "--host", "codex"],
+        &[("SECONDO_CODEX_BIN", fake.as_os_str())],
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("plugin remove secondo@secondo"), "{stdout}");
+    let last = std::fs::read_to_string(dir.path().join("secondo-fake-codex.args")).unwrap();
+    assert_eq!(
+        last.lines().collect::<Vec<_>>(),
+        ["plugin", "marketplace", "remove", "secondo"]
+    );
+
+    // Codex has no scope.
+    let (code, _, stderr) = secondo(
+        &["plugin", "install", "--host", "codex", "--scope", "project"],
+        &[("SECONDO_CODEX_BIN", fake.as_os_str())],
+    );
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("--scope is for Claude Code"), "{stderr}");
+
+    // A dry run of all hosts shows both, with Claude's scope.
+    let (code, stdout, _) = secondo(
+        &[
+            "plugin",
+            "install",
+            "--host",
+            "all",
+            "--scope",
+            "project",
+            "--dry-run",
+        ],
+        &[],
+    );
+    assert_eq!(code, Some(0));
+    assert!(
+        stdout.contains("$ claude plugin install secondo@secondo --scope project"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("$ codex plugin add secondo@secondo\n"),
+        "{stdout}"
+    );
+
+    // A missing host program is named before anything runs.
+    let empty = dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let (code, stdout, stderr) = secondo(
+        &["plugin", "install", "--host", "claude"],
+        &[("PATH", empty.as_os_str())],
+    );
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("`claude` is not on PATH"), "{stderr}");
+    assert!(!stdout.contains('$'), "{stdout}");
+    let missing = dir.path().join("nope");
+    let (code, _, stderr) = secondo(
+        &["plugin", "uninstall", "--host", "codex"],
+        &[("SECONDO_CODEX_BIN", missing.as_os_str())],
+    );
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("SECONDO_CODEX_BIN is set to"), "{stderr}");
+
+    // All hosts with none installed fails; with one, only that one runs.
+    let (code, _, stderr) = secondo(
+        &["plugin", "install", "--host", "all"],
+        &[("PATH", empty.as_os_str())],
+    );
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("neither"), "{stderr}");
+    let (code, stdout, stderr) = secondo(
+        &["plugin", "install", "--host", "all"],
+        &[
+            ("PATH", empty.as_os_str()),
+            ("SECONDO_CODEX_BIN", fake.as_os_str()),
+        ],
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("plugin add secondo@secondo"), "{stdout}");
+    assert!(
+        !stdout.contains("plugin install secondo@secondo"),
+        "{stdout}"
+    );
+}
