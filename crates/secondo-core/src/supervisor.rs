@@ -172,6 +172,23 @@ fn claim_file(worktree: &Path) -> PathBuf {
     worktree.with_file_name(name)
 }
 
+/// The lock that serializes taking over a worktree's claim. An OS file
+/// lock, so a claimant that dies releases it. The file is kept: removing
+/// it while another process waits on it would split the lock.
+/// In `claim-locks/` beside the worktrees directory, so nothing that
+/// lists worktrees sees it.
+fn claim_lock_file(worktree: &Path) -> PathBuf {
+    let dir = worktree
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(Path::new("."))
+        .join("claim-locks");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut name = worktree.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    dir.join(name)
+}
+
 /// Collects a leftover worktree before cleanup removes it, given the job
 /// that last worked there, its job directory and the worktree.
 pub type OrphanCollector<'a> = dyn Fn(&JobRecord, &Path, &Path) -> Collected + 'a;
@@ -432,6 +449,7 @@ impl Supervisor {
                     }
                 }
                 let _ = std::fs::remove_file(&claim);
+                let _ = std::fs::remove_file(claim_lock_file(&path));
                 report.worktrees_removed += 1;
             }
         }
@@ -495,30 +513,34 @@ impl Supervisor {
         // The job that worked here before stays named on the next line, so
         // its uncollected work is not lost if the new claimant goes away
         // before it is recorded.
+        // One claimant at a time decides: without the lock, two could
+        // both find a claim stale and one replace the other's new claim.
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(claim_lock_file(path))
+            .map_err(|e| e.to_string())?;
+        lock.lock().map_err(|e| e.to_string())?;
+        if self.worktree_claimed(path) {
+            return Err("in use".to_string());
+        }
         let text = match self.worktree_owner(path).filter(|o| o != job_id) {
             Some(previous) => format!("{job_id}\n{previous}"),
             None => job_id.to_string(),
         };
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&claim)
-            {
-                Ok(mut f) => {
-                    use std::io::Write as _;
-                    return f.write_all(text.as_bytes()).map_err(|e| e.to_string());
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if self.worktree_claimed(path) {
-                        return Err("in use".to_string());
-                    }
-                    let _ = std::fs::remove_file(&claim);
-                }
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-        Err("in use".to_string())
+        // Written aside, then renamed over any stale claim: there is never
+        // a moment with no claim naming the earlier job.
+        let mut tmp = claim.clone().into_os_string();
+        tmp.push(format!(".{}", std::process::id()));
+        let tmp = PathBuf::from(tmp);
+        std::fs::write(&tmp, text.as_bytes())
+            .and_then(|()| std::fs::rename(&tmp, &claim))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                e.to_string()
+            })
+        // The lock is released when `lock` is dropped.
     }
 
     /// Whether `job_id` still holds the claim on `path`: another job may
@@ -1432,6 +1454,45 @@ fn pruned_envelope(record: &JobRecord, diff: &Path, deleted: bool) -> Option<Env
 #[cfg(test)]
 mod state_dir_tests {
     use super::*;
+
+    /// Many claimants taking over one stale claim at once: exactly one
+    /// wins, and its claim still names the job that worked there (#318).
+    #[test]
+    fn one_claimant_takes_over_a_stale_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let sup = std::sync::Arc::new(
+            Supervisor::open(SupervisorConfig::new(dir.path().join("state"))).unwrap(),
+        );
+        let wt = dir.path().join("state/worktrees/j-old");
+        std::fs::create_dir_all(&wt).unwrap();
+        // An unrecorded claim past its grace period is stale.
+        std::fs::write(claim_file(&wt), "j-old").unwrap();
+        let old = std::time::SystemTime::now() - UNRECORDED_CLAIM_GRACE * 2;
+        std::fs::File::options()
+            .append(true)
+            .open(claim_file(&wt))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let (sup, wt, barrier) = (sup.clone(), wt.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    sup.claim_worktree(&wt, &format!("j-new{i}")).is_ok()
+                })
+            })
+            .collect();
+        let won = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|ok| *ok)
+            .count();
+        assert_eq!(won, 1);
+        let text = std::fs::read_to_string(claim_file(&wt)).unwrap();
+        assert!(text.starts_with("j-new"), "{text}");
+    }
 
     #[test]
     fn job_ids_are_checked_and_long_ones_cut() {
