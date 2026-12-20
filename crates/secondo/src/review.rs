@@ -463,17 +463,23 @@ async fn start_review(
     let config = app.config(&workspace)?;
     let host = ctx.client_info().map(|i| i.name);
     // The backend that would run without `native`: the call's, the
-    // config's, or the provider that is not the host.
+    // config's, or the one the host default picks among those installed
+    // (the provider that is not the host, else the host's own).
     let configured = input.common.backend.or(config.backend(Verb::Review));
     let would_run = configured.unwrap_or_else(|| {
-        if host
-            .as_deref()
-            .is_some_and(|h| h.to_ascii_lowercase().contains("codex"))
-        {
-            BackendKind::Claude
-        } else {
-            BackendKind::Codex
-        }
+        choose_backend(None, host.as_deref(), &app.probe).map_or_else(
+            |_| {
+                if host
+                    .as_deref()
+                    .is_some_and(|h| h.to_ascii_lowercase().contains("codex"))
+                {
+                    BackendKind::Claude
+                } else {
+                    BackendKind::Codex
+                }
+            },
+            |(kind, _)| kind,
+        )
     });
     let has_native = |b: BackendKind| secondo_backends::backend(b).capabilities().native_review;
     // `native` from config applies only where a backend with a built-in

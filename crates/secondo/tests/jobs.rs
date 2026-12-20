@@ -746,6 +746,29 @@ async fn challenge_text_with_claude_returns_a_verdict() {
 }
 
 #[tokio::test]
+async fn config_native_falls_back_to_claude_when_codex_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    std::fs::write(dir.path().join("config.toml"), "[review]\nnative = true\n").unwrap();
+    let nowhere = dir.path().join("nowhere").join("codex");
+    let nowhere = nowhere.to_str().unwrap();
+    let mut server = Server::start(
+        dir.path(),
+        &claude_script(),
+        &codex_script(),
+        &[("SECONDO_CODEX_BIN", nowhere)],
+    )
+    .await;
+    let (envelope, is_error, _) = server.call("secondo_review", json!({})).await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["backend"], "claude", "{envelope}");
+    // A call that asks for native still needs Codex.
+    let (envelope, _, _) = server.call("secondo_review", json!({"native": true})).await;
+    assert_eq!(envelope["error"]["code"], "backend_missing", "{envelope}");
+    server.close().await;
+}
+
+#[tokio::test]
 async fn native_review_runs_codex_exec_review_on_the_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
