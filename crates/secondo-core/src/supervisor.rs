@@ -215,6 +215,9 @@ pub struct Supervisor {
     running: Mutex<HashMap<String, Handle>>,
     /// Set when shutdown begins: no job starts after it.
     closing: std::sync::atomic::AtomicBool,
+    /// Jobs a caller asked to cancel, so a shutdown that races with that
+    /// does not take the credit in the result.
+    cancel_asked: Mutex<std::collections::HashSet<String>>,
     /// Calls waiting for a job slot, which shutdown lets clean up.
     waiting: std::sync::atomic::AtomicUsize,
 }
@@ -248,6 +251,7 @@ impl Supervisor {
             idle_timeout_ms: std::sync::atomic::AtomicU64::new(duration_ms(config.idle_timeout)),
             running: Mutex::new(HashMap::new()),
             closing: std::sync::atomic::AtomicBool::new(false),
+            cancel_asked: Mutex::new(Default::default()),
             waiting: std::sync::atomic::AtomicUsize::new(0),
         }))
     }
@@ -881,7 +885,16 @@ impl Supervisor {
 
     /// Cancel a job this server owns and wait for its process tree to die.
     pub async fn cancel(&self, id: &str) -> Result<Envelope, ErrorInfo> {
-        let envelope = self.cancel_inner(id).await?;
+        self.cancel_asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.to_string());
+        let envelope = self.cancel_inner(id).await;
+        self.cancel_asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id);
+        let envelope = envelope?;
         self.mark_seen(&envelope);
         Ok(envelope)
     }
@@ -975,7 +988,7 @@ impl Supervisor {
                 break;
             }
             for id in ids {
-                let _ = tokio::time::timeout(Duration::from_secs(10), self.cancel(&id)).await;
+                let _ = tokio::time::timeout(Duration::from_secs(10), self.cancel_inner(&id)).await;
             }
         }
         let _ = self.db.stop_server(&self.server_id, now_ms());
@@ -1134,9 +1147,14 @@ impl Supervisor {
             Some(StopReason::Cancelled) => {
                 // A server shutting down cancels its jobs: say so, so a host
                 // does not tell the user they cancelled it (#328).
-                let message = if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
-                    "the secondo server stopped this job when it shut down (no one called \
-                     secondo_job_cancel); any partial output is included"
+                let asked = self
+                    .cancel_asked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(&info.id);
+                let message = if self.closing.load(std::sync::atomic::Ordering::SeqCst) && !asked {
+                    "the secondo server stopped this job when it shut down; no one called \
+                     secondo_job_cancel"
                 } else {
                     "the job was cancelled"
                 };
