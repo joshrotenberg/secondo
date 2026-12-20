@@ -489,12 +489,23 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
 
     let id = sup.new_job_id();
     let dir = sup.job_dir(&id)?;
+    let claim_lock: Arc<std::sync::Mutex<Option<secondo_core::ClaimLock>>> = Arc::default();
+    // Let go of the claim lock, before anything that takes it.
+    let unlock = |lock: &std::sync::Mutex<Option<secondo_core::ClaimLock>>| {
+        lock.lock().unwrap_or_else(|e| e.into_inner()).take();
+    };
     // A continued job works at the chain's first worktree path: Claude Code
     // finds a session by its working directory.
     let worktree = match &cont {
         Some(c) => {
             let wt = sup.worktree_dir(&c.chain_root);
-            if sup.claim_worktree(&wt, &id).is_err() {
+            // The claim lock is held from here until the job is admitted
+            // (or this call fails), so cleanup cannot find the claim
+            // expired and take the worktree while this call waits for a
+            // slot (#342).
+            if let Ok(held) = sup.claim_worktree_held(&wt, &id) {
+                *claim_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(held);
+            } else {
                 let _ = std::fs::remove_dir_all(&dir);
                 return Err(ErrorInfo::new(
                     ErrorCode::InvalidArgument,
@@ -559,6 +570,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     };
     let claimed = cont.as_ref().map(|_| worktree.clone());
     let release = |claimed: &Option<std::path::PathBuf>, id: &str| {
+        unlock(&claim_lock);
         if let Some(wt) = claimed {
             secondo_core::Supervisor::release_worktree(wt, id);
         }
@@ -685,10 +697,12 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         .map_err(|e| e.to_string())
         .and_then(|text| std::fs::write(dir.join(COLLECT_PLAN), text).map_err(|e| e.to_string()));
     if let Err(e) = written {
+        unlock(&claim_lock);
         match &claimed {
             Some(path) => {
-                secondo_core::Supervisor::remove_claimed(path, &id, || {
-                    git::remove_worktree(&start.repo_root, &start.worktree);
+                let (root, wt) = (start.repo_root.clone(), start.worktree.clone());
+                secondo_core::Supervisor::remove_claimed(path, &id, move || {
+                    git::remove_worktree(&root, &wt);
                 });
             }
             None => git::remove_worktree(&start.repo_root, &start.worktree),
@@ -720,14 +734,18 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     let finish_claim = claimed.clone();
     let finish_tmp = dir.join("tmp");
     let finish_id = id.clone();
+    let finish_lock = claim_lock.clone();
     let on_finish = Box::new(move || {
         let _ = std::fs::remove_dir_all(&finish_tmp);
+        // Run when admission fails, while this call still holds the lock.
+        finish_lock.lock().unwrap_or_else(|e| e.into_inner()).take();
         // A continuation whose claim another job took over (it expired
         // while this server was suspended, say) leaves that job's worktree.
         // The check and the removal hold the claim lock together (#318).
         match &finish_claim {
             Some(path) => {
-                secondo_core::Supervisor::remove_claimed(path, &finish_id, || {
+                let (root, wt) = (root.clone(), wt.clone());
+                secondo_core::Supervisor::remove_claimed(path, &finish_id, move || {
                     git::remove_worktree(&root, &wt);
                 });
             }
@@ -794,13 +812,17 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     let info = match info {
         Ok(info) => info,
         Err(e) => {
-            release(&claimed, &id);
+            // `on_finish` ran on every refusal, and released the claim
+            // with the worktree, under one lock.
+            unlock(&claim_lock);
             if sup.record(&id).is_err() {
                 let _ = std::fs::remove_dir_all(&dir);
             }
             return Err(e);
         }
     };
+    // Recorded as running: its claim now holds without the lock.
+    unlock(&claim_lock);
     sup.wait(
         &info.id,
         wait_duration(input.wait_seconds.or(config.wait_seconds(Verb::Delegate))),

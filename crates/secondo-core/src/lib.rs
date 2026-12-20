@@ -17,7 +17,7 @@ pub use host::{
 };
 pub use process::ProcessSpec;
 pub use supervisor::{
-    AfterRun, Cleanup, Collected, Exit, JobRequest, OnFinish, OrphanCollector, OutputParser,
-    Parsed, StopReason, Supervisor, SupervisorConfig, check_job_id, default_state_dir, home_dir,
-    job_dir,
+    AfterRun, ClaimLock, Cleanup, Collected, Exit, JobRequest, OnFinish, OrphanCollector,
+    OutputParser, Parsed, StopReason, Supervisor, SupervisorConfig, check_job_id,
+    default_state_dir, home_dir, job_dir,
 };
