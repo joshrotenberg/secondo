@@ -965,7 +965,8 @@ fn redirectable(
 /// directory `root` (compared by identity, so `/tmp` for `/private/tmp`, a
 /// symlinked parent, a case variant or a `..` detour all count), `Some(None)`
 /// when it never does (a missing component ends it, as it would end the
-/// lookup), and `None` when it cannot be followed: a link that is not UTF-8,
+/// lookup, and so does a loop of links), and `None` when it cannot be
+/// followed: a link that is not UTF-8,
 /// too many links or steps (`steps` is shared with the caller's walk), or a
 /// link under `/proc` or `/dev`, whose target depends on the process that
 /// follows it. Not seen: a directory of the repository reached without
@@ -980,6 +981,10 @@ fn walk_outside(
     let is_root = |p: &Path| dir_id(p).is_some_and(|id| id == root_id);
     let mut cur = from.to_path_buf();
     let mut hops = 0;
+    // `cur` never holds a link, so a state repeated after following one is
+    // a loop, which the lookup ends with ELOOP: it never reaches the root.
+    let mut seen: std::collections::HashSet<(PathBuf, Vec<String>)> =
+        std::collections::HashSet::new();
     if is_root(&cur) {
         return Some(Some(queue));
     }
@@ -1011,6 +1016,9 @@ fn walk_outside(
             }
             for p in target.split('/').rev() {
                 queue.push_front(p.to_string());
+            }
+            if !seen.insert((cur.clone(), queue.iter().cloned().collect())) {
+                return Some(None);
             }
         } else if meta.is_dir() && is_root(&cur) {
             return Some(Some(queue));
@@ -2344,6 +2352,24 @@ mod tests {
         symlink("a.txt", wt.join("ok")).unwrap();
         let changes =
             collect_delegate(&start, "secondo/j-loop", "m", &job.join("diff.patch")).unwrap();
+        assert!(changes.removed_symlinks.is_empty(), "{changes:?}");
+        assert!(changes.unresolved_links.is_empty(), "{changes:?}");
+        assert_eq!(changes.changed_files, vec!["ok"]);
+
+        // A loop outside the repository ends the same way.
+        let repo = super::tests::repo();
+        let outside = tempfile::tempdir().unwrap();
+        let (o1, o2) = (outside.path().join("oloop1"), outside.path().join("oloop2"));
+        symlink(&o2, &o1).unwrap();
+        symlink(&o1, &o2).unwrap();
+        symlink(o1.join("x"), repo.path().join("d")).unwrap();
+        run(repo.path(), &["add", "-A"]);
+        run(repo.path(), &["commit", "-q", "-m", "base"]);
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        symlink("a.txt", wt.join("ok")).unwrap();
+        let changes =
+            collect_delegate(&start, "secondo/j-oloop", "m", &job.join("diff.patch")).unwrap();
         assert!(changes.removed_symlinks.is_empty(), "{changes:?}");
         assert!(changes.unresolved_links.is_empty(), "{changes:?}");
         assert_eq!(changes.changed_files, vec!["ok"]);
