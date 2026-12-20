@@ -14,6 +14,7 @@ Tools, jobs, reviews, sessions, resources and `secondo doctor`. Setup is in the
 | `secondo_challenge` | Argues against a plan, a decision, files or a diff. Returns a verdict, findings and the assumptions tested. |
 | `secondo_delegate` | Experimental. Does a task in a temporary worktree and returns the change as a branch and a diff, never applied to your tree. See [delegate.md](delegate.md). |
 | `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free. |
+| `secondo_dismiss` | Marks review or challenge findings as known or not relevant, so later reviews of the same repository move a matching finding to `dismissed`. `undo` removes it. Free. |
 
 ## Plugins
 
@@ -152,6 +153,21 @@ findings schema: `verdict`, `summary`, and findings with `severity`
 `body` and `recommendation`, each with an `id` and a `fingerprint` that secondo
 adds. `verified` is false for a problem the reviewer reports but could not
 confirm from the code or its history, so the asking agent checks it.
+
+`secondo_dismiss` records findings the agent rejected as `known` or
+`not_relevant`, with an optional `note`, for the repository the job ran in
+(every worktree of a repository shares them). A later review or challenge of
+that repository moves a matching finding to `result.dismissed`, with
+`dismissed_as` and `dismissal_note`, IDs `d-1` onward, and a warning with the
+count. A finding matches when it names the same file and has the same
+fingerprint, the same title (case and spacing ignored), or the same lines and
+a title that shares at least two thirds of its words; another problem at the same
+lines stays in `findings`. Only findings that name a file can be dismissed.
+Dismissed findings do not count toward `max_findings`, and when every finding
+is dismissed the verdict is `approve`, with the backend's in
+`backend_verdict`. `undo: true` with a finding ID from `findings` or
+`dismissed` removes that one dismissal. A call from inside a secondo job is
+refused.
 
 The reviewer reads the diff, then the changed files, and other files only to
 check a problem it found. It may run `git log`, `git show`, `git blame` and

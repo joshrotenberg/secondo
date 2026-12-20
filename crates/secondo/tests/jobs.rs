@@ -3974,3 +3974,81 @@ async fn the_review_git_read_tools_read_committed_history_only() {
     assert_eq!(git(&work, &["status", "--porcelain"]).trim(), "");
     server.close().await;
 }
+
+#[tokio::test]
+async fn a_dismissed_finding_is_not_raised_again_until_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n{CODEX_REVIEW}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (first, is_error, _) = server.call("secondo_review", json!({})).await;
+    assert!(!is_error, "{first}");
+    let job = first["job"]["id"].as_str().unwrap().to_string();
+    assert_eq!(first["result"]["findings"][0]["id"], "f-1");
+
+    // Refused: no reason, an ID the job does not have, an unknown job.
+    for (args, code) in [
+        (
+            json!({"job_id": job, "finding_ids": ["f-1"]}),
+            "invalid_argument",
+        ),
+        (
+            json!({"job_id": job, "finding_ids": ["f-9"], "reason": "known"}),
+            "invalid_argument",
+        ),
+        (
+            json!({"job_id": "j-nope", "finding_ids": ["f-1"], "reason": "known"}),
+            "job_not_found",
+        ),
+    ] {
+        let (out, is_error, _) = server.call("secondo_dismiss", args).await;
+        assert!(is_error, "{out}");
+        assert_eq!(out["error"]["code"], code, "{out}");
+    }
+
+    let (out, is_error, _) = server
+        .call(
+            "secondo_dismiss",
+            json!({"job_id": job, "finding_ids": ["f-1"], "reason": "not_relevant",
+                   "note": "the note is a test fixture"}),
+        )
+        .await;
+    assert!(!is_error, "{out}");
+    assert_eq!(out["changed"], json!(["f-1"]));
+    assert_eq!(out["dismissals"][0]["file"], "notes.txt");
+    assert_eq!(out["dismissals"][0]["reason"], "not_relevant");
+
+    // The next review moves the matching finding to `dismissed`.
+    let (second, _, _) = server.call("secondo_review", json!({})).await;
+    assert_eq!(second["result"]["findings"], json!([]), "{second}");
+    assert_eq!(second["result"]["verdict"], "approve");
+    assert_eq!(second["result"]["backend_verdict"], "needs_attention");
+    let dismissed = &second["result"]["dismissed"][0];
+    assert_eq!(dismissed["id"], "d-1");
+    assert_eq!(dismissed["dismissed_as"], "not_relevant");
+    assert_eq!(dismissed["dismissal_note"], "the note is a test fixture");
+    assert!(
+        second["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("matched earlier dismissals")),
+        "{second}"
+    );
+
+    // Undo by the dismissed finding's ID; the review after raises it again.
+    let second_job = second["job"]["id"].as_str().unwrap().to_string();
+    let (out, is_error, _) = server
+        .call(
+            "secondo_dismiss",
+            json!({"job_id": second_job, "finding_ids": ["d-1"], "undo": true}),
+        )
+        .await;
+    assert!(!is_error, "{out}");
+    assert_eq!(out["changed"], json!(["d-1"]));
+    assert_eq!(out["dismissals"], json!([]));
+    let (third, _, _) = server.call("secondo_review", json!({})).await;
+    assert_eq!(third["result"]["findings"][0]["id"], "f-1", "{third}");
+    assert!(third["result"].get("dismissed").is_none());
+    server.close().await;
+}

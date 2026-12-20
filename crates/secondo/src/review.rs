@@ -322,6 +322,8 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
             return Err(e);
         }
     };
+    // Findings dismissed earlier in this repository are not raised again.
+    let dismissals = crate::dismiss::lookup(app, &workspace);
     let on_finish = cleanup.map(|(root, wt)| {
         Box::new(move || git::remove_worktree(&root, &wt)) as secondo_core::OnFinish
     });
@@ -336,6 +338,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
             codex_home: app.probe.codex_home.clone(),
             max_findings,
             extra,
+            dismissals,
             warnings,
             extra_args: common.extra_args.clone().unwrap_or_default(),
             inherit_sandbox,
@@ -375,6 +378,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
                 max_findings,
                 extra,
                 check_root: Some(cwd.clone()),
+                dismissals,
             }),
             persist_session,
             resume,

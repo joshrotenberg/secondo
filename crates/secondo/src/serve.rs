@@ -649,6 +649,29 @@ pub fn router(app: Arc<App>) -> McpRouter {
             )
             .build();
 
+    let dismiss = ToolBuilder::new("secondo_dismiss")
+        .title("Dismiss findings")
+        .description(
+            "Free, never starts a model. Marks findings from a finished review or challenge as \
+             known or not relevant, so later reviews and challenges of the same repository \
+             move a matching finding (same file and lines, or same title) to `dismissed` \
+             instead of `findings`. `undo: true` removes the dismissal. Call it for findings \
+             you checked and rejected, with a one-sentence `note`.",
+        )
+        .idempotent()
+        .output_schema_for::<crate::dismiss::DismissOutput>()
+        .extractor_handler(
+            Arc::clone(&app),
+            |State(app): State<Arc<App>>, Args(args, _): Args<crate::dismiss::DismissInput>| async move {
+                let input = take_args!(args);
+                let output = crate::dismiss::run(&app, input);
+                let mut result = CallToolResult::from_serialize(&output)?;
+                result.is_error = !output.ok;
+                Ok(result)
+            },
+        )
+        .build();
+
     let mut router = McpRouter::new()
         .server_info("secondo", env!("CARGO_PKG_VERSION"))
         .instructions(INSTRUCTIONS)
@@ -660,7 +683,8 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .tool(delegate)
         .tool(job_status)
         .tool(job_result)
-        .tool(job_cancel);
+        .tool(job_cancel)
+        .tool(dismiss);
     for template in crate::resources::templates(&app) {
         router = router.resource_template(template);
     }
@@ -1426,6 +1450,7 @@ mod tests {
                 "secondo_challenge",
                 "secondo_config",
                 "secondo_delegate",
+                "secondo_dismiss",
                 "secondo_job_cancel",
                 "secondo_job_result",
                 "secondo_job_status",
@@ -1608,6 +1633,7 @@ mod tests {
             ("secondo_delegate", "task"),
             ("secondo_job_result", "job_id"),
             ("secondo_job_cancel", "job_id"),
+            ("secondo_dismiss", "job_id"),
         ] {
             let response = client.send_request("tools/call", Some(call(tool))).await;
             let text = response.to_string();

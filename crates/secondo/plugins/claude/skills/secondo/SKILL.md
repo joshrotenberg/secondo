@@ -33,6 +33,7 @@ can change what you do.
 | Which backends are installed and signed in, and whether the plugin and its hooks are set up | `secondo_backends` (free) |
 | What secondo's settings are, or change one (no restart needed) | `secondo_config` (free) |
 | Follow, collect or stop a background job | `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` (free) |
+| Stop a rejected finding from coming back | `secondo_dismiss` (free) |
 
 Useful arguments on every paid tool:
 
@@ -70,6 +71,11 @@ that job's branch.
   against the code before acting on it, and say which ones you checked and
   which you rejected and why. A finding with `verified: false` is one the
   reviewer could not confirm: check it first.
+- For a finding you rejected because it is already known or does not apply
+  here, call `secondo_dismiss` with the job, the finding ID, `reason`
+  (`known` or `not_relevant`) and a one-sentence `note`. Later reviews of
+  the repository then list it under `dismissed`, not `findings`. Tell the
+  user what you dismissed; `undo: true` brings it back.
 - A review sees a snapshot of the changes, including untracked files, and
   never edits your files.
 - Report the verdict and the findings you agree with to the user; do not

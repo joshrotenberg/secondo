@@ -107,15 +107,124 @@ pub fn check_lines(value: &mut Value, root: &Path) -> Vec<String> {
     warnings
 }
 
-/// Add IDs and fingerprints, apply `max_findings`, and merge `extra` (such
-/// as coverage) into a structured result. Returns the result and warnings.
+/// The words of a title that carry meaning, lowercased.
+fn title_words(title: &str) -> std::collections::BTreeSet<String> {
+    title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() > 3)
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Whether `finding` is the one `dismissal` records. Only findings that
+/// name a file match. Either the fingerprint is the same, or the file is
+/// the same and the title is the same (case and spacing ignored), or the
+/// file and line range are the same and the titles share at least two
+/// thirds of their words. A different problem at the same lines, or one with a
+/// generic title elsewhere in the file, does not match.
+pub fn matches_dismissal(finding: &Map<String, Value>, fp: &str, dismissal: &Value) -> bool {
+    let file = finding
+        .get("file")
+        .and_then(Value::as_str)
+        .filter(|f| !f.is_empty());
+    let Some(file) = file else {
+        return false;
+    };
+    if dismissal.get("file").and_then(Value::as_str) != Some(file) {
+        return false;
+    }
+    if dismissal.get("fingerprint").and_then(Value::as_str) == Some(fp) {
+        return true;
+    }
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("").to_string();
+    let (ours, theirs) = (text(finding.get("title")), text(dismissal.get("title")));
+    let norm = |t: &str| {
+        t.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    if !norm(&ours).is_empty() && norm(&ours) == norm(&theirs) {
+        return true;
+    }
+    let lines = |v: &dyn Fn(&str) -> Option<i64>| (v("line_start"), v("line_end"));
+    let same_lines = {
+        let a = lines(&|k| finding.get(k).and_then(Value::as_i64));
+        a.0.is_some() && a == lines(&|k| dismissal.get(k).and_then(Value::as_i64))
+    };
+    if !same_lines {
+        return false;
+    }
+    let (a, b) = (title_words(&ours), title_words(&theirs));
+    let shared = a.intersection(&b).count();
+    let total = a.union(&b).count();
+    total > 0 && shared * 3 >= total * 2
+}
+
+/// Add IDs and fingerprints, move findings that match `dismissals` to
+/// `dismissed`, apply `max_findings`, and merge `extra` (such as coverage)
+/// into a structured result. Returns the result and warnings.
 pub fn normalize(
     mut value: Value,
     max_findings: Option<usize>,
     extra: &Map<String, Value>,
+    dismissals: &[Value],
 ) -> (Value, Vec<String>) {
     let mut warnings = Vec::new();
+    let mut dismissed: Vec<Value> = Vec::new();
+    let mut none_left = false;
     if let Some(findings) = value.get_mut("findings").and_then(Value::as_array_mut) {
+        if !dismissals.is_empty() {
+            let all = std::mem::take(findings);
+            for mut finding in all {
+                let hit = finding.as_object().and_then(|obj| {
+                    let fp = fingerprint(obj);
+                    // An exact dismissal of this finding wins over a
+                    // looser match with another.
+                    let exact = |d: &&Value| {
+                        d.get("fingerprint").and_then(Value::as_str) == Some(fp.as_str())
+                            && d.get("file") == obj.get("file")
+                    };
+                    dismissals
+                        .iter()
+                        .find(exact)
+                        .or_else(|| dismissals.iter().find(|d| matches_dismissal(obj, &fp, d)))
+                        .map(|d| (fp, d))
+                });
+                match hit {
+                    Some((fp, d)) => {
+                        if let Some(obj) = finding.as_object_mut() {
+                            obj.insert("id".into(), json!(format!("d-{}", dismissed.len() + 1)));
+                            obj.insert("fingerprint".into(), json!(fp));
+                            obj.insert(
+                                "dismissed_as".into(),
+                                d.get("reason").cloned().unwrap_or(Value::Null),
+                            );
+                            // The dismissal it matched, for an exact undo.
+                            obj.insert(
+                                "dismissal_fingerprint".into(),
+                                d.get("fingerprint").cloned().unwrap_or(Value::Null),
+                            );
+                            if let Some(note) = d.get("note").filter(|n| !n.is_null()) {
+                                obj.insert("dismissal_note".into(), note.clone());
+                            }
+                        }
+                        dismissed.push(finding);
+                    }
+                    None => findings.push(finding),
+                }
+            }
+            // Before max_findings cuts the list, so a limit never reads as
+            // every finding dismissed.
+            none_left = findings.is_empty();
+            if !dismissed.is_empty() {
+                warnings.push(format!(
+                    "{} finding{} matched earlier dismissals and moved to `dismissed`",
+                    dismissed.len(),
+                    if dismissed.len() == 1 { "" } else { "s" }
+                ));
+            }
+        }
         if let Some(max) = max_findings
             && findings.len() > max
         {
@@ -136,6 +245,17 @@ pub fn normalize(
         warnings.push("the structured result has no findings list".to_string());
     }
     if let Some(obj) = value.as_object_mut() {
+        if !dismissed.is_empty() {
+            obj.insert("dismissed".into(), Value::Array(dismissed));
+            // With every finding dismissed, the backend's verdict was about
+            // them: report approve and keep the backend's as given.
+            if none_left
+                && obj.get("verdict").and_then(Value::as_str) != Some("approve")
+                && let Some(v) = obj.insert("verdict".into(), json!("approve"))
+            {
+                obj.insert("backend_verdict".into(), v);
+            }
+        }
         for (k, v) in extra {
             obj.insert(k.clone(), v.clone());
         }
@@ -561,7 +681,7 @@ mod tests {
         ]});
         let mut extra = Map::new();
         extra.insert("coverage".into(), json!({"truncated": false}));
-        let (out, warnings) = normalize(v, Some(2), &extra);
+        let (out, warnings) = normalize(v, Some(2), &extra, &[]);
         let findings = out["findings"].as_array().unwrap();
         assert_eq!(findings.len(), 2);
         assert_eq!(findings[0]["id"], "f-1");
@@ -570,6 +690,94 @@ mod tests {
         assert_ne!(findings[0]["fingerprint"], findings[1]["fingerprint"]);
         assert_eq!(out["coverage"]["truncated"], false);
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn dismissed_findings_move_out_before_the_limit() {
+        let v = json!({"verdict": "needs_attention", "summary": "s", "findings": [
+            {"file": "a.rs", "line_start": 3, "line_end": 4, "title": "Loop bound is off by one"},
+            {"file": "a.rs", "line_start": 30, "line_end": 31, "title": "loop  BOUND is off by one"},
+            {"file": "a.rs", "line_start": 3, "line_end": 4, "title": "Off by one in the loop bound check"},
+            {"file": "a.rs", "line_start": 3, "line_end": 4, "title": "Sensitive input is logged"},
+            {"file": "b.rs", "line_start": 3, "line_end": 4, "title": "Loop bound is off by one"},
+            {"title": "Loop bound is off by one"}
+        ]});
+        let dismissals = [json!({
+            "fingerprint": "0000000000000000", "file": "a.rs", "line_start": 3,
+            "line_end": 4, "title": "Loop bound is off by one", "reason": "known",
+            "note": "tracked in #9"
+        })];
+        let (out, warnings) = normalize(v, Some(2), &Map::new(), &dismissals);
+        let titles = |k: &str| {
+            out[k]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["title"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        // The same title anywhere in the file, or the same lines with a
+        // similar title. Another problem at those lines, another file, and
+        // a finding with no file stay.
+        assert_eq!(
+            titles("dismissed"),
+            [
+                "Loop bound is off by one",
+                "loop  BOUND is off by one",
+                "Off by one in the loop bound check"
+            ]
+        );
+        assert_eq!(
+            titles("findings"),
+            ["Sensitive input is logged", "Loop bound is off by one"],
+            "the limit applies after"
+        );
+        assert_eq!(out["verdict"], "needs_attention");
+        assert!(out.get("backend_verdict").is_none());
+        assert_eq!(out["findings"][0]["id"], "f-1");
+        let d = &out["dismissed"][0];
+        assert_eq!(d["id"], "d-1");
+        assert_eq!(d["dismissed_as"], "known");
+        assert_eq!(d["dismissal_note"], "tracked in #9");
+        assert_eq!(d["dismissal_fingerprint"], "0000000000000000");
+        assert!(
+            warnings[0].contains("3 findings matched earlier dismissals"),
+            "{warnings:?}"
+        );
+
+        // Half the words is not enough: another failure path at those lines.
+        let read = json!({"file": "io.rs", "line_start": 1, "line_end": 2, "title": "Handle write errors"});
+        let fp = fingerprint(read.as_object().unwrap());
+        let d = json!({"file": "io.rs", "line_start": 1, "line_end": 2,
+                       "title": "Handle read errors", "fingerprint": "x"});
+        assert!(!matches_dismissal(read.as_object().unwrap(), &fp, &d));
+        // A limit of zero does not turn a remaining finding into approve.
+        let v = json!({"verdict": "block", "findings": [
+            {"file": "a.rs", "line_start": 3, "line_end": 4, "title": "Loop bound is off by one"},
+            {"file": "z.rs", "line_start": 1, "line_end": 1, "title": "Critical"}
+        ]});
+        let (out, _) = normalize(v, Some(0), &Map::new(), &dismissals);
+        assert_eq!(out["verdict"], "block");
+        // An exact dismissal wins over an older looser one.
+        let f = json!({"file": "a.rs", "line_start": 9, "line_end": 9, "title": "Loop bound is off by one"});
+        let fp = fingerprint(f.as_object().unwrap());
+        let both = [
+            dismissals[0].clone(),
+            json!({"file": "a.rs", "fingerprint": fp, "title": "x", "reason": "not_relevant"}),
+        ];
+        let (out, _) = normalize(json!({"findings": [f]}), None, &Map::new(), &both);
+        assert_eq!(out["dismissed"][0]["dismissed_as"], "not_relevant");
+
+        // Every finding dismissed: the verdict is approve, the backend's kept.
+        let v = json!({"verdict": "block", "findings": [
+            {"file": "a.rs", "line_start": 3, "line_end": 4, "title": "Loop bound is off by one"}
+        ]});
+        let (out, _) = normalize(v, None, &Map::new(), &dismissals);
+        assert_eq!(out["verdict"], "approve");
+        assert_eq!(out["backend_verdict"], "block");
+        // Nothing to dismiss: no `dismissed` key.
+        let (out, _) = normalize(json!({"findings": []}), None, &Map::new(), &[]);
+        assert!(out.get("dismissed").is_none());
     }
 
     #[test]
