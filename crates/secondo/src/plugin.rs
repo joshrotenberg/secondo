@@ -1,12 +1,11 @@
-//! `secondo plugin install|uninstall --host claude|codex|all|other`: add or
-//! remove the host plugin with the host's own CLI, or print an MCP config
-//! for other clients. `secondo doctor` reports what is installed.
+//! `secondo plugin install|uninstall --host claude|codex|all|other`: write
+//! the plugin files compiled into this binary to a local marketplace
+//! directory and register it with the host's own CLI, or remove both; or
+//! print an MCP config for other clients (ADR 11). `secondo doctor`
+//! reports what is installed.
 
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
-
-/// Where both hosts find the plugin marketplaces.
-pub const MARKETPLACE: &str = "joshrotenberg/secondo";
 
 /// The marketplace's name once added, in both hosts.
 pub const MARKETPLACE_NAME: &str = "secondo";
@@ -72,7 +71,7 @@ impl Scope {
 /// Install or uninstall.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// Add the marketplace, then install the plugin.
+    /// Write the plugin files, add their marketplace, then install the plugin.
     Install,
     /// Remove the plugin, then the marketplace.
     Uninstall,
@@ -167,21 +166,31 @@ fn step(args: &[&str], scope: Option<Scope>, optional: bool) -> Step {
     Step { args, optional }
 }
 
-/// The host CLI calls for an action. `scope` is used only for Claude Code.
-pub fn steps(host: Host, action: Action, scope: Option<Scope>) -> Vec<Step> {
+/// The host CLI calls for an action. `scope` is used only for Claude Code,
+/// and `root`, the managed marketplace directory, only to install.
+pub fn steps(host: Host, action: Action, scope: Option<Scope>, root: &str) -> Vec<Step> {
     let scope = match host {
         Host::Claude => scope,
         Host::Codex => None,
     };
     match (host, action) {
-        // Adding a marketplace that is already there can fail; the install
-        // after it is what counts.
+        // Claude Code repoints a `secondo` marketplace from elsewhere (the
+        // GitHub one) to this directory, and loads the plugin from it in
+        // place; `plugin update` records the new version.
         (Host::Claude, Action::Install) => vec![
-            step(&["plugin", "marketplace", "add", MARKETPLACE], scope, true),
+            step(&["plugin", "marketplace", "add", root], scope, false),
             step(&["plugin", "install", PLUGIN_ID], scope, false),
+            step(
+                &["plugin", "update", PLUGIN_ID],
+                Some(scope.unwrap_or(Scope::User)),
+                true,
+            ),
         ],
+        // Codex copies the plugin into its cache on every `plugin add`. A
+        // `secondo` marketplace from another source is removed first; see
+        // `act_on`.
         (Host::Codex, Action::Install) => vec![
-            step(&["plugin", "marketplace", "add", MARKETPLACE], None, true),
+            step(&["plugin", "marketplace", "add", root], None, false),
             step(&["plugin", "add", PLUGIN_ID], None, false),
         ],
         // The marketplace may hold nothing else of the user's, but removing
@@ -303,9 +312,10 @@ fn act_on(
     action: Action,
     program: &str,
     scope: Option<Scope>,
+    root: &std::path::Path,
     dry_run: bool,
 ) -> Result<Vec<String>, String> {
-    let all = steps(host, action, scope);
+    let mut all = steps(host, action, scope, &root.display().to_string());
     let run = |steps: &[Step]| {
         run_steps(program, steps, dry_run, |args| {
             // The child's stdout is passed on through secondo, so a closed
@@ -316,12 +326,32 @@ fn act_on(
                 .output()
                 .map(|o| {
                     out!("{}", String::from_utf8_lossy(&o.stdout));
+                    // The host's own reason, when a step fails.
+                    let stderr = String::from_utf8_lossy(&o.stderr);
+                    if !o.status.success() && !stderr.trim().is_empty() {
+                        errln!("{}", stderr.trim_end());
+                    }
                     o.status.success()
                 })
                 .map_err(|e| e.to_string())
         })
     };
     if action == Action::Install {
+        // Codex refuses a second source under the same marketplace name.
+        if host == Host::Codex
+            && let Some(Some(source)) = codex_marketplace_source()
+            && !same_dir(std::path::Path::new(&source), root)
+        {
+            outln!("Replacing the {MARKETPLACE_NAME} marketplace codex has from {source}.");
+            all.insert(
+                0,
+                step(
+                    &["plugin", "marketplace", "remove", MARKETPLACE_NAME],
+                    None,
+                    false,
+                ),
+            );
+        }
         return run(&all);
     }
     let (plugin_step, marketplace_step) = all.split_at(1);
@@ -508,6 +538,64 @@ fn local_settings_dir(cwd: PathBuf) -> PathBuf {
     }
 }
 
+/// Codex's `secondo` marketplace source from its config.toml: `Some(None)`
+/// when there is none, `None` when that cannot be told.
+fn codex_marketplace_source() -> Option<Option<String>> {
+    let path = crate::hosts::SetupPaths::from_env()
+        .codex_home?
+        .join("config.toml");
+    if !path.exists() {
+        return Some(None);
+    }
+    let table: toml::Table = toml::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+    Some(
+        table
+            .get("marketplaces")
+            .and_then(|m| m.get(MARKETPLACE_NAME))
+            .map(|m| {
+                m.get("source")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            }),
+    )
+}
+
+/// Whether any host still registers `root` as secondo's marketplace: a
+/// Claude Code settings scope seen from here, or Codex. `None` when that
+/// cannot be told.
+fn root_registered(root: &std::path::Path) -> Option<bool> {
+    let mut unknown = false;
+    for scope in [Scope::User, Scope::Project, Scope::Local] {
+        let Some(path) = claude_settings(scope) else {
+            continue;
+        };
+        if !path.exists() {
+            continue;
+        }
+        let Some(value) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        else {
+            unknown = true;
+            continue;
+        };
+        for table in ["extraKnownMarketplaces", "additionalMarketplaces"] {
+            if let Some(p) = value[table][MARKETPLACE_NAME]["source"]["path"].as_str()
+                && same_dir(std::path::Path::new(p), root)
+            {
+                return Some(true);
+            }
+        }
+    }
+    match codex_marketplace_source() {
+        Some(Some(s)) if same_dir(std::path::Path::new(&s), root) => return Some(true),
+        Some(_) => {}
+        None => unknown = true,
+    }
+    if unknown { None } else { Some(false) }
+}
+
 /// Whether Codex's config.toml still has secondo's marketplace. `None`
 /// when that cannot be told.
 fn marketplace_present(host: Host) -> Option<bool> {
@@ -529,6 +617,38 @@ fn marketplace_present(host: Host) -> Option<bool> {
 
 fn act(action: Action, hosts: &[Host], scope: Option<Scope>, dry_run: bool) -> ExitCode {
     let cmd = format!("secondo plugin {}", action.verb());
+    let root = match crate::plugin_files::managed_dir() {
+        Ok(root) => root,
+        Err(e) => {
+            errln!("{cmd}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let version = crate::plugin_files::plugin_version();
+    // Held until the hosts are done, so two installs do not interleave.
+    let _lock = match action {
+        Action::Install if dry_run => {
+            outln!(
+                "Would write secondo's plugin files ({version}) to {}.",
+                root.display()
+            );
+            None
+        }
+        Action::Install => match crate::plugin_files::install(&root) {
+            Ok(lock) => {
+                outln!(
+                    "Wrote secondo's plugin files ({version}) to {}.",
+                    root.display()
+                );
+                Some(lock)
+            }
+            Err(e) => {
+                errln!("{cmd}: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        Action::Uninstall => None,
+    };
     let mut failed = false;
     for &host in hosts {
         let program = if dry_run {
@@ -543,7 +663,7 @@ fn act(action: Action, hosts: &[Host], scope: Option<Scope>, dry_run: bool) -> E
                 }
             }
         };
-        match act_on(host, action, &program, scope, dry_run) {
+        match act_on(host, action, &program, scope, &root, dry_run) {
             Ok(warnings) => {
                 for w in warnings {
                     errln!("{cmd}: warning: {w}");
@@ -565,11 +685,58 @@ fn act(action: Action, hosts: &[Host], scope: Option<Scope>, dry_run: bool) -> E
     }
     match action {
         Action::Install => {
-            outln!("secondo needs the secondo binary on PATH; `secondo doctor` checks the setup.")
+            outln!(
+                "Start a new session for the host to load it. secondo needs the secondo binary on PATH; `secondo doctor` checks the setup."
+            )
         }
-        Action::Uninstall => outln!("Done; the secondo binary and its state are left in place."),
+        Action::Uninstall => {
+            remove_files(&root, dry_run, &cmd);
+            outln!("Done; the secondo binary and its state are left in place.")
+        }
     }
     ExitCode::SUCCESS
+}
+
+/// Remove the managed plugin files once no host registers them.
+fn remove_files(root: &std::path::Path, dry_run: bool, cmd: &str) {
+    if !root.exists() {
+        return;
+    }
+    if dry_run {
+        outln!(
+            "Would remove the plugin files in {} if no host registers them then.",
+            root.display()
+        );
+        return;
+    }
+    match root_registered(root) {
+        Some(false) => {}
+        Some(true) => {
+            outln!(
+                "Kept the plugin files in {}: a host still registers them.",
+                root.display()
+            );
+            return;
+        }
+        None => {
+            errln!(
+                "{cmd}: warning: kept the plugin files in {}: could not read every host's settings to tell whether one still uses them",
+                root.display()
+            );
+            return;
+        }
+    }
+    match crate::plugin_files::remove(root) {
+        Ok(crate::plugin_files::Removed::All) => {
+            outln!("Removed the plugin files in {}.", root.display())
+        }
+        Ok(crate::plugin_files::Removed::Nothing) => {}
+        Ok(crate::plugin_files::Removed::LeftOthers) => outln!(
+            "Left {}: it holds files secondo did not write.",
+            root.display()
+        ),
+        Err(e) => errln!("{cmd}: warning: {e}"),
+    }
 }
 
 fn check_scope(host: Host, scope: Option<Scope>, cmd: &str) -> Result<(), ExitCode> {
@@ -658,37 +825,42 @@ mod tests {
 
     #[test]
     fn scope_goes_to_claude_only() {
-        let claude = steps(Host::Claude, Action::Install, Some(Scope::Project));
+        let claude = steps(Host::Claude, Action::Install, Some(Scope::Project), "/m");
         assert!(
             claude
                 .iter()
                 .all(|s| s.args.ends_with(&["--scope".into(), "project".into()]))
         );
-        let codex = steps(Host::Codex, Action::Install, Some(Scope::Project));
+        let codex = steps(Host::Codex, Action::Install, Some(Scope::Project), "/m");
+        assert_eq!(codex[0].args, ["plugin", "marketplace", "add", "/m"]);
         assert!(codex.iter().all(|s| !s.args.contains(&"--scope".into())));
-        let un = steps(Host::Codex, Action::Uninstall, None);
+        let un = steps(Host::Codex, Action::Uninstall, None, "/m");
         assert_eq!(un[0].args, ["plugin", "remove", PLUGIN_ID]);
         assert_eq!(un[1].args, ["plugin", "marketplace", "remove", "secondo"]);
     }
 
     #[test]
     fn a_failed_optional_step_warns_and_a_required_one_stops() {
-        let install = steps(Host::Claude, Action::Install, None);
-        // The marketplace is already there: its add fails, the install runs.
+        let install = steps(Host::Claude, Action::Install, None, "/m");
+        assert_eq!(install[0].args, ["plugin", "marketplace", "add", "/m"]);
+        // `plugin update` is the optional step: its failure only warns.
         let mut calls = 0;
         let out = run_steps("claude", &install, false, |args| {
             calls += 1;
-            Ok(args[1] != "marketplace")
+            Ok(args[1] != "update")
         });
-        assert_eq!(calls, 2);
+        assert_eq!(calls, 3);
         let warnings = out.unwrap();
         assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("marketplace add"), "{warnings:?}");
+        assert!(warnings[0].contains("plugin update"), "{warnings:?}");
+        assert!(warnings[0].contains("--scope user"), "{warnings:?}");
 
-        let out = run_steps("claude", &install, false, |args| {
-            Ok(args[1] == "marketplace")
-        });
+        let out = run_steps("claude", &install, false, |args| Ok(args[1] != "install"));
         assert!(out.unwrap_err().contains("plugin install secondo@secondo"));
+        let out = run_steps("claude", &install, false, |args| {
+            Ok(args[1] != "marketplace")
+        });
+        assert!(out.unwrap_err().contains("marketplace add /m"));
 
         let mut calls = 0;
         let out = run_steps("claude", &install, true, |_| {

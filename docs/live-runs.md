@@ -59,7 +59,7 @@ was put back after the run.
   the shape secondo prints. The model quoted the text back, so Codex adds
   `additionalContext` to the turn.
 - Codex approves a plugin's hooks against a hash of the whole plugin
-  directory. Any change under `plugins/codex/`, a skill edit included,
+  directory. Any change under `crates/secondo/plugins/codex/`, a skill edit included,
   turns the hooks off until they are approved again; `codex exec` then
   prints only `hook: <Event> Failed` (#199).
 - Codex clamps a SessionEnd hook to 3 seconds; the plugin asks for 3 (#200).

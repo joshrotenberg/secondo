@@ -1,9 +1,22 @@
-//! The host plugins in `plugins/` and the marketplaces that list them.
+//! The host plugins in `crates/secondo/plugins/` and the marketplaces that list them.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
+
+/// The secondo binary, kept away from the real setup: its state directory
+/// (where `plugin install` writes the plugin files) and the hosts' config
+/// are temporary unless a test sets them.
+fn bin() -> Command {
+    static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let home = HOME.get_or_init(|| tempfile::tempdir().unwrap()).path();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_secondo"));
+    c.env("SECONDO_STATE_DIR", home.join("state"))
+        .env("CLAUDE_CONFIG_DIR", home.join("claude"))
+        .env("CODEX_HOME", home.join("codex"));
+    c
+}
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -65,8 +78,8 @@ fn marketplaces_point_at_the_plugins() {
 fn plugin_versions_match_the_release() {
     // The release-pr job in release-plz.yml sets them on the release PR.
     for path in [
-        "plugins/claude/.claude-plugin/plugin.json",
-        "plugins/codex/.codex-plugin/plugin.json",
+        "crates/secondo/plugins/claude/.claude-plugin/plugin.json",
+        "crates/secondo/plugins/codex/.codex-plugin/plugin.json",
     ] {
         assert_eq!(json(path)["version"], env!("CARGO_PKG_VERSION"), "{path}");
     }
@@ -74,11 +87,14 @@ fn plugin_versions_match_the_release() {
 
 #[test]
 fn codex_manifest_paths_resolve() {
-    let m = json("plugins/codex/.codex-plugin/plugin.json");
+    let m = json("crates/secondo/plugins/codex/.codex-plugin/plugin.json");
     for key in ["hooks", "mcpServers", "skills"] {
         let rel = m[key].as_str().unwrap();
         assert!(
-            root().join("plugins/codex").join(rel).exists(),
+            root()
+                .join("crates/secondo/plugins/codex")
+                .join(rel)
+                .exists(),
             "{key}: {rel}"
         );
     }
@@ -87,12 +103,12 @@ fn codex_manifest_paths_resolve() {
 #[test]
 fn mcp_entries_run_secondo_serve() {
     for host in ["claude", "codex"] {
-        let m = json(&format!("plugins/{host}/.mcp.json"));
+        let m = json(&format!("crates/secondo/plugins/{host}/.mcp.json"));
         let s = &m["mcpServers"]["secondo"];
         assert_eq!(s["command"], "secondo");
         assert_eq!(s["args"], serde_json::json!(["serve"]));
     }
-    let codex = json("plugins/codex/.mcp.json");
+    let codex = json("crates/secondo/plugins/codex/.mcp.json");
     let s = &codex["mcpServers"]["secondo"];
     // With approval_policy never, codex exec fails MCP calls unless approved.
     assert_eq!(s["default_tools_approval_mode"], "approve");
@@ -114,7 +130,7 @@ fn hooks_name_their_host_and_handled_events() {
         if host == "claude" {
             handled.push("Stop");
         }
-        let h = json(&format!("plugins/{host}/hooks/hooks.json"));
+        let h = json(&format!("crates/secondo/plugins/{host}/hooks/hooks.json"));
         let events = h["hooks"].as_object().unwrap();
         assert_eq!(events.len(), handled.len(), "{host}");
         for (event, groups) in events {
@@ -138,9 +154,12 @@ fn hooks_name_their_host_and_handled_events() {
 
 #[test]
 fn both_plugins_ship_the_same_skill() {
-    let a = text(&root().join("plugins/claude/skills/secondo/SKILL.md"));
-    let b = text(&root().join("plugins/codex/skills/secondo/SKILL.md"));
-    assert_eq!(a, b, "plugins/*/skills/secondo/SKILL.md differ");
+    let a = text(&root().join("crates/secondo/plugins/claude/skills/secondo/SKILL.md"));
+    let b = text(&root().join("crates/secondo/plugins/codex/skills/secondo/SKILL.md"));
+    assert_eq!(
+        a, b,
+        "crates/secondo/plugins/*/skills/secondo/SKILL.md differ"
+    );
     assert!(a.starts_with("---\nname: secondo\ndescription: "));
     let tools = tools();
     for word in a.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
@@ -156,7 +175,7 @@ fn both_plugins_ship_the_same_skill() {
 #[test]
 fn slash_commands_call_real_tools_and_stay_visible_to_the_agent() {
     let tools = tools();
-    let dir = root().join("plugins/claude/commands");
+    let dir = root().join("crates/secondo/plugins/claude/commands");
     let mut n = 0;
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
@@ -198,7 +217,7 @@ fn plugin_install_runs_the_host_cli() {
     ));
     std::fs::copy(env!("CARGO_BIN_EXE_secondo"), &fake).unwrap();
     std::fs::write(dir.path().join("secondo-fake-codex.script"), "").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+    let out = bin()
         .args(["plugin", "install", "--host", "codex"])
         .env("SECONDO_CODEX_BIN", &fake)
         .stdin(Stdio::null())
@@ -211,7 +230,9 @@ fn plugin_install_runs_the_host_cli() {
     );
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(
-        stdout.contains("plugin marketplace add joshrotenberg/secondo"),
+        stdout.contains("Wrote secondo's plugin files")
+            && stdout.contains("plugin marketplace add ")
+            && !stdout.contains("joshrotenberg/secondo"),
         "{stdout}"
     );
     assert!(stdout.contains("/hooks"), "{stdout}");
@@ -221,7 +242,7 @@ fn plugin_install_runs_the_host_cli() {
         ["plugin", "add", "secondo@secondo"]
     );
 
-    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+    let out = bin()
         .args(["plugin", "install", "--host", "other"])
         .output()
         .unwrap();
@@ -229,14 +250,14 @@ fn plugin_install_runs_the_host_cli() {
     let snippet: Value = serde_json::from_str(&stdout[stdout.find('{').unwrap()..]).unwrap();
     assert_eq!(snippet["mcpServers"]["secondo"]["command"], "secondo");
 
-    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+    let out = bin()
         .args(["plugin", "install", "--host", "nope"])
         .output()
         .unwrap();
     assert!(!out.status.success());
 
     // --scope means nothing for a snippet, as for Codex.
-    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+    let out = bin()
         .args(["plugin", "install", "--host", "other", "--scope", "local"])
         .output()
         .unwrap();
@@ -244,7 +265,7 @@ fn plugin_install_runs_the_host_cli() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("--scope is for Claude Code"));
 
     // `all` with one host missing says it skipped it.
-    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+    let out = bin()
         .args(["plugin", "install", "--host", "all"])
         .env("SECONDO_CODEX_BIN", &fake)
         .env_remove("SECONDO_CLAUDE_BIN")
@@ -264,7 +285,7 @@ fn plugin_install_runs_the_host_cli() {
     );
 
     // With a project scope, nothing is left to act on: a failure.
-    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+    let out = bin()
         .args(["plugin", "install", "--host", "all", "--scope", "project"])
         .env("SECONDO_CODEX_BIN", &fake)
         .env_remove("SECONDO_CLAUDE_BIN")
@@ -292,7 +313,7 @@ fn plugin_install_finishes_when_its_output_is_closed() {
     // `2>&1 | head -0`: both streams go to a pipe nobody reads.
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
-    let status = Command::new(env!("CARGO_BIN_EXE_secondo"))
+    let status = bin()
         .args(["plugin", "install", "--host", "codex"])
         .env("SECONDO_CODEX_BIN", &fake)
         .stdin(Stdio::null())
@@ -319,7 +340,7 @@ fn plugin_uninstall_all_hosts_and_scope() {
     std::fs::copy(env!("CARGO_BIN_EXE_secondo"), &fake).unwrap();
     std::fs::write(dir.path().join("secondo-fake-codex.script"), "").unwrap();
     let secondo = |args: &[&str], env: &[(&str, &std::ffi::OsStr)]| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_secondo"));
+        let mut c = bin();
         c.args(args)
             .env_remove("SECONDO_CLAUDE_BIN")
             .env_remove("SECONDO_CODEX_BIN")
@@ -473,7 +494,7 @@ fn plugin_uninstall_all_hosts_and_scope() {
         .to_string(),
     )
     .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+    let out = bin()
         .args([
             "plugin",
             "uninstall",
@@ -501,7 +522,7 @@ fn plugin_uninstall_all_hosts_and_scope() {
     // Without a user declaration the project one is the last, and removing
     // it would drop the user install with it: it stays.
     std::fs::write(&user_settings, "{}").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+    let out = bin()
         .args([
             "plugin",
             "uninstall",
@@ -572,7 +593,7 @@ fn plugin_uninstall_all_hosts_and_scope() {
         .to_string(),
     )
     .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+    let out = bin()
         .args([
             "plugin",
             "uninstall",
@@ -607,7 +628,7 @@ fn plugin_uninstall_all_hosts_and_scope() {
             declared,
         )
         .unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+        let out = bin()
             .args([
                 "plugin",
                 "uninstall",
@@ -632,7 +653,7 @@ fn plugin_uninstall_all_hosts_and_scope() {
         std::fs::write(repo.join(".claude").join("settings.local.json"), declared).unwrap();
     }
     let dry = |cwd: &std::path::Path, args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+        let out = bin()
             .args(["plugin", "uninstall", "--host", "claude", "--dry-run"])
             .args(args)
             .current_dir(cwd)
@@ -725,7 +746,7 @@ fn plugin_uninstall_all_hosts_and_scope() {
         .to_string(),
     )
     .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+    let out = bin()
         .args([
             "plugin",
             "uninstall",
@@ -910,4 +931,102 @@ fn plugin_uninstall_all_hosts_and_scope() {
         !stdout.contains("plugin install secondo@secondo"),
         "{stdout}"
     );
+}
+
+#[test]
+fn plugin_install_writes_a_local_marketplace_and_uninstall_removes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let codex_home = dir.path().join("codex-home");
+    let claude_home = dir.path().join("claude-home");
+    let mut fakes = Vec::new();
+    for host in ["codex", "claude"] {
+        let fake = dir.path().join(format!(
+            "secondo-fake-{host}{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        std::fs::copy(env!("CARGO_BIN_EXE_secondo"), &fake).unwrap();
+        std::fs::write(dir.path().join(format!("secondo-fake-{host}.script")), "").unwrap();
+        fakes.push(fake);
+    }
+    let run = |args: &[&str]| {
+        let out = bin()
+            .args(args)
+            .env("SECONDO_STATE_DIR", &state)
+            .env("CODEX_HOME", &codex_home)
+            .env("CLAUDE_CONFIG_DIR", &claude_home)
+            .env("SECONDO_CODEX_BIN", &fakes[0])
+            .env("SECONDO_CLAUDE_BIN", &fakes[1])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let managed = state.join("plugin");
+
+    // Codex has the GitHub marketplace: it is removed before the local one
+    // is added.
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::write(
+        codex_home.join("config.toml"),
+        "[marketplaces.secondo]\nsource_type = \"git\"\nsource = \"https://github.com/joshrotenberg/secondo.git\"\n",
+    )
+    .unwrap();
+    let stdout = run(&["plugin", "install", "--host", "codex"]);
+    let steps: Vec<&str> = stdout.lines().filter(|l| l.starts_with("$ ")).collect();
+    assert_eq!(steps.len(), 3, "{stdout}");
+    assert!(
+        steps[0].ends_with("plugin marketplace remove secondo"),
+        "{stdout}"
+    );
+    assert!(
+        steps[1].ends_with(&format!("plugin marketplace add {}", managed.display())),
+        "{stdout}"
+    );
+    assert!(steps[2].ends_with("plugin add secondo@secondo"), "{stdout}");
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(managed.join("plugins/codex/.codex-plugin/plugin.json")).unwrap(),
+    )
+    .unwrap();
+    let version = manifest["version"].as_str().unwrap();
+    assert!(
+        version.starts_with(concat!(env!("CARGO_PKG_VERSION"), "+")),
+        "{version}"
+    );
+    assert!(managed.join(".claude-plugin/marketplace.json").is_file());
+
+    // Codex now registers the directory (the fake does not write config):
+    // a Claude uninstall keeps the files.
+    std::fs::write(
+        codex_home.join("config.toml"),
+        format!(
+            "[marketplaces.secondo]\nsource_type = \"local\"\nsource = {:?}\n",
+            managed.display().to_string()
+        ),
+    )
+    .unwrap();
+    let stdout = run(&["plugin", "install", "--host", "codex"]);
+    assert!(!stdout.contains("marketplace remove"), "{stdout}");
+    let stdout = run(&["plugin", "uninstall", "--host", "claude"]);
+    assert!(stdout.contains("Kept the plugin files"), "{stdout}");
+    assert!(managed.join(".secondo-plugin.json").is_file());
+
+    // Once no host registers it, uninstall removes the directory.
+    std::fs::write(codex_home.join("config.toml"), "").unwrap();
+    let stdout = run(&["plugin", "uninstall", "--host", "codex"]);
+    assert!(stdout.contains("Removed the plugin files"), "{stdout}");
+    assert!(!managed.exists());
+
+    // A dry run writes nothing.
+    let stdout = run(&["plugin", "install", "--host", "all", "--dry-run"]);
+    assert!(
+        stdout.contains("Would write secondo's plugin files"),
+        "{stdout}"
+    );
+    assert!(!managed.exists());
 }

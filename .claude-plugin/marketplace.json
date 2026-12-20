@@ -8,7 +8,7 @@
     {
       "name": "secondo",
       "description": "Second opinions from Codex or Claude Code: review, challenge, ask and delegate, with background jobs",
-      "source": "./plugins/claude"
+      "source": "./crates/secondo/plugins/claude"
     }
   ]
 }

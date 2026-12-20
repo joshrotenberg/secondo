@@ -47,6 +47,7 @@ mod feedback;
 mod hook;
 mod hosts;
 mod plugin;
+mod plugin_files;
 mod resources;
 mod review;
 mod serve;

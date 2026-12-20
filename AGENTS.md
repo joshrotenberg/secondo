@@ -36,6 +36,7 @@ cargo test
 | Path | What |
 |---|---|
 | `crates/secondo/` | The binary: `serve`, `hook`, `doctor`, `plugin install`, CLI verbs |
+| `crates/secondo/plugins/` | The Claude Code and Codex plugins, compiled into the binary (ADR 11) |
 | `crates/secondo-core/` | Job supervisor, state database, git targets and worktrees, result envelope |
 | `crates/secondo-backends/` | Backend trait; Claude Code and Codex adapters |
 | `crates/secondo-hooks/` | Host hook event types, delivery rules, gate and plan-review logic |

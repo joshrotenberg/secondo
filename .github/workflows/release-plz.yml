@@ -84,7 +84,7 @@ jobs:
           git switch "$branch"
           version=$(cargo metadata --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.name == "secondo") | .version')
-          for f in plugins/claude/.claude-plugin/plugin.json plugins/codex/.codex-plugin/plugin.json; do
+          for f in crates/secondo/plugins/claude/.claude-plugin/plugin.json crates/secondo/plugins/codex/.codex-plugin/plugin.json; do
             sed -i -E "s/(\"version\": \")[^\"]*\"/\1${version}\"/" "$f"
           done
           if ! git diff --quiet; then

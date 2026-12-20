@@ -71,17 +71,16 @@ secondo doctor
 #=> codex: 0.177.4 (tested), signed in (ChatGPT)
 #=> ...
 
-# Add the plugin to Claude Code: MCP server, hooks, skill, slash commands.
-claude plugin marketplace add joshrotenberg/secondo
-claude plugin install secondo@secondo
-
-# Or to Codex. Then trust secondo's hooks in /hooks.
-codex plugin marketplace add joshrotenberg/secondo
-codex plugin add secondo@secondo
+# Add the plugin to Claude Code and Codex: MCP server, hooks, skill, and in
+# Claude Code slash commands. In Codex, then trust secondo's hooks in /hooks.
+secondo plugin install --host all
 ```
 
-`secondo plugin install --host claude|codex|all` runs the same commands
-(`--dry-run` prints them). See [plugins](docs/reference.md#plugins).
+The plugin files come from the secondo binary, so they match it; run the
+install again after upgrading secondo. `--host claude` or `--host codex`
+picks one host, and `--dry-run` prints the commands. See
+[plugins](docs/reference.md#plugins), which also covers installing the
+plugin from GitHub before the binary.
 
 Then ask your agent: "ask Codex whether this retry loop can spin forever"
 calls `secondo_ask`; "ask Codex to review my uncommitted changes" calls

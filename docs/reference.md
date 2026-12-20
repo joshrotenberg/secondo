@@ -20,16 +20,30 @@ Tools, jobs, reviews, sessions, resources and `secondo doctor`. Setup is in the
 The plugins add the MCP server, the hooks, a skill and (in Claude Code) slash
 commands. Both run the `secondo` on your `PATH`.
 
-In a Claude Code session: `/plugin marketplace add joshrotenberg/secondo`,
-then `/plugin install secondo@secondo`.
+`secondo plugin install --host claude|codex|all` writes the plugin files
+compiled into the binary to `plugin/` under secondo's state directory, then
+uses the host's own CLI to add that directory as the `secondo` marketplace
+and install `secondo@secondo` from it (ADR 11). It needs no network, and
+the plugin matches the binary. The plugin version is the secondo version
+plus a hash of the plugin files, such as `0.2.1+3f9c0a1b2d4e`.
 
-`secondo plugin install --host claude|codex|all` runs the marketplace and
-install commands (`--dry-run` prints them; `all` means every host found on
-`PATH`). Running it again is safe. `--scope user|project|local` picks Claude
-Code's settings scope. `secondo plugin uninstall --host claude|codex|all`
-removes the plugin and its marketplace, and `secondo doctor` shows what is
-installed. Any other MCP client: `secondo plugin install --host other`
-prints the server entry to add.
+- Run it again after upgrading secondo to refresh the plugin; `secondo
+  doctor` says when the installed plugin differs from the binary.
+- `--dry-run` prints the commands and writes nothing. `all` means every host
+  found on `PATH`. `--scope user|project|local` picks Claude Code's
+  settings scope.
+- A `secondo` marketplace added from GitHub is replaced: Claude Code repoints
+  it, and Codex has it removed first.
+- `secondo plugin uninstall --host claude|codex|all` removes the plugin and
+  its marketplace, then the plugin files once no host registers them.
+- Any other MCP client: `secondo plugin install --host other` prints the
+  server entry to add.
+
+To install the plugin before the binary, add the GitHub marketplace, which
+serves the plugin files on `main`: in Claude Code, `/plugin marketplace add
+joshrotenberg/secondo` then `/plugin install secondo@secondo`; in Codex,
+`codex plugin marketplace add joshrotenberg/secondo` then `codex plugin add
+secondo@secondo`.
 
 Codex runs plugin hooks only after you trust them in `/hooks`. The Codex
 plugin's MCP entry sets `default_tools_approval_mode = "approve"` and a tool
