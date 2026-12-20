@@ -214,6 +214,25 @@ pub fn steps(host: Host, action: Action, scope: Option<Scope>, root: &str) -> Ve
     }
 }
 
+/// A command as a POSIX shell would read it, for printing: an argument
+/// with anything but plain characters is single-quoted.
+fn shell_line(program: &str, args: &[String]) -> String {
+    std::iter::once(program)
+        .chain(args.iter().map(String::as_str))
+        .map(|a| {
+            let plain = !a.is_empty()
+                && a.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_./@:=+,%".contains(c));
+            if plain {
+                a.to_string()
+            } else {
+                format!("'{}'", a.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Run steps in order with `run`, which returns whether the call
 /// succeeded or why it could not run. Stops at the first failed required
 /// step. Returns the warnings, or the error.
@@ -225,7 +244,7 @@ pub fn run_steps(
 ) -> Result<Vec<String>, String> {
     let mut warnings = Vec::new();
     for step in steps {
-        outln!("$ {program} {}", step.args.join(" "));
+        outln!("$ {}", shell_line(program, &step.args));
         if dry_run {
             continue;
         }
@@ -351,8 +370,14 @@ fn act_on(
             run(std::slice::from_ref(&remove))?;
             return match run(&all) {
                 Ok(w) => Ok(w),
-                // Put the old source back rather than leave none.
+                // Put the old source back rather than leave none. The new
+                // one may have been added before `plugin add` failed.
                 Err(e) => {
+                    let _ = run(std::slice::from_ref(&step(
+                        &["plugin", "marketplace", "remove", MARKETPLACE_NAME],
+                        None,
+                        true,
+                    )));
                     let restore = step(&["plugin", "marketplace", "add", &source], None, false);
                     match run(std::slice::from_ref(&restore)) {
                         Ok(_) => Err(format!("{e}; added the {source} marketplace back")),
@@ -872,6 +897,28 @@ mod tests {
         let un = steps(Host::Codex, Action::Uninstall, None, "/m");
         assert_eq!(un[0].args, ["plugin", "remove", PLUGIN_ID]);
         assert_eq!(un[1].args, ["plugin", "marketplace", "remove", "secondo"]);
+    }
+
+    #[test]
+    fn printed_commands_quote_paths_with_spaces() {
+        let args = [
+            "plugin",
+            "marketplace",
+            "add",
+            "/Users/a/Application Support/it's",
+        ]
+        .map(String::from);
+        assert_eq!(
+            shell_line("claude", &args),
+            r"claude plugin marketplace add '/Users/a/Application Support/it'\''s'"
+        );
+        assert_eq!(
+            shell_line(
+                "codex",
+                &["plugin".into(), "add".into(), "secondo@secondo".into()]
+            ),
+            "codex plugin add secondo@secondo"
+        );
     }
 
     #[test]

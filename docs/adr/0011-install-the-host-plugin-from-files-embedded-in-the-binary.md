@@ -40,6 +40,6 @@ We will compile the plugin files into the binary and have `secondo plugin instal
 - Install works offline, and the plugin always matches the binary that installed it. After upgrading secondo, running `secondo plugin install` again refreshes the plugin; `secondo doctor` says so when they differ.
 - A change to the plugin files changes the version, so Codex asks for hook approval again, as it already does on each release.
 - A project that wants the plugin for everyone uses the GitHub marketplace in its shared settings.
-- Uninstall keeps the files while Claude Code records any install of secondo, even one from GitHub, since a local-scope declaration in another checkout is not visible from here.
+- Uninstall keeps the files while Claude Code records any install of secondo, even one from GitHub, since a local-scope declaration in another checkout is not visible from here. It sees only the host config of its own environment: a Claude Code or Codex setup under another `CLAUDE_CONFIG_DIR` or `CODEX_HOME` that shares the state directory can be left pointing at removed files. Running install again fixes it.
 - Contributors edit the plugin under `crates/secondo/plugins/`.
 - A plugin launcher (ADR 6, v0.3) is still open; this decision does not need one.

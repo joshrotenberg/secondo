@@ -313,6 +313,8 @@ pub fn install(dir: &Path) -> Result<(), String> {
     let old = match read_marker(dir)? {
         Some(files) => files,
         None => {
+            // A first marker left half written by an interrupted install.
+            remove_inside(dir, &format!("{MARKER}{TMP}"))?;
             let foreign = std::fs::read_dir(dir)
                 .map_err(|e| format!("could not read {}: {e}", dir.display()))?
                 .next()
@@ -540,6 +542,11 @@ mod tests {
     fn an_interrupted_install_can_be_run_again_and_removed() {
         let dir = tempfile::tempdir().unwrap();
         let managed = dir.path().join("plugin");
+        // Killed while writing the first marker.
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(managed.join(format!("{MARKER}{TMP}")), "{").unwrap();
+        install(&managed).unwrap();
+        std::fs::remove_dir_all(&managed).unwrap();
         // As if killed after the first marker and part of the payload,
         // with a temporary file left.
         std::fs::create_dir_all(managed.join("plugins/claude/commands")).unwrap();
