@@ -2589,6 +2589,37 @@ async fn trigger_auto_asks_for_reviews_past_the_size_threshold_and_tells_the_use
 }
 
 #[tokio::test]
+async fn a_quiet_first_commit_asks_for_a_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("fresh");
+    std::fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "-q", "-b", "main"]);
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[review]\ntrigger = \"auto\"\nauto_min_lines = 1\n",
+    )
+    .unwrap();
+    let call = |name: &str| {
+        json!({"session_id": "s-1", "cwd": work, "hook_event_name": name,
+            "tool_name": "Bash", "tool_use_id": "t-1",
+            "tool_input": {"command": "git add -A && git commit -q -m first"},
+            "tool_response": {"stdout": "", "stderr": ""}})
+    };
+    let (out, _) = hook(dir.path(), "claude", &call("PreToolUse"), &[]);
+    assert!(out.is_empty(), "{out}");
+    std::fs::write(work.join("a.txt"), "1\n2\n").unwrap();
+    git(&work, &["add", "a.txt"]);
+    git(&work, &["commit", "-q", "-m", "first"]);
+    let (out, _) = hook(dir.path(), "claude", &call("PostToolUse"), &[]);
+    assert!(
+        out.contains("target commit"),
+        "the unborn branch's first commit: {out}"
+    );
+    server.close().await;
+}
+
+#[tokio::test]
 async fn a_finished_review_from_a_tool_call_is_shown_to_the_user() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());

@@ -126,10 +126,13 @@ fn handle(host: Host) -> Option<String> {
     match kind {
         Kind::BeforeTool => {
             // HEAD before the call, so the call after it can tell whether
-            // it made a commit, even a quiet one (#400).
-            if let (Some(path), Some(head)) = (head_record(&event), current_head(&cwd)) {
-                let _ = std::fs::create_dir_all(path.parent()?);
-                let _ = std::fs::write(&path, head);
+            // it made a commit, even a quiet one (#400). An unborn branch
+            // records an empty HEAD, so a first commit counts too.
+            if let Some(path) = head_record(&event) {
+                let dir = path.parent()?;
+                let _ = std::fs::create_dir_all(dir);
+                sweep_head_records(dir);
+                let _ = std::fs::write(&path, current_head(&cwd).unwrap_or_default());
             }
             return None;
         }
@@ -396,8 +399,15 @@ fn shipped_change(
             // HEAD moved during the call, to a commit `git commit` made.
             let made = || {
                 before.is_some_and(|b| b.trim() != head)
-                    && git(&["log", "-g", "-1", "--format=%H%x09%gs", "HEAD"])
-                        .is_some_and(|line| reflog_commit(&line, &head))
+                    && git(&[
+                        "log",
+                        "-g",
+                        "-1",
+                        "--no-show-signature",
+                        "--format=%H%x09%gs",
+                        "HEAD",
+                    ])
+                    .is_some_and(|line| reflog_commit(&line, &head))
             };
             if !printed && !made() {
                 return None;
@@ -466,6 +476,26 @@ fn head_record(event: &secondo_hooks::Event) -> Option<PathBuf> {
         safe(session),
         safe(call)
     )))
+}
+
+/// Removes records older than a day: a call that was denied, cancelled
+/// or failed never reaches `PostToolUse` to remove its own.
+fn sweep_head_records(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > day);
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// HEAD's commit ID in `cwd`.
