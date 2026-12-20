@@ -325,6 +325,7 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
         }
         Err(e) => return Err(invalid(format!("could not read {}: {e}", path.display()))),
     };
+    let read_text = old_text.clone();
     // Edit without a byte order mark and with LF line endings; write both
     // back as the file had them.
     let bom = old_text.starts_with('\u{feff}');
@@ -439,7 +440,11 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
     let emptied = req.value.is_null() && new_text.trim_start_matches('\u{feff}').trim().is_empty();
     if emptied {
         let had_settings = found && !old_text.trim().is_empty();
-        let own_file = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file());
+        // The entry read was the file itself, and it still holds what was
+        // read: a file put in its place meanwhile is not deleted.
+        let own_file = target == path
+            && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+            && std::fs::read_to_string(path).is_ok_and(|now| now == read_text);
         if had_settings && repository && own_file {
             std::fs::remove_file(path)
                 .map_err(|e| invalid(format!("could not remove {}: {e}", path.display())))?;
