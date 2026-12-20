@@ -322,6 +322,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
             } else {
                 read_paths
             },
+            git_dir: secondo_backends::ask::git_common_dir(&cwd).filter(|d| !d.starts_with(&cwd)),
         }),
         // Without it a Claude review or challenge would fall back to the
         // built-in file tools, which read anything (#363, #374).

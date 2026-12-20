@@ -202,9 +202,24 @@ directory's files directly, without following symlinks. The history
 tools read the committed history of the repository the workspace is in,
 which for a challenge of a subdirectory is wider than the workspace. With
 `sandbox: inherit` none of this applies: Claude Code's own settings decide.
-Codex runs git in its read-only sandbox and is told to run only those
-commands. That sandbox can read the whole disk, so a Codex review is not
-confined to the snapshot the same way.
+Codex runs git itself and is told to run only those commands. A Codex review
+or challenge, native reviews included, runs under a Codex permission profile
+instead of the read-only sandbox, which can read the whole disk. The profile
+allows reads of:
+
+- the working directory (the snapshot, or the workspace for a challenge of
+  text or `paths`);
+- the review's diff, the paths a challenge names, and the repository's git
+  directory;
+- what commands need: Codex's `:minimal` set, the Command Line Tools,
+  `/opt/homebrew`, `/usr/local`, `/nix`, and the Codex install.
+
+Everything else, including your home directory and `/tmp`, is denied, and
+nothing can be written. git in the job reads no user config. This does not
+apply on Windows, with `profile` (a config profile can set its own
+`sandbox_mode`, which turns permission profiles off), or with
+`sandbox: inherit`; the first two add a warning to the result. `secondo_ask`
+keeps the read-only sandbox.
 
 `native: true` runs Codex's built-in reviewer (`codex exec review`) on the
 same snapshot and maps its findings into the same schema. It always runs on
