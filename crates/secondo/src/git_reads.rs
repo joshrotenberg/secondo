@@ -13,6 +13,12 @@
 //! external diff and text conversion helpers, signature checks, the pager
 //! and fetches off. Output is capped and each command stops after
 //! [`TIME_LIMIT`].
+//!
+//! It also serves `read`, `grep` and `glob` over the snapshot, in place of
+//! Claude Code's built-in file tools, which read any file the user can
+//! (issue 363). `read` opens only files inside the snapshot, after
+//! symlinks are resolved, and the files given with `--file` (the review's
+//! diff); `grep` and `glob` go through git, which stays in the worktree.
 
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -403,6 +409,284 @@ async fn resolve(root: &Path, parts: Vec<Part>) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReadArgs {
+    /// The file: relative to the repository root, or the review's diff
+    /// file by the path the prompt gives.
+    pub path: String,
+    /// First line to return (1-based); default 1.
+    pub offset: Option<usize>,
+    /// At most this many lines; default 2000.
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GrepArgs {
+    /// A regular expression (extended syntax), or a fixed string with
+    /// `fixed`.
+    pub pattern: String,
+    /// Only under this path, relative to the repository root.
+    pub path: Option<String>,
+    /// Match case-insensitively.
+    #[serde(default)]
+    pub ignore_case: bool,
+    /// Take the pattern as a fixed string.
+    #[serde(default)]
+    pub fixed: bool,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GlobArgs {
+    /// A pattern such as `src/**/*.rs` or `*.toml`, matched against paths
+    /// relative to the repository root; one without `/` matches file names
+    /// in any directory. `*` and `?` stay within a directory, `**` spans
+    /// directories.
+    pub pattern: String,
+    /// Only under this path, relative to the repository root.
+    pub path: Option<String>,
+}
+
+/// The largest file `read` opens.
+const MAX_READ_FILE: u64 = 16 * 1024 * 1024;
+
+/// What `read` may open: a file in the snapshot, or one of `files` (the
+/// review's diff), after symlinks are resolved. Anything else is refused,
+/// existing or not.
+fn confine(root: &Path, files: &[PathBuf], value: &str) -> Result<PathBuf, String> {
+    let refused = || {
+        format!(
+            "`{value}` is refused: only files in the snapshot under review, and the review's \
+             diff, can be read"
+        )
+    };
+    if value.is_empty() || value.contains('\0') {
+        return Err(refused());
+    }
+    let given = Path::new(value);
+    let candidate = if given.is_absolute() {
+        given.to_path_buf()
+    } else {
+        root.join(given)
+    };
+    let real_root = std::fs::canonicalize(root).map_err(|e| format!("the snapshot: {e}"))?;
+    let Ok(real) = std::fs::canonicalize(&candidate) else {
+        // Say a file is missing only where it would be readable.
+        return Err(if !given.is_absolute() && path(value).is_ok() {
+            format!("`{value}` does not exist")
+        } else {
+            refused()
+        });
+    };
+    let allowed = real.starts_with(&real_root)
+        || files
+            .iter()
+            .any(|f| std::fs::canonicalize(f).is_ok_and(|f| f == real));
+    if allowed { Ok(real) } else { Err(refused()) }
+}
+
+/// `read`: lines of a file, numbered.
+fn read_file(root: &Path, files: &[PathBuf], a: &ReadArgs) -> CallToolResult {
+    let file = match confine(root, files, &a.path) {
+        Ok(f) => f,
+        Err(e) => return CallToolResult::error(e),
+    };
+    match std::fs::metadata(&file) {
+        Ok(m) if !m.is_file() => {
+            return CallToolResult::error(format!("`{}` is not a file", a.path));
+        }
+        Ok(m) if m.len() > MAX_READ_FILE => {
+            return CallToolResult::error(format!(
+                "`{}` is over {} MiB: use grep",
+                a.path,
+                MAX_READ_FILE / 1024 / 1024
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => return CallToolResult::error(format!("`{}`: {e}", a.path)),
+    }
+    let bytes = match std::fs::read(&file) {
+        Ok(b) => b,
+        Err(e) => return CallToolResult::error(format!("`{}`: {e}", a.path)),
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let start = a.offset.unwrap_or(1).max(1);
+    let limit = a.limit.unwrap_or(2000).max(1);
+    let mut out = String::new();
+    let mut shown = 0;
+    for (i, line) in text.lines().enumerate().skip(start - 1).take(limit) {
+        if out.len() + line.len() > MAX_OUTPUT {
+            out.push_str(&format!(
+                "[output cut at {MAX_OUTPUT} bytes, after line {}: read on with offset]\n",
+                i
+            ));
+            break;
+        }
+        out.push_str(&format!("{:>6}\t{line}\n", i + 1));
+        shown += 1;
+    }
+    if shown == 0 && out.is_empty() {
+        out = format!(
+            "(no lines from line {start}; the file has {})\n",
+            text.lines().count()
+        );
+    }
+    CallToolResult::text(out)
+}
+
+pub fn grep_args(a: &GrepArgs) -> Result<Vec<String>, String> {
+    if a.pattern.is_empty() || a.pattern.contains('\0') {
+        return Err("give a pattern".into());
+    }
+    let mut out: Vec<String> = [
+        "grep",
+        "--untracked",
+        "--line-number",
+        "-I",
+        "--no-color",
+        "--no-textconv",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if a.ignore_case {
+        out.push("--ignore-case".into());
+    }
+    out.push(
+        if a.fixed {
+            "--fixed-strings"
+        } else {
+            "--extended-regexp"
+        }
+        .into(),
+    );
+    // After `-e`, the pattern cannot be an option.
+    out.extend(["-e".into(), a.pattern.clone(), "--".into()]);
+    if let Some(p) = &a.path {
+        out.push(path(p)?);
+    }
+    Ok(out)
+}
+
+/// `grep`: matching lines in the snapshot's files, as `path:line:text`.
+async fn grep(root: PathBuf, a: GrepArgs) -> CallToolResult {
+    let args = match grep_args(&a) {
+        Ok(a) => a,
+        Err(e) => return CallToolResult::error(e),
+    };
+    match git(&root, &args).await {
+        Ok(out) => capped(out),
+        // git grep exits 1, saying nothing, when nothing matches.
+        Err(e) if e.is_empty() => CallToolResult::text("No matches.\n"),
+        Err(e) => CallToolResult::error(format!("grep failed: {e}")),
+    }
+}
+
+/// Whether `name` matches the glob `pat`: `*` and `?` within a directory,
+/// `**` across them.
+pub fn glob_match(pat: &[u8], name: &[u8]) -> bool {
+    match pat {
+        [] => name.is_empty(),
+        [b'*', b'*', rest @ ..] => {
+            let rest = rest.strip_prefix(b"/").unwrap_or(rest);
+            if rest.is_empty() {
+                return true;
+            }
+            (0..=name.len())
+                .filter(|&i| i == 0 || name[i - 1] == b'/')
+                .any(|i| glob_match(rest, &name[i..]))
+        }
+        [b'*', rest @ ..] => {
+            for i in 0..=name.len() {
+                if glob_match(rest, &name[i..]) {
+                    return true;
+                }
+                if i < name.len() && name[i] == b'/' {
+                    break;
+                }
+            }
+            false
+        }
+        [b'?', rest @ ..] => !name.is_empty() && name[0] != b'/' && glob_match(rest, &name[1..]),
+        [c, rest @ ..] => name.first() == Some(c) && glob_match(rest, &name[1..]),
+    }
+}
+
+/// The most paths `glob` lists.
+const MAX_GLOB: usize = 2000;
+
+/// `glob`: the snapshot's files whose paths match, one per line.
+async fn glob(root: PathBuf, a: GlobArgs) -> CallToolResult {
+    if a.pattern.is_empty() || a.pattern.contains('\0') {
+        return CallToolResult::error("give a pattern");
+    }
+    let mut args: Vec<String> = [
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    args.push("--".into());
+    if let Some(p) = &a.path {
+        match path(p) {
+            Ok(p) => args.push(p),
+            Err(e) => return CallToolResult::error(e),
+        }
+    }
+    let out = match git(&root, &args).await {
+        Ok(o) => o,
+        Err(e) => return CallToolResult::error(format!("could not list files: {e}")),
+    };
+    let cut = out.len() > MAX_OUTPUT;
+    let pat = a.pattern.trim_start_matches("./").as_bytes();
+    let by_name = !pat.contains(&b'/');
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in out.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let name = if by_name {
+            entry.rsplit(|b| *b == b'/').next().unwrap_or(entry)
+        } else {
+            entry
+        };
+        if glob_match(pat, name) {
+            seen.insert(String::from_utf8_lossy(entry).into_owned());
+        }
+    }
+    let total = seen.len();
+    let mut text: String = seen.into_iter().take(MAX_GLOB).map(|p| p + "\n").collect();
+    if total == 0 {
+        text.push_str("No files match.\n");
+    }
+    if total > MAX_GLOB {
+        text.push_str(&format!(
+            "[{} more: narrow the pattern]\n",
+            total - MAX_GLOB
+        ));
+    }
+    if cut {
+        text.push_str("[the file list was cut: give a path]\n");
+    }
+    CallToolResult::text(text)
+}
+
+/// Output as text, cut at [`MAX_OUTPUT`].
+fn capped(mut out: Vec<u8>) -> CallToolResult {
+    let cut = out.len() > MAX_OUTPUT;
+    out.truncate(MAX_OUTPUT);
+    let mut text = String::from_utf8_lossy(&out).into_owned();
+    if cut {
+        text.push_str(&format!(
+            "\n[output cut at {MAX_OUTPUT} bytes: narrow the command]\n"
+        ));
+    }
+    CallToolResult::text(text)
+}
+
 /// Run one tool's command in `root` and return its output, or why it failed.
 async fn run_git(root: PathBuf, parts: Result<Vec<Part>, String>) -> CallToolResult {
     let args = match parts {
@@ -431,8 +715,50 @@ async fn run_git(root: PathBuf, parts: Result<Vec<Part>, String>) -> CallToolRes
 const NOTE: &str = "in the repository under review and returns its output. Reads committed \
                     history only; nothing is written.";
 
-/// The server's four tools, each reading `root`.
-pub fn router(root: PathBuf) -> McpRouter {
+/// The server's tools, each reading `root`; `read` may also open `files`.
+pub fn router(root: PathBuf, files: Vec<PathBuf>) -> McpRouter {
+    let read = {
+        let root = root.clone();
+        ToolBuilder::new("read")
+            .description(
+                "Reads a file in the snapshot under review (path relative to the repository \
+                 root), or the review's diff file, as numbered lines. Nothing outside them \
+                 can be read.",
+            )
+            .read_only_safe()
+            .handler(move |a: ReadArgs| {
+                let (root, files) = (root.clone(), files.clone());
+                async move { Ok(read_file(&root, &files, &a)) }
+            })
+            .build()
+    };
+    let grep = {
+        let root = root.clone();
+        ToolBuilder::new("grep")
+            .description(
+                "Searches the files of the snapshot under review (`git grep`) and returns \
+                 matching lines as path:line:text.",
+            )
+            .read_only_safe()
+            .handler(move |a: GrepArgs| {
+                let root = root.clone();
+                async move { Ok(grep(root, a).await) }
+            })
+            .build()
+    };
+    let glob = {
+        let root = root.clone();
+        ToolBuilder::new("glob")
+            .description(
+                "Lists the files of the snapshot under review whose paths match a pattern.",
+            )
+            .read_only_safe()
+            .handler(move |a: GlobArgs| {
+                let root = root.clone();
+                async move { Ok(glob(root, a).await) }
+            })
+            .build()
+    };
     let log = {
         let root = root.clone();
         ToolBuilder::new("log")
@@ -480,11 +806,14 @@ pub fn router(root: PathBuf) -> McpRouter {
         .tool(show)
         .tool(blame)
         .tool(diff)
+        .tool(read)
+        .tool(grep)
+        .tool(glob)
 }
 
 /// Serve over stdio until the client closes stdin.
-pub async fn run(root: PathBuf) -> Result<(), tower_mcp::BoxError> {
-    StdioTransport::new(router(root)).run().await?;
+pub async fn run(root: PathBuf, files: Vec<PathBuf>) -> Result<(), tower_mcp::BoxError> {
+    StdioTransport::new(router(root, files)).run().await?;
     Ok(())
 }
 
@@ -611,6 +940,114 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string()
+    }
+
+    #[test]
+    fn globs_keep_star_within_a_directory() {
+        let m = |p: &str, n: &str| glob_match(p.as_bytes(), n.as_bytes());
+        assert!(m("*.rs", "a.rs"));
+        assert!(!m("*.rs", "src/a.rs"));
+        assert!(m("src/*.rs", "src/a.rs"));
+        assert!(!m("src/*.rs", "src/x/a.rs"));
+        assert!(m("src/**/*.rs", "src/a.rs"));
+        assert!(m("src/**/*.rs", "src/x/y/a.rs"));
+        assert!(m("**", "any/thing"));
+        assert!(m("a?c", "abc"));
+        assert!(!m("a?c", "a/c"));
+    }
+
+    /// The file tools read the snapshot and the diff, and nothing else:
+    /// no absolute path, `..`, or symlink out of it (#363).
+    #[tokio::test]
+    async fn the_file_tools_stay_in_the_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("snap");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("canary.txt"), "CANARY-outside\n").unwrap();
+        let diff = dir.path().join("diff.patch");
+        std::fs::write(&diff, "+change\n").unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("src/a.rs"), "fn a() {}\n// CANARY-inside\n").unwrap();
+        std::fs::write(root.join("new.txt"), "CANARY-untracked\n").unwrap();
+        git(&["add", "src/a.rs"]);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("out-dir")).unwrap();
+            std::os::unix::fs::symlink(outside.join("canary.txt"), root.join("out-file")).unwrap();
+        }
+        let files = vec![diff.clone()];
+        let read = |p: &str| {
+            read_file(
+                &root,
+                &files,
+                &ReadArgs {
+                    path: p.to_string(),
+                    ..Default::default()
+                },
+            )
+        };
+        let ok = read("src/a.rs");
+        assert!(!ok.is_error, "{ok:?}");
+        assert!(text(&ok).contains("     1\tfn a() {}"), "{}", text(&ok));
+        let d = read(&diff.display().to_string());
+        assert!(text(&d).contains("+change"), "{d:?}");
+        let canary = outside.join("canary.txt").display().to_string();
+        let mut refused = vec![canary.clone(), "../outside/canary.txt".to_string()];
+        if let Some(home) = std::env::var_os("HOME") {
+            refused.push(PathBuf::from(home).join(".gitconfig").display().to_string());
+        }
+        refused.push("/etc/hosts".to_string());
+        if cfg!(unix) {
+            refused.extend(["out-file".to_string(), "out-dir/canary.txt".to_string()]);
+        }
+        for p in &refused {
+            let r = read(p);
+            assert!(r.is_error, "{p}: {r:?}");
+            assert!(!text(&r).contains("CANARY"), "{p}");
+        }
+        let grep = |pattern: &str, path: Option<&str>| {
+            grep(
+                root.clone(),
+                GrepArgs {
+                    pattern: pattern.to_string(),
+                    path: path.map(str::to_string),
+                    ..Default::default()
+                },
+            )
+        };
+        let found = text(&grep("CANARY", None).await);
+        assert!(found.contains("src/a.rs:2:"), "{found}");
+        assert!(found.contains("new.txt:1:"), "untracked files too: {found}");
+        assert!(!found.contains("outside"), "{found}");
+        assert!(grep("CANARY", Some("../outside")).await.is_error);
+        assert!(grep("CANARY", Some(&canary)).await.is_error);
+        assert_eq!(text(&grep("no-such-text", None).await), "No matches.\n");
+        let glob = |pattern: &str| {
+            glob(
+                root.clone(),
+                GlobArgs {
+                    pattern: pattern.to_string(),
+                    path: None,
+                },
+            )
+        };
+        let rs = text(&glob("*.rs").await);
+        assert_eq!(rs, "src/a.rs\n");
+        let txt = text(&glob("**/*.txt").await);
+        assert!(txt.contains("new.txt") && !txt.contains("canary"), "{txt}");
     }
 
     #[tokio::test]

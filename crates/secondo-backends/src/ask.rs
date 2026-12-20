@@ -272,18 +272,41 @@ const CLAUDE_READ_ONLY_NOTE: &str = "You have the Read, Grep and Glob tools only
 const GIT_READS_SERVER: &str = "secondo_git";
 
 /// Put before a review prompt that has the git-read tools.
-const CLAUDE_GIT_READS_NOTE: &str = "You have the Read, Grep and Glob tools, and the \
-     secondo_git tools (log, show, blame, diff), which read the repository's committed \
-     history, to check the history of the code you review. There is no shell: do not try to \
-     run tests or builds.\n\n";
+const CLAUDE_GIT_READS_NOTE: &str = "Your tools are the secondo_git tools: read, grep and \
+     glob, which read the snapshot under review and the diff file, and log, show, blame and \
+     diff, which read the repository's committed history. They are the only way to read \
+     files: there are no other file tools and no shell, so do not try to run tests or \
+     builds, and do not try to read anything outside the snapshot.\n\n";
+
+/// Claude Code's built-in file tools, which a review does not get: they
+/// read any file the user can, and a user's allow rules would widen any
+/// path rule secondo set (issue 363).
+const CLAUDE_FILE_TOOLS: &str = "Read,Grep,Glob";
+
+/// A review's git and file reads, served by secondo (issues 153 and 363).
+#[derive(Debug, Clone)]
+pub struct GitReads {
+    /// The secondo binary, run as `secondo git-reads`.
+    pub program: PathBuf,
+    /// Files outside the snapshot its `read` may open: the review's diff.
+    pub files: Vec<PathBuf>,
+}
 
 /// `--mcp-config` for a review with git reads: only secondo's git server.
-fn git_reads_mcp_config(secondo: &Path, root: &Path) -> String {
+fn git_reads_mcp_config(reads: &GitReads, root: &Path) -> String {
+    let mut args = vec![
+        "git-reads".to_string(),
+        "--root".to_string(),
+        root.display().to_string(),
+    ];
+    for f in &reads.files {
+        args.extend(["--file".to_string(), f.display().to_string()]);
+    }
     serde_json::json!({
         "mcpServers": {
             GIT_READS_SERVER: {
-                "command": secondo,
-                "args": ["git-reads", "--root", root],
+                "command": reads.program,
+                "args": args,
             }
         }
     })
@@ -293,9 +316,11 @@ fn git_reads_mcp_config(secondo: &Path, root: &Path) -> String {
 /// An ask job to build.
 #[derive(Debug, Clone)]
 pub struct AskRequest {
-    /// A read-only review in a snapshot: the secondo binary that serves
-    /// git reads (`git log`, `show`, `blame`, `diff`) to Claude Code.
-    pub git_reads: Option<PathBuf>,
+    /// A read-only review in a snapshot: secondo serves Claude Code its
+    /// file reads (`read`, `grep`, `glob`, confined to the snapshot and the
+    /// diff) and git reads (`log`, `show`, `blame`, `diff`), in place of
+    /// the built-in file tools.
+    pub git_reads: Option<GitReads>,
     /// Paths a write job must not change, for example the caller's git
     /// data when the workspace is a linked worktree. Claude Code: denied
     /// to sandboxed Bash.
@@ -705,30 +730,38 @@ pub(crate) fn claude_job(req: AskRequest) -> AskJob {
     {
         *flag = "--resume".to_string();
     }
+    let git_reads = req
+        .git_reads
+        .as_ref()
+        .filter(|_| req.write == Write::None && !req.inherit_sandbox);
     if let Some(s) = &req.structured {
         args.extend(["--json-schema".to_string(), s.schema.to_string()]);
-        if let Some(dir) = &s.read_dir {
+        // With secondo's reads, the diff is opened through them.
+        if let Some(dir) = s.read_dir.as_ref().filter(|_| git_reads.is_none()) {
             args.extend(["--add-dir".to_string(), dir.display().to_string()]);
         }
     }
     if !req.persist_session {
         args.push("--no-session-persistence".to_string());
     }
-    let git_reads = req
-        .git_reads
-        .as_deref()
-        .filter(|_| req.write == Write::None && !req.inherit_sandbox);
-    if let Some(secondo) = git_reads {
+    if let Some(reads) = git_reads {
         set_pair(
             &mut args,
             "--mcp-config",
-            &git_reads_mcp_config(secondo, &req.workspace),
+            &git_reads_mcp_config(reads, &req.workspace),
         );
         set_pair(
             &mut args,
             "--allowedTools",
-            &format!("Read,Grep,Glob,mcp__{GIT_READS_SERVER}"),
+            &format!("mcp__{GIT_READS_SERVER}"),
         );
+        // No built-in tools, and the file tools denied outright, which a
+        // user's allow rules cannot undo.
+        set_pair(&mut args, CLAUDE_READ_ONLY_TOOLS.0, "");
+        args.extend([
+            "--disallowedTools".to_string(),
+            CLAUDE_FILE_TOOLS.to_string(),
+        ]);
     }
     let git_reads = git_reads.is_some();
     if req.inherit_sandbox {
@@ -2000,7 +2033,10 @@ command = 'C:\tools\secondo.exe'
     fn a_claude_review_reads_git_history_through_secondo_not_a_shell() {
         let dir = tempfile::tempdir().unwrap();
         let req = AskRequest {
-            git_reads: Some(PathBuf::from("/bin/secondo")),
+            git_reads: Some(GitReads {
+                program: PathBuf::from("/bin/secondo"),
+                files: vec![PathBuf::from("/jobs/j-1/diff.patch")],
+            }),
             protect: Vec::new(),
             write_root: None,
             tmp_dir: None,
@@ -2029,8 +2065,11 @@ command = 'C:\tools\secondo.exe'
                 .map(|w| w[1].clone())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(value("--tools"), ["Read,Grep,Glob"], "no Bash");
-        assert_eq!(value("--allowedTools"), ["Read,Grep,Glob,mcp__secondo_git"]);
+        // No built-in tools: the file tools read any path (#363).
+        assert_eq!(value("--tools"), [""], "no built-in tools");
+        assert_eq!(value("--allowedTools"), ["mcp__secondo_git"]);
+        assert_eq!(value("--disallowedTools"), ["Read,Grep,Glob"]);
+        assert!(value("--add-dir").is_empty());
         assert!(args.iter().any(|a| a == "--strict-mcp-config"));
         let mcp = value("--mcp-config");
         assert_eq!(mcp.len(), 1);
@@ -2039,7 +2078,13 @@ command = 'C:\tools\secondo.exe'
         assert_eq!(server["command"], "/bin/secondo");
         assert_eq!(
             server["args"],
-            json!(["git-reads", "--root", dir.path().display().to_string()])
+            json!([
+                "git-reads",
+                "--root",
+                dir.path().display().to_string(),
+                "--file",
+                "/jobs/j-1/diff.patch"
+            ])
         );
         assert_eq!(mcp["mcpServers"].as_object().unwrap().len(), 1);
         assert!(job.spec.stdin.unwrap().starts_with(CLAUDE_GIT_READS_NOTE));

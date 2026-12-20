@@ -164,8 +164,16 @@ read committed objects only, never the working tree or the index. External
 diff and text conversion helpers, signature checks, fsmonitor, the pager and
 fetches are off, paths are literal, output is cut at 256 KiB, and each
 command stops after 30 s.
+Claude Code also reads files through the same server, not its built-in Read,
+Grep and Glob tools, which read any file the user can: the review gets no
+built-in tools, and those three are denied outright, which allow rules in
+the user's settings cannot undo. The server's `read` opens files in the
+snapshot (after symlinks are resolved) and the review's diff, and refuses
+anything else; `grep` and `glob` search and list the snapshot's files
+through git.
 Codex runs git in its read-only sandbox and is told to run only those
-commands.
+commands. That sandbox can read the whole disk, so a Codex review is not
+confined to the snapshot the same way.
 
 `native: true` runs Codex's built-in reviewer (`codex exec review`) on the
 same snapshot and maps its findings into the same schema. It always runs on

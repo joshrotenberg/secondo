@@ -7,7 +7,7 @@ use std::time::Duration;
 use schemars::JsonSchema;
 use secondo_backends::BackendKind;
 use secondo_backends::ask::{
-    AskRequest, NativeReviewRequest, NativeTarget, Structured, ask_job, native_review_job,
+    AskRequest, GitReads, NativeReviewRequest, NativeTarget, Structured, ask_job, native_review_job,
 };
 use secondo_backends::findings::{self, Subject};
 use secondo_core::git::{self, DEFAULT_MAX_DIFF_BYTES, Prepared, Target, TargetKind};
@@ -307,7 +307,13 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
     // A review reads a snapshot, so it may run git reads in it (issue 153).
     let git_reads = (kind == "review" && cleanup.is_some())
         .then(|| std::env::current_exe().ok())
-        .flatten();
+        .flatten()
+        .map(|program| GitReads {
+            program,
+            // The review's diff, which the prompt names (written by
+            // `git::prepare` into the job directory).
+            files: vec![slot.dir.join("diff.patch")],
+        });
     let checked = app
         .config(&workspace)
         .and_then(|config| check_sandbox(&config, common.sandbox, cleanup.is_some()));

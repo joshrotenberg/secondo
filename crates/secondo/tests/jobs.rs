@@ -51,6 +51,9 @@ impl Server {
             Some((_, root)) => command.args(["git-reads", "--root", root]),
             None => command.arg("serve"),
         };
+        if let Some((_, file)) = extra_env.iter().find(|(k, _)| *k == "TEST_GIT_READS_FILE") {
+            command.args(["--file", file]);
+        }
         command
             .current_dir(&workspace)
             .env("SECONDO_STATE_DIR", dir.join("state"))
@@ -3915,11 +3918,19 @@ async fn the_review_git_read_tools_read_committed_history_only() {
     git(&work, &["add", "notes.txt"]);
     git(&work, &["commit", "-q", "-m", "second"]);
     let root = work.display().to_string();
+    let outside = dir.path().join("outside.txt");
+    std::fs::write(&outside, "CANARY outside\n").unwrap();
+    let diff = dir.path().join("diff.patch");
+    std::fs::write(&diff, "+The answer is 42.\n").unwrap();
+    let diff_arg = diff.display().to_string();
     let mut server = Server::start(
         dir.path(),
         &claude_script(),
         &codex_script(),
-        &[("TEST_GIT_READS_ROOT", root.as_str())],
+        &[
+            ("TEST_GIT_READS_ROOT", root.as_str()),
+            ("TEST_GIT_READS_FILE", diff_arg.as_str()),
+        ],
     )
     .await;
     // Each tool by name (tests/coverage.rs looks for these calls).
@@ -3928,6 +3939,9 @@ async fn the_review_git_read_tools_read_committed_history_only() {
         server.call("show", json!({"rev": "HEAD"})).await,
         server.call("blame", json!({"path": "notes.txt"})).await,
         server.call("diff", json!({"from": "HEAD~1"})).await,
+        server.call("read", json!({"path": "notes.txt"})).await,
+        server.call("grep", json!({"pattern": "answer"})).await,
+        server.call("glob", json!({"pattern": "*.txt"})).await,
     ] {
         assert!(!is_error);
     }
@@ -3942,6 +3956,10 @@ async fn the_review_git_read_tools_read_committed_history_only() {
         ("show", json!({"rev": "HEAD", "stat": true})),
         ("blame", json!({"path": "notes.txt"})),
         ("diff", json!({"from": "HEAD~1"})),
+        ("read", json!({"path": "notes.txt"})),
+        ("read", json!({"path": diff_arg})),
+        ("grep", json!({"pattern": "answer"})),
+        ("glob", json!({"pattern": "*.txt"})),
     ] {
         let (result, _) = server
             .request("tools/call", json!({"name": tool, "arguments": args}))
@@ -3950,7 +3968,8 @@ async fn the_review_git_read_tools_read_committed_history_only() {
             text(&result).contains(match tool {
                 "log" => "second",
                 "show" => "notes.txt",
-                "blame" => "42",
+                "blame" | "read" | "grep" => "42",
+                "glob" => "notes.txt",
                 _ => "+The answer is 42.",
             }),
             "{tool}: {result}"
@@ -3963,6 +3982,14 @@ async fn the_review_git_read_tools_read_committed_history_only() {
         ("blame", json!({"path": "/etc/hosts"})),
         ("log", json!({"paths": ["../x"]})),
         ("log", json!({"args": ["--output=out.txt"]})),
+        // The file tools stay in the snapshot and the diff (#363).
+        ("read", json!({"path": outside.display().to_string()})),
+        ("read", json!({"path": "../outside.txt"})),
+        ("grep", json!({"pattern": "CANARY", "path": "../"})),
+        (
+            "glob",
+            json!({"pattern": "*", "path": dir.path().display().to_string()}),
+        ),
     ] {
         let response = server
             .raw_request("tools/call", json!({"name": tool, "arguments": args}))
