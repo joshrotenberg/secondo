@@ -159,9 +159,11 @@ check a problem it found. It may run `git log`, `git show`, `git blame` and
 in a review: secondo serves those four commands to it as MCP tools
 (`secondo git-reads`) and runs git itself. The tools take typed fields, not
 git arguments: revisions, paths inside the repository, a line range, and
-switches such as `stat`. They read committed objects only, with hooks,
-fsmonitor, external diff and text conversion helpers, signature checks,
-the pager and lazy fetches off, and each command stops after 30 s.
+switches such as `stat`. Each revision is resolved to a commit first, so they
+read committed objects only, never the working tree or the index. External
+diff and text conversion helpers, signature checks, fsmonitor, the pager and
+fetches are off, paths are literal, output is cut at 256 KiB, and each
+command stops after 30 s.
 Codex runs git in its read-only sandbox and is told to run only those
 commands.
 
