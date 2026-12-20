@@ -90,6 +90,17 @@ pub struct Coverage {
 }
 
 impl Coverage {
+    /// Changed files left out of the review on purpose (binary, symlink,
+    /// submodule), each as `path (reason)`. Files cut by the size limit
+    /// are readable and listed by [`Coverage::readable_files`] instead.
+    pub fn skipped_files(&self) -> Vec<String> {
+        self.files_skipped
+            .iter()
+            .filter(|s| s.reason != "size_limit")
+            .map(|s| format!("{} ({})", s.path, s.reason))
+            .collect()
+    }
+
     /// The changed files a reviewer can read: those in the diff, then
     /// those the size limit cut out of it.
     pub fn readable_files(&self) -> Vec<String> {
