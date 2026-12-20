@@ -1038,11 +1038,12 @@ fn ask_prompt(question: &str, context: Option<&str>) -> String {
     prompt
 }
 
-/// The envelope as structured content, with a Markdown rendering as the
-/// text block. Failed calls set `isError`; a running job is not an error.
 /// Make an error's `next_step` that calls `tool` again a complete call:
 /// the arguments as sent, with the step's arguments laid over them (a null
-/// removes one). Steps that name another tool are complete already.
+/// removes one). `workspace` and `backend` in a step are the earlier job's,
+/// used only when the call named none. A step's `from_job` that would
+/// replace a different one the call sent leaves no complete call, so the
+/// step is dropped. Steps that name another tool are complete already.
 pub(crate) fn complete_next_step(
     mut envelope: Envelope,
     tool: &str,
@@ -1057,18 +1058,29 @@ pub(crate) fn complete_next_step(
             (step.arguments.as_ref(), sent)
     {
         let mut call = sent.clone();
+        let mut complete = true;
         for (k, v) in change {
+            let kept = call.get(k);
             if v.is_null() {
                 call.remove(k);
+            } else if matches!(k.as_str(), "workspace" | "backend") && kept.is_some() {
+            } else if k == "from_job" && kept.is_some_and(|f| f != v) {
+                complete = false;
             } else {
                 call.insert(k.clone(), v.clone());
             }
         }
-        step.arguments = Some(serde_json::Value::Object(call));
+        if complete {
+            step.arguments = Some(serde_json::Value::Object(call));
+        } else if let Some(e) = envelope.error.as_mut() {
+            e.next_step = None;
+        }
     }
     envelope
 }
 
+/// The envelope as structured content, with a Markdown rendering as the
+/// text block. Failed calls set `isError`; a running job is not an error.
 fn envelope_result(envelope: &Envelope) -> Result<CallToolResult, tower_mcp::Error> {
     let mut result = CallToolResult::from_serialize(envelope)?;
     result.content = vec![Content::text(render_markdown(envelope))];

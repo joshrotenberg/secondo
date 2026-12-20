@@ -951,24 +951,41 @@ async fn review_jobs_offer_no_resume() {
         )
         .await;
     assert_eq!(envelope["error"]["code"], "session_not_found");
-    // The next step is the same call without continue_from.
+    // The next step is the same call, with the review as from_job in
+    // place of continue_from, where and on what the review ran.
+    let workspace = review["job"]["workspace"].clone();
     assert_eq!(
         envelope["error"]["next_step"],
-        json!({"tool": "secondo_challenge", "arguments": {"subject": {"text": "t"}, "focus": "f"}}),
+        json!({"tool": "secondo_challenge", "arguments": {
+            "subject": {"text": "t"},
+            "focus": "f",
+            "from_job": id,
+            "workspace": workspace,
+            "backend": "codex",
+        }}),
         "{envelope}"
     );
     let (envelope, _, _) = server
         .call(
             "secondo_ask",
-            json!({"question": "why?", "continue_from": id}),
+            json!({"question": "why?", "continue_from": id, "workspace": "work"}),
         )
         .await;
     assert_eq!(envelope["error"]["code"], "session_not_found");
     assert_eq!(
         envelope["error"]["next_step"]["arguments"],
-        json!({"question": "why?"}),
-        "{envelope}"
+        json!({"question": "why?", "from_job": id, "workspace": "work", "backend": "codex"}),
+        "the call's own workspace stays: {envelope}"
     );
+    // A different from_job already sent leaves no complete call.
+    let (envelope, _, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "why?", "continue_from": id, "from_job": "j-other"}),
+        )
+        .await;
+    assert_eq!(envelope["error"]["code"], "session_not_found");
+    assert!(envelope["error"]["next_step"].is_null(), "{envelope}");
     server.close().await;
 }
 

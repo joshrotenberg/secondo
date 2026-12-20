@@ -201,6 +201,19 @@ pub(crate) fn resolve_continue(
 ) -> Result<Resume, ErrorInfo> {
     let id = continue_from.trim();
     let fresh = || NextStep::tool(tool, serde_json::json!({"continue_from": null}));
+    // A fresh call that keeps the earlier job: its result as `from_job`,
+    // run where and on what it ran.
+    let fresh_from = |record: &secondo_core::db::JobRecord| {
+        NextStep::tool(
+            tool,
+            serde_json::json!({
+                "continue_from": null,
+                "from_job": record.info.id,
+                "workspace": record.info.workspace,
+                "backend": record.info.backend,
+            }),
+        )
+    };
     if id.is_empty() {
         return Err(ErrorInfo::new(
             ErrorCode::InvalidArgument,
@@ -286,7 +299,8 @@ pub(crate) fn resolve_continue(
                         tool,
                         serde_json::json!({"continue_from": earlier}),
                     )),
-                    None => ErrorInfo::new(ErrorCode::SessionNotFound, message).next_step(fresh()),
+                    None => ErrorInfo::new(ErrorCode::SessionNotFound, message)
+                        .next_step(fresh_from(&record)),
                 })
             }
             None => Err(ErrorInfo::new(
@@ -296,7 +310,7 @@ pub(crate) fn resolve_continue(
                     record.info.kind
                 ),
             )
-            .next_step(fresh())),
+            .next_step(fresh_from(&record))),
         };
     }
     match requested {
