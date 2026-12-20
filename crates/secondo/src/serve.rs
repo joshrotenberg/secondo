@@ -1287,16 +1287,15 @@ pub(crate) async fn default_choice(
 pub(crate) enum Source {
     /// The call's `backend`.
     Call,
-    /// The job `continue_from` names.
+    /// The job or session `continue_from` names.
     Continued,
-    /// The config's `backend` for the verb.
-    Config,
     /// `native`, which runs on Codex.
     Native,
 }
 
 /// The backend to request: the continued job's, else the call's, else the
-/// config's, with where it came from.
+/// config's, with where it came from. The config's is already one
+/// `backends` allows (`Config::backend`), so it counts as the call's.
 pub(crate) fn requested(
     continued: Option<BackendKind>,
     call: Option<BackendKind>,
@@ -1305,7 +1304,7 @@ pub(crate) fn requested(
     continued
         .map(|k| (k, Source::Continued))
         .or(call.map(|k| (k, Source::Call)))
-        .or(config.map(|k| (k, Source::Config)))
+        .or(config.map(|k| (k, Source::Call)))
 }
 
 pub(crate) async fn choose_backend(
@@ -1330,18 +1329,15 @@ pub(crate) async fn choose_backend(
                      leave out `backend`, or change `backends` with secondo_config"
                 ),
                 Source::Continued => format!(
-                    "the job ran on {kind_name}, which `backends` in {where_} does not allow \
-                     (only {allowed}); change `backends` with secondo_config to continue it, \
-                     or start a new job without `continue_from`"
+                    "`continue_from` continues a {kind_name} session, which `backends` in \
+                     {where_} does not allow (only {allowed}); change `backends` with \
+                     secondo_config to continue it, or start a new job without \
+                     `continue_from` and without a `backend` it does not allow"
                 ),
                 Source::Native => format!(
                     "`native` runs on {kind_name}, but `backends` in {where_} allows only \
-                     {allowed}; leave out `native`, or change `backends` with secondo_config"
-                ),
-                Source::Config => format!(
-                    "the configured backend {kind_name} is not in `backends` in {where_} \
-                     (only {allowed}); change one of them with secondo_config, or pass \
-                     `backend`"
+                     {allowed}; leave out `native` and any `backend` it does not allow, or \
+                     change `backends` with secondo_config"
                 ),
             };
             return Err(ErrorInfo::new(ErrorCode::InvalidArgument, message));
@@ -2306,23 +2302,10 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidArgument);
         assert!(
-            err.message.contains("the job ran on claude")
+            err.message.contains("claude")
                 && err.message.contains("without `continue_from`")
+                && err.message.contains("continues a claude session")
                 && !err.message.contains("leave out"),
-            "{}",
-            err.message
-        );
-        // Nor does a backend the config sets for the verb.
-        let err = choose_backend(
-            requested(None, None, Some(BackendKind::Claude)),
-            None,
-            &both,
-            &pinned,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            err.message.contains("configured backend claude") && !err.message.contains("leave out"),
             "{}",
             err.message
         );
@@ -2341,7 +2324,7 @@ mod tests {
         );
         assert_eq!(
             requested(None, None, Some(Codex)),
-            Some((Codex, Source::Config))
+            Some((Codex, Source::Call))
         );
         assert_eq!(requested(None, None, None), None);
     }

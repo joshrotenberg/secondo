@@ -596,8 +596,16 @@ async fn start_review(
                 }
                 Some((NATIVE_DEFAULT, Source::Native))
             }
+            // With `native` passed too, leaving out `backend` alone would
+            // not help: `native` picks Codex again. `native` from config
+            // gives way to the call's `backend` on its own.
             Some(b) if secondo_backends::backend(b).capabilities().native_review => {
-                Some((b, Source::Call))
+                let source = if input.native == Some(true) {
+                    Source::Native
+                } else {
+                    Source::Call
+                };
+                Some((b, source))
             }
             Some(other) => {
                 return Err(ErrorInfo::new(

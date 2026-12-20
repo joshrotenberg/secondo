@@ -4115,7 +4115,11 @@ async fn backends_pins_a_project_to_one_provider() {
     assert!(!is_error, "{envelope}");
     assert_eq!(envelope["job"]["backend"], "claude");
     // Naming Codex, or asking for native, is refused with the file named.
-    for args in [json!({"backend": "codex"}), json!({"native": true})] {
+    for args in [
+        json!({"backend": "codex"}),
+        json!({"native": true}),
+        json!({"native": true, "backend": "codex"}),
+    ] {
         let native = args.get("native").is_some();
         let (envelope, is_error, _) = server.call("secondo_review", args).await;
         assert!(is_error, "{envelope}");
