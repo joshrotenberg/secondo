@@ -368,7 +368,14 @@ async fn git_capped(root: &Path, args: &[String], cap: usize) -> Result<Vec<u8>,
             .ok()
             .and_then(Result::ok)
             .unwrap_or_default();
-        return Err(String::from_utf8_lossy(&err).trim().to_string());
+        let err = String::from_utf8_lossy(&err).trim().to_string();
+        // `git grep` finding nothing exits 1 and says nothing; other silent
+        // failures say how git exited.
+        return Err(match (err.is_empty(), status.code()) {
+            (true, Some(1)) => String::new(),
+            (true, _) => format!("git stopped ({status})"),
+            (false, _) => err,
+        });
     }
     Ok(out)
 }
@@ -454,6 +461,9 @@ pub struct GlobArgs {
     pub path: Option<String>,
 }
 
+/// The most of one line `read` shows.
+const MAX_LINE: usize = 64 * 1024;
+
 /// What `read` may open: a file in the snapshot, or one of `files` (the
 /// review's diff), after symlinks are resolved. Anything else is refused,
 /// existing or not.
@@ -474,12 +484,19 @@ fn confine(root: &Path, files: &[PathBuf], value: &str) -> Result<PathBuf, Strin
         root.join(given)
     };
     let Ok(real) = std::fs::canonicalize(&candidate) else {
-        // Say a file is missing only where it would be readable.
-        return Err(if !given.is_absolute() && path(value).is_ok() {
-            format!("`{value}` does not exist")
-        } else {
-            refused()
-        });
+        // Say a file is missing only where its directory is in the
+        // snapshot, so nothing is told about what lies outside it.
+        let parent_inside = candidate
+            .parent()
+            .and_then(|d| std::fs::canonicalize(d).ok())
+            .is_some_and(|d| d.starts_with(root));
+        return Err(
+            if !given.is_absolute() && path(value).is_ok() && parent_inside {
+                format!("`{value}` does not exist")
+            } else {
+                refused()
+            },
+        );
     };
     // `root` and `files` were resolved once, when the server started.
     let allowed = real.starts_with(root) || files.contains(&real);
@@ -521,8 +538,15 @@ fn read_file(root: &Path, files: &[PathBuf], a: &ReadArgs) -> CallToolResult {
         if lines < start {
             continue;
         }
-        let line = String::from_utf8_lossy(&buf);
+        let full = buf.len();
+        let cut_line = full > MAX_LINE;
+        let line = String::from_utf8_lossy(&buf[..full.min(MAX_LINE)]);
         let line = line.trim_end_matches(['\n', '\r']);
+        let line = if cut_line {
+            format!("{line} [line cut: {full} bytes; the rest is not shown, use grep on it]")
+        } else {
+            line.to_string()
+        };
         if out.len() + line.len() > MAX_OUTPUT {
             out.push_str(&format!(
                 "[output cut at {MAX_OUTPUT} bytes, after line {}: read on with offset]\n",
@@ -694,7 +718,14 @@ async fn glob(root: PathBuf, a: GlobArgs) -> CallToolResult {
     let pat = a.pattern.trim_start_matches("./").as_bytes();
     let by_name = !pat.contains(&b'/');
     let mut seen = std::collections::BTreeSet::new();
+    // Matching has a time budget too.
+    let deadline = std::time::Instant::now() + TIME_LIMIT;
+    let mut stopped = false;
     for entry in out.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        if std::time::Instant::now() > deadline {
+            stopped = true;
+            break;
+        }
         let name = if by_name {
             entry.rsplit(|b| *b == b'/').next().unwrap_or(entry)
         } else {
@@ -706,8 +737,14 @@ async fn glob(root: PathBuf, a: GlobArgs) -> CallToolResult {
     }
     let total = seen.len();
     let mut text: String = seen.into_iter().take(MAX_GLOB).map(|p| p + "\n").collect();
-    if total == 0 {
+    if total == 0 && !stopped {
         text.push_str("No files match.\n");
+    }
+    if stopped {
+        text.push_str(&format!(
+            "[matching stopped after {} s: give a path or a simpler pattern]\n",
+            TIME_LIMIT.as_secs()
+        ));
     }
     if total > MAX_GLOB {
         text.push_str(&format!(
