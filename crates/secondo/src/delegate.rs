@@ -874,7 +874,9 @@ pub(crate) fn collect_orphan(
     collected.warnings.push(if branch_made {
         format!(
             "the server that ran this job exited after making {branch} but before recording it; \
-             the result was made from the branch as it is"
+             the result was made from the branch as it is, without the collection's own \
+             warnings (left-out files, squashed history), and the branch is not pruned \
+             after branch_ttl_days"
         )
     } else {
         "the server that ran this job exited before it finished; what the run left in the \
@@ -1027,10 +1029,32 @@ fn collect(
                 },
                 None => start.clone(),
             };
-            let take = changes.branch.as_ref().map(|b| take_steps(&take_from, b));
+            // A recovered branch may have moved, even to another history:
+            // only the tree diff from where the chain started, if there is
+            // one, and no `commit`, so TTL pruning never deletes a branch
+            // it cannot prove secondo made as it is.
+            let take = if branch_made {
+                changes
+                    .branch
+                    .as_ref()
+                    .filter(|_| !changes.changed_files.is_empty())
+                    .map(|b| {
+                        vec![format!(
+                            "git diff --binary --no-relative {} {b} | {APPLY_FROM_ROOT}",
+                            take_from.base
+                        )]
+                    })
+            } else {
+                changes.branch.as_ref().map(|b| take_steps(&take_from, b))
+            };
+            let commit = if branch_made {
+                None
+            } else {
+                changes.head.clone()
+            };
             json!({
                 "branch": changes.branch,
-                "commit": changes.head,
+                "commit": commit,
                 "base": start.base,
                 // The git directory that holds the branch, for cleanup: the
                 // workspace can be a linked worktree that is removed later.

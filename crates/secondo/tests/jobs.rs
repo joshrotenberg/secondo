@@ -1709,7 +1709,13 @@ async fn a_branch_made_before_the_server_died_gets_its_patch_and_result() {
         json!(["made.txt"]),
         "{envelope}"
     );
-    assert!(envelope["result"]["take"].is_array(), "{envelope}");
+    // Only the tree diff, and no `commit`: the branch may have moved.
+    let take = envelope["result"]["take"].as_array().unwrap();
+    assert!(
+        take.len() == 1 && take[0].as_str().unwrap().starts_with("git diff --binary"),
+        "{envelope}"
+    );
+    assert!(envelope["result"]["commit"].is_null(), "{envelope}");
     let patch = std::fs::read_to_string(state.join("jobs").join(&id).join("diff.patch")).unwrap();
     assert!(patch.contains("+partial work"), "{patch}");
     third.close().await;
