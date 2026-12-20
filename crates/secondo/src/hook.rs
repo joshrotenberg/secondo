@@ -120,11 +120,12 @@ fn handle(host: Host) -> Option<String> {
                     now,
                 );
             }
-            if let Some(pid) = host_process {
-                if session_on && event.reannounces() {
-                    for r in db.running_for_host(pid, now).unwrap_or_default() {
-                        lines.push(running_line(&r.info));
-                    }
+            if let Some(pid) = host_process
+                && session_on
+                && event.reannounces()
+            {
+                for r in db.running_for_host(pid, now).unwrap_or_default() {
+                    lines.push(running_line(&r.info));
                 }
             }
             // The stop gate compares with the tree a new session started
