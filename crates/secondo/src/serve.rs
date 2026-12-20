@@ -1224,7 +1224,15 @@ fn render_findings(out: &mut String, result: &serde_json::Value) {
                 (Some(file), None) => format!(" `{file}`"),
                 _ => String::new(),
             };
-            let _ = writeln!(out, "\n- **{id} {severity}**{location}: {title}");
+            let unverified = if f.get("verified") == Some(&serde_json::Value::Bool(false)) {
+                " (unverified)"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "\n- **{id} {severity}**{unverified}{location}: {title}"
+            );
             if let Some(body) = str_of(f, "body") {
                 let _ = writeln!(out, "  {body}");
             }
@@ -1348,6 +1356,16 @@ mod tests {
                 "diff_bytes": 2_000_000
             }
         });
+        let mut out = String::new();
+        render_findings(
+            &mut out,
+            &json!({"findings": [
+                {"id": "f-1", "severity": "low", "title": "a", "verified": false},
+                {"id": "f-2", "severity": "low", "title": "b", "verified": true}
+            ]}),
+        );
+        assert!(out.contains("**f-1 low** (unverified): a"), "{out}");
+        assert!(out.contains("**f-2 low**: b"), "{out}");
         let mut out = String::new();
         render_findings(&mut out, &result);
         assert!(

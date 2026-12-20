@@ -330,8 +330,9 @@ pub fn review_prompt(
     }
     if git_reads {
         p.push_str(
-            "You may run `git log`, `git show`, `git blame` and `git diff` to check the history \
-             of the code. Run nothing else: no tests, builds or commands that write.\n",
+            "Read the diff and the files with any read-only command. To check the history of \
+             the code, you may also run `git log`, `git show`, `git blame` and `git diff`. Do not \
+             run tests, builds or anything that writes.\n",
         );
     }
     p.push('\n');
@@ -509,7 +510,8 @@ mod tests {
             codex.contains("`git log`, `git show`, `git blame` and `git diff`"),
             "{codex}"
         );
-        assert!(codex.contains("no tests, builds"), "{codex}");
+        assert!(codex.contains("Do not run tests, builds"), "{codex}");
+        assert!(codex.contains("any read-only command"), "{codex}");
         assert!(codex.contains("`verified` false"), "{codex}");
         let plain = review_prompt(
             false,

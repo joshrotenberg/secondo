@@ -209,7 +209,9 @@ pub fn show_args(a: &ShowArgs) -> Result<Vec<Part>, String> {
 }
 
 pub fn blame_args(a: &BlameArgs) -> Result<Vec<Part>, String> {
-    let mut out = lits(&["blame", "--no-textconv"]);
+    // A configured ignore-revs file may not exist in an older snapshot,
+    // and git fails on a missing one, so none is read.
+    let mut out = lits(&["blame", "--no-textconv", "--no-ignore-revs-file"]);
     match (a.start_line, a.end_line) {
         (Some(s), Some(e)) if s >= 1 && e >= s => out.push(Part::Lit(format!("-L{s},{e}"))),
         (Some(s), None) if s >= 1 => out.push(Part::Lit(format!("-L{s},"))),
@@ -235,7 +237,7 @@ pub fn diff_args(a: &DiffArgs) -> Result<Vec<Part>, String> {
 }
 
 /// Repository variables a caller's environment could point elsewhere.
-const SCRUBBED_ENV: [&str; 11] = [
+const SCRUBBED_ENV: [&str; 15] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -247,6 +249,11 @@ const SCRUBBED_ENV: [&str; 11] = [
     "GIT_CONFIG_PARAMETERS",
     "GIT_EXTERNAL_DIFF",
     "GIT_PAGER",
+    // These conflict with --literal-pathspecs.
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_LITERAL_PATHSPECS",
 ];
 
 /// Run git in `root` with secondo's read-only settings. Git stays in this
@@ -544,7 +551,15 @@ mod tests {
         .unwrap();
         assert_eq!(
             lit(&blame),
-            ["blame", "--no-textconv", "-L3,5", "<HEAD>", "--", "a.rs"]
+            [
+                "blame",
+                "--no-textconv",
+                "--no-ignore-revs-file",
+                "-L3,5",
+                "<HEAD>",
+                "--",
+                "a.rs"
+            ]
         );
         let diff = diff_args(&DiffArgs {
             from: "HEAD~1".into(),
@@ -603,6 +618,9 @@ mod tests {
             let out = std::process::Command::new("git")
                 .args(args)
                 .current_dir(&root)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{out:?}");
@@ -626,6 +644,8 @@ mod tests {
         std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
         git(&["add", "a.txt"]);
         commit("second commit");
+        // A configured blame ignore file that the snapshot lacks.
+        git(&["config", "blame.ignoreRevsFile", ".git-blame-ignore-revs"]);
 
         let log = run_git(
             root.clone(),
@@ -705,6 +725,9 @@ mod tests {
             let out = std::process::Command::new("git")
                 .args(args)
                 .current_dir(&root)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{out:?}");
