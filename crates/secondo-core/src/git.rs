@@ -1982,13 +1982,32 @@ pub fn worktree_include(
         // Stable: equal depths keep path order.
         out.sort_by_key(|(depth, _)| *depth);
         let dropped = &out[MAX_WORKTREE_INCLUDE..];
-        let mut shown: Vec<String> = dropped
-            .iter()
-            .take(20)
-            .map(|(_, p)| format!("`{p}`"))
-            .collect();
-        if dropped.len() > 20 {
-            shown.push(format!("and {} more", dropped.len() - 20));
+        // Grouped by directory, smallest groups first, so a match that is
+        // alone in its directory is named, not hidden in a count behind
+        // the many files that filled the cap (#338).
+        let mut groups: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+        for (_, p) in dropped {
+            let dir = p.rfind('/').map_or("", |i| &p[..=i]);
+            groups.entry(dir).or_default().push(p);
+        }
+        let mut groups: Vec<(&str, Vec<&str>)> = groups.into_iter().collect();
+        groups.sort_by_key(|(_, paths)| paths.len());
+        let mut shown: Vec<String> = Vec::new();
+        for (dir, paths) in &groups {
+            if shown.len() == 20 {
+                shown.push(format!("and {} more directories", groups.len() - 20));
+                break;
+            }
+            shown.push(if paths.len() <= 3 {
+                paths
+                    .iter()
+                    .map(|p| format!("`{p}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                let dir = if dir.is_empty() { "./" } else { dir };
+                format!("{} paths in `{dir}`", paths.len())
+            });
         }
         warnings.push(format!(
             ".worktreeinclude matches more than {MAX_WORKTREE_INCLUDE} paths; the deepest {} \
@@ -2466,15 +2485,22 @@ mod tests {
     fn worktree_include_cap_keeps_shallow_matches_and_names_the_rest() {
         let dir = repo();
         let root = dir.path();
-        std::fs::write(root.join(".gitignore"), "node_modules/\nsecret.txt\ngen/\n").unwrap();
+        std::fs::write(
+            root.join(".gitignore"),
+            "node_modules/\nsecret.txt\ngen/\na/\n",
+        )
+        .unwrap();
         std::fs::write(
             root.join(".worktreeinclude"),
-            "node_modules/\nsecret.txt\ngen/*.tmp\n",
+            "node_modules/\nsecret.txt\ngen/*.tmp\na/b/c.log\n",
         )
         .unwrap();
         std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
         std::fs::write(root.join("node_modules/pkg/index.js"), "m\n").unwrap();
         std::fs::write(root.join("secret.txt"), "s\n").unwrap();
+        // Alone in its directory, deeper than the files that fill the cap.
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/c.log"), "c\n").unwrap();
         std::fs::create_dir(root.join("gen")).unwrap();
         for i in 0..MAX_WORKTREE_INCLUDE + 5 {
             std::fs::write(root.join(format!("gen/f{i:04}.tmp")), "x\n").unwrap();
@@ -2485,14 +2511,16 @@ mod tests {
         assert!(found.contains(&"secret.txt".to_string()), "{found:?}");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
-            warnings[0].contains("the deepest 7 were not copied") && warnings[0].contains("`gen/f"),
+            warnings[0].contains("the deepest 8 were not copied")
+                && warnings[0].contains("`a/b/c.log`")
+                && warnings[0].contains("7 paths in `gen/`"),
             "{warnings:?}"
         );
         // A path the call copies anyway does not take a slot.
         let (found, warnings) = worktree_include(root, &["node_modules".to_string()]).unwrap();
         assert!(!found.contains(&"node_modules".to_string()), "{found:?}");
         assert!(
-            warnings[0].contains("the deepest 6 were not copied"),
+            warnings[0].contains("the deepest 7 were not copied"),
             "{warnings:?}"
         );
     }
