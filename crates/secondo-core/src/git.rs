@@ -1674,13 +1674,17 @@ pub fn check_worktree_copy(
     Ok((out, missing))
 }
 
+/// One `worktree_copy` path checked: relative to the repository root,
+/// `None` when it does not exist, or why it is refused.
+pub type CopyCheck = Result<Option<PathBuf>, ErrorInfo>;
+
 /// [`check_worktree_copy`] for each path on its own, finding the
 /// repository once: the path relative to the repository root, `None` when
 /// it does not exist, or why it is refused.
 pub fn check_worktree_copy_each(
     workspace: &Path,
     paths: &[String],
-) -> Result<Vec<(String, Result<Option<PathBuf>, ErrorInfo>)>, ErrorInfo> {
+) -> Result<Vec<(String, CopyCheck)>, ErrorInfo> {
     let invalid = |p: &str, why: &str| {
         ErrorInfo::new(
             ErrorCode::InvalidArgument,
@@ -1698,7 +1702,7 @@ pub fn check_worktree_copy_each(
         .strip_prefix(&root)
         .unwrap_or(Path::new(""))
         .to_path_buf();
-    let check = |p: &str| -> Result<Option<PathBuf>, ErrorInfo> {
+    let check = |p: &str| -> CopyCheck {
         let rel = Path::new(p);
         if p.trim().is_empty() || rel.is_absolute() || rel.has_root() {
             return Err(invalid(p, "must be a path relative to the workspace"));
