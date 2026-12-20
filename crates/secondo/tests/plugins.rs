@@ -417,6 +417,9 @@ fn plugin_uninstall_all_hosts_and_scope() {
     // Claude Code keeps the marketplace while another install uses it.
     let plugins = dir.path().join("claude-home").join("plugins");
     std::fs::create_dir_all(&plugins).unwrap();
+    let user_settings = dir.path().join("claude-home").join("settings.json");
+    let declared = r#"{"extraKnownMarketplaces":{"secondo":{"source":{"source":"github","repo":"joshrotenberg/secondo"}}}}"#;
+    std::fs::write(&user_settings, declared).unwrap();
     std::fs::write(
         plugins.join("installed_plugins.json"),
         r#"{"version":2,"plugins":{"secondo@secondo":[{"scope":"user"},{"scope":"project","projectPath":"/home/user/other"}]}}"#,
@@ -456,14 +459,55 @@ fn plugin_uninstall_all_hosts_and_scope() {
     assert!(stdout.contains("Kept the secondo marketplace"), "{stdout}");
     assert!(!claude_args.exists(), "nothing ran");
 
+    // Uninstalling the project scope while a user install is left removes
+    // the project's own declaration, which nothing else uses (#296).
+    let proj = dir.path().join("proj");
+    std::fs::create_dir_all(proj.join(".claude")).unwrap();
+    std::fs::write(proj.join(".claude").join("settings.json"), declared).unwrap();
+    std::fs::write(
+        plugins.join("installed_plugins.json"),
+        serde_json::json!({"version": 2, "plugins": {"secondo@secondo": [
+            {"scope": "user"},
+            {"scope": "project", "projectPath": proj}
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+        .args([
+            "plugin",
+            "uninstall",
+            "--host",
+            "claude",
+            "--scope",
+            "project",
+            "--dry-run",
+        ])
+        .current_dir(&proj)
+        .env("CLAUDE_CONFIG_DIR", dir.path().join("claude-home"))
+        .env_remove("SECONDO_CLAUDE_BIN")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("$ claude plugin marketplace remove secondo --scope project\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("--scope user"), "{stdout}");
+    assert!(
+        stdout.contains("Kept the secondo marketplace in Claude Code's user settings"),
+        "{stdout}"
+    );
+    std::fs::remove_dir_all(proj.join(".claude")).unwrap();
+
     // A project install applies in the project's subdirectories. It is the
-    // last install, so the marketplace goes from the user scope too.
+    // last install, so the marketplace goes from the user scope too. The
+    // subdirectory has no project declaration of its own.
     std::fs::write(
         plugins.join("known_marketplaces.json"),
         r#"{"secondo":{"source":{"source":"github","repo":"joshrotenberg/secondo"}}}"#,
     )
     .unwrap();
-    let proj = dir.path().join("proj");
     std::fs::create_dir_all(proj.join("src")).unwrap();
     std::fs::write(
         plugins.join("installed_plugins.json"),
@@ -494,9 +538,11 @@ fn plugin_uninstall_all_hosts_and_scope() {
         "{stdout}"
     );
     assert!(
-        stdout.contains(
-            "$ claude plugin marketplace remove secondo --scope user\n$ claude plugin marketplace remove secondo --scope project\n"
-        ),
+        stdout.contains("$ claude plugin marketplace remove secondo --scope user\n"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("remove secondo --scope project"),
         "{stdout}"
     );
 
@@ -521,6 +567,7 @@ fn plugin_uninstall_all_hosts_and_scope() {
     )
     .unwrap();
     std::fs::remove_file(plugins.join("known_marketplaces.json")).unwrap();
+    std::fs::remove_file(&user_settings).unwrap();
     let (code, stdout, stderr) = secondo(
         &["plugin", "uninstall", "--host", "claude"],
         &[("SECONDO_CLAUDE_BIN", fake_claude.as_os_str())],
