@@ -18,7 +18,7 @@ use tower_mcp::extract::Context;
 use crate::config::{Config, Verb};
 use crate::serve::{
     App, DEFAULT_TIMEOUT_SECONDS, SandboxMode, Unknown, check_extra_args, choose_backend,
-    progress_reporter, refuse_inside_job, refuse_unknown, resolve_workspace, slot_wait,
+    progress_reporter, refuse_inside_job, refuse_unknown, requested, resolve_workspace, slot_wait,
     wait_duration,
 };
 
@@ -383,10 +383,11 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     let (write, inherit_sandbox) = write_mode(&config, input.sandbox)?;
     let host = ctx.client_info().map(|i| i.name);
     let (backend, program) = choose_backend(
-        cont.as_ref()
-            .map(|c| c.backend)
-            .or(input.backend)
-            .or(config.backend(Verb::Delegate)),
+        requested(
+            cont.as_ref().map(|c| c.backend),
+            input.backend,
+            config.backend(Verb::Delegate),
+        ),
         host.as_deref(),
         &app.probe,
         &config,

@@ -18,9 +18,9 @@ use tower_mcp::extract::Context;
 
 use crate::config::{Config, Verb};
 use crate::serve::{
-    App, DEFAULT_TIMEOUT_SECONDS, SandboxMode, Unknown, check_extra_args, check_sandbox,
+    App, DEFAULT_TIMEOUT_SECONDS, SandboxMode, Source, Unknown, check_extra_args, check_sandbox,
     choose_backend, progress_reporter, refuse_inside_job, refuse_unknown, refuse_unknown_names,
-    resolve_workspace, slot_wait, unknown_names, wait_duration,
+    requested, resolve_workspace, slot_wait, unknown_names, wait_duration,
 };
 
 /// Arguments of `secondo_review`.
@@ -579,7 +579,7 @@ async fn start_review(
     // A backend with no built-in reviewer gives way to Codex when the call
     // asks for `native`; say so.
     let mut switched = None;
-    let requested = if native {
+    let wanted = if native {
         match input.common.backend {
             None => {
                 if !has_native(would_run) {
@@ -594,9 +594,11 @@ async fn start_review(
                         would_run.program()
                     ));
                 }
-                Some(NATIVE_DEFAULT)
+                Some((NATIVE_DEFAULT, Source::Native))
             }
-            Some(b) if secondo_backends::backend(b).capabilities().native_review => Some(b),
+            Some(b) if secondo_backends::backend(b).capabilities().native_review => {
+                Some((b, Source::Call))
+            }
             Some(other) => {
                 return Err(ErrorInfo::new(
                     ErrorCode::InvalidArgument,
@@ -608,10 +610,9 @@ async fn start_review(
             }
         }
     } else {
-        input.common.backend.or(config.backend(Verb::Review))
+        requested(None, input.common.backend, config.backend(Verb::Review))
     };
-    let (backend, program) =
-        choose_backend(requested, host.as_deref(), &app.probe, &config).await?;
+    let (backend, program) = choose_backend(wanted, host.as_deref(), &app.probe, &config).await?;
     input.common.apply(&config, Verb::Review, backend)?;
     let target = target_from(input.target, input.base, input.commit)?;
     let slot = slot(&sup)?;
@@ -775,11 +776,11 @@ async fn start_challenge(
     let config = app.config(&workspace)?;
     let host = ctx.client_info().map(|i| i.name);
     let (backend, program) = choose_backend(
-        resume
-            .as_ref()
-            .map(|r| r.backend)
-            .or(input.common.backend)
-            .or(config.backend(Verb::Challenge)),
+        requested(
+            resume.as_ref().map(|r| r.backend),
+            input.common.backend,
+            config.backend(Verb::Challenge),
+        ),
         host.as_deref(),
         &app.probe,
         &config,

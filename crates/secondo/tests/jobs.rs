@@ -4116,12 +4116,19 @@ async fn backends_pins_a_project_to_one_provider() {
     assert_eq!(envelope["job"]["backend"], "claude");
     // Naming Codex, or asking for native, is refused with the file named.
     for args in [json!({"backend": "codex"}), json!({"native": true})] {
+        let native = args.get("native").is_some();
         let (envelope, is_error, _) = server.call("secondo_review", args).await;
         assert!(is_error, "{envelope}");
         assert_eq!(envelope["error"]["code"], "invalid_argument");
         let message = envelope["error"]["message"].as_str().unwrap();
         assert!(message.contains("allows only claude"), "{message}");
         assert!(message.contains(".secondo.toml"), "{message}");
+        let leave_out = if native {
+            "leave out `native`"
+        } else {
+            "leave out `backend`"
+        };
+        assert!(message.contains(leave_out), "{message}");
     }
     server.close().await;
 }
