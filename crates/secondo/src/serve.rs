@@ -2171,6 +2171,12 @@ mod tests {
         );
     }
 
+    fn codex_wrapper_env_set() -> bool {
+        ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"]
+            .iter()
+            .any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()))
+    }
+
     #[tokio::test]
     async fn the_default_backend_is_installed_signed_in_and_allowed() {
         let dir = tempfile::tempdir().unwrap();
@@ -2200,6 +2206,11 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::BackendMissing);
 
+        // A Codex key in the environment counts as signed in; the rest
+        // needs none.
+        if codex_wrapper_env_set() {
+            return;
+        }
         // Both installed, codex signed out: Claude Code from Claude Code.
         let both = ProbeConfig {
             claude_bin: Some(claude),

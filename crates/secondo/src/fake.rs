@@ -6,7 +6,8 @@
 //! install, whose binary is named `secondo`.
 //!
 //! - `--version` prints the script's `#version` line, or `0.0.0`.
-//! - `auth status ...` and `login status` print a signed-in status.
+//! - `auth status ...` and `login status` print a signed-in status, or a
+//!   signed-out one when the script has a `#signed-out` line.
 //! - Anything else reads stdin to the end, saves it to `<file stem>.stdin`,
 //!   then plays the script: plain lines go to stdout, and directives are
 //!   `#sleep <ms>`, `#stderr <text>`, `#exit <code>`, `#hang` (sleep a long
@@ -59,6 +60,10 @@ pub fn run(script: &Path) -> ExitCode {
             );
             return ExitCode::SUCCESS;
         }
+        Some("login") if text.lines().any(|l| l == "#signed-out") => {
+            let _ = writeln!(out, "Not logged in");
+            return ExitCode::FAILURE;
+        }
         Some("login") => {
             let _ = writeln!(out, "Logged in using ChatGPT");
             return ExitCode::SUCCESS;
@@ -72,7 +77,7 @@ pub fn run(script: &Path) -> ExitCode {
     let _ = std::fs::write(script.with_extension("args"), args.join("\n"));
 
     for line in text.lines() {
-        if line.starts_with("#version ") {
+        if line.starts_with("#version ") || line == "#signed-out" {
             continue;
         }
         if let Some(ms) = line.strip_prefix("#sleep ") {

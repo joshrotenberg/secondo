@@ -54,23 +54,16 @@ impl Server {
         if let Some((_, file)) = extra_env.iter().find(|(k, _)| *k == "TEST_GIT_READS_FILE") {
             command.args(["--file", file]);
         }
-        // A stored Codex login (placeholder values), so the default choice
-        // sees Codex as signed in; the fake answers `login status`.
-        let home = dir.join("codex-home");
-        if !extra_env.iter().any(|(k, _)| *k == "TEST_CODEX_SIGNED_OUT") {
-            std::fs::create_dir_all(&home).unwrap();
-            std::fs::write(
-                home.join("auth.json"),
-                r#"{"auth_mode":"chatgpt","tokens":{"id_token":"x"}}"#,
-            )
-            .unwrap();
-        }
         command
             .current_dir(&workspace)
             .env("SECONDO_STATE_DIR", dir.join("state"))
             .env("SECONDO_CLAUDE_BIN", &claude)
             .env("SECONDO_CODEX_BIN", &codex)
             .env("CODEX_HOME", dir.join("codex-home"))
+            // Sign-in comes from the fake, never the developer's keys.
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("CODEX_API_KEY")
+            .env_remove("CODEX_ACCESS_TOKEN")
             .env("SECONDO_CONFIG", dir.join("config.toml"))
             .env_remove("SECONDO_DEPTH")
             .stdin(Stdio::piped())
@@ -4161,16 +4154,13 @@ async fn a_signed_out_default_gives_way_to_the_host_provider() {
     let dir = tempfile::tempdir().unwrap();
     work_repo(dir.path());
     let claude = format!("#version 2.1.353 (Claude Code)\n{CLAUDE_REVIEW}");
-    let codex = format!("#version codex-cli 0.177.4\n{CODEX_REVIEW}");
+    let codex = format!("#version codex-cli 0.177.4\n#signed-out\n{CODEX_REVIEW}");
     // No Codex login: the default from a Claude Code host is Claude Code.
     let mut server = Server::start(
         dir.path(),
         &claude,
         &codex,
-        &[
-            ("TEST_CODEX_SIGNED_OUT", "1"),
-            ("TEST_CLIENT_NAME", "claude-code"),
-        ],
+        &[("TEST_CLIENT_NAME", "claude-code")],
     )
     .await;
     let (out, _, _) = server.call("secondo_backends", json!({})).await;
