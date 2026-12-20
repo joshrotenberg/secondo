@@ -696,6 +696,16 @@ pub async fn run() -> Result<(), tower_mcp::BoxError> {
         });
     }
     let mut transport = StdioTransport::new(router(Arc::clone(&app)));
+    // Once stdin closes the client is gone: a call still waiting for a job
+    // slot must not start one, and the transport waits for it to return.
+    if let Ok(sup) = &app.supervisor {
+        let handle = transport.handle();
+        let sup = Arc::clone(sup);
+        tokio::spawn(async move {
+            handle.stopping().await;
+            sup.close_admission();
+        });
+    }
     let transport = transport.run();
     let result = tokio::select! {
         r = transport => Some(r),

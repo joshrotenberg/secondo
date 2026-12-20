@@ -319,6 +319,20 @@ impl Db {
         max_jobs: usize,
         now: i64,
     ) -> DbResult<bool> {
+        self.insert_job_admitted(info, server_id, max_jobs, now, &|| true)
+    }
+
+    /// [`Db::insert_job_within_limit`], also refusing when `admit` returns
+    /// false. `admit` is asked inside the write transaction, after a slot
+    /// is found, so a caller that waited for the lock can still say no.
+    pub fn insert_job_admitted(
+        &self,
+        info: &JobInfo,
+        server_id: &str,
+        max_jobs: usize,
+        now: i64,
+        admit: &dyn Fn() -> bool,
+    ) -> DbResult<bool> {
         let info_json = serde_json::to_string(info).map_err(|e| e.to_string())?;
         self.with(|c| {
             let tx = c
@@ -332,7 +346,7 @@ impl Db {
                     |row| row.get(0),
                 )
                 .map_err(err)?;
-            if running >= max_jobs as i64 {
+            if running >= max_jobs as i64 || !admit() {
                 return Ok(false);
             }
             tx.execute(
@@ -845,6 +859,24 @@ mod tests {
             created_at: "2026-12-18T00:00:00Z".into(),
             duration_ms: None,
         }
+    }
+
+    #[test]
+    fn a_refused_admission_inserts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("state.db")).unwrap();
+        let now = 1_000_000;
+        db.register_server("a", 1, None, None, now).unwrap();
+        // A free slot, but the caller no longer wants it.
+        assert!(
+            !db.insert_job_admitted(&job("j-1"), "a", 2, now, &|| false)
+                .unwrap()
+        );
+        assert!(
+            db.insert_job_admitted(&job("j-1"), "a", 2, now, &|| true)
+                .unwrap(),
+            "j-1 was not inserted by the refused call"
+        );
     }
 
     #[test]
