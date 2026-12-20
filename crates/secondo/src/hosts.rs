@@ -130,7 +130,11 @@ pub fn render_state(dir: Result<&Path, &str>) -> (String, bool) {
     let _ = writeln!(out, "  directory: {}", dir.display());
     if !dir.exists() {
         // Created on the first paid call; check the nearest parent instead.
-        let parent = dir.ancestors().find(|p| p.exists());
+        // The nearest entry that is there at all: a broken symlink counts,
+        // and blocks creation as a file does.
+        let parent = dir
+            .ancestors()
+            .find(|p| std::fs::symlink_metadata(p).is_ok());
         if let Some(p) = parent.filter(|p| !p.is_dir()) {
             let _ = writeln!(
                 out,
@@ -530,6 +534,16 @@ mod tests {
             !ok && out.contains("cannot be created:") && out.contains("is not a directory"),
             "{out}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_dir_that_is_a_broken_symlink_cannot_be_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("state");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &link).unwrap();
+        let (out, ok) = render_state(Ok(&link));
+        assert!(!ok && out.contains("is not a directory"), "{out}");
     }
 
     #[test]
