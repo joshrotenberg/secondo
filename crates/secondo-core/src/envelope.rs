@@ -171,12 +171,20 @@ pub struct SessionInfo {
 }
 
 /// Token counts.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Usage {
     /// Input tokens, including cached ones.
     pub input_tokens: u64,
     /// Output tokens.
     pub output_tokens: u64,
+    /// The input tokens read from the backend's prompt cache, when the CLI
+    /// reports them. They cost a fraction of uncached input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    /// The cost in US dollars, when the CLI reports it (Claude Code does;
+    /// for a subscription it is what the run would cost at API prices).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
 }
 
 /// An error with a code the caller can act on.

@@ -94,6 +94,10 @@ fn claude_write(
     write_root: Option<&Path>,
     warnings: &mut Vec<String>,
 ) {
+    // A write job keeps Claude Code's whole tool set, as before.
+    if write != Write::None {
+        drop_pairs(args, &[CLAUDE_READ_ONLY_TOOLS]);
+    }
     match write {
         Write::None => {}
         Write::Workspace => {
@@ -228,10 +232,16 @@ fn drop_pairs(args: &mut Vec<String>, pairs: &[(&str, &str)]) {
 /// The flags that force read-only, for `inherit`.
 const CODEX_READ_ONLY: [(&str, &str); 2] =
     [("-s", "read-only"), ("-c", r#"sandbox_mode="read-only""#)];
-const CLAUDE_READ_ONLY: [(&str, &str); 2] = [
+const CLAUDE_READ_ONLY: [(&str, &str); 3] = [
     ("--permission-mode", "dontAsk"),
     ("--allowedTools", "Read,Grep,Glob"),
+    CLAUDE_READ_ONLY_TOOLS,
 ];
+
+/// The tools a read-only Claude Code job is shown. `--allowedTools` alone
+/// still sends every built-in tool's definition and the skill listing,
+/// about 34k tokens on every turn, for tools that are then denied.
+const CLAUDE_READ_ONLY_TOOLS: (&str, &str) = ("--tools", "Read,Grep,Glob");
 
 /// Put before a read-only Claude Code prompt, so the model does not spend a
 /// turn on a shell it does not have and report the denial as a result.
@@ -671,9 +681,9 @@ pub(crate) fn claude_job(req: AskRequest) -> AskJob {
             &mut warnings,
         );
     }
-    args.extend(req.extra_args.iter().cloned());
     // Extra arguments that change the tools or the permission mode make
-    // the note untrue, so it is left out.
+    // the note untrue, so it is left out, and they would be undone by
+    // secondo's narrowed tool list, so that goes too.
     let tools_changed = req.extra_args.iter().any(|a| {
         let flag = a.split('=').next().unwrap_or(a);
         matches!(
@@ -685,6 +695,10 @@ pub(crate) fn claude_job(req: AskRequest) -> AskJob {
                 | "--dangerously-skip-permissions"
         )
     });
+    if tools_changed {
+        drop_pairs(&mut args, &[CLAUDE_READ_ONLY_TOOLS]);
+    }
+    args.extend(req.extra_args.iter().cloned());
     let read_only = req.write == Write::None && !req.inherit_sandbox && !tools_changed;
     let prompt = if read_only {
         format!("{CLAUDE_READ_ONLY_NOTE}{}", req.prompt)
@@ -816,6 +830,8 @@ pub(crate) fn claude_ask_args(
         "dontAsk",
         "--allowedTools",
         "Read,Grep,Glob",
+        CLAUDE_READ_ONLY_TOOLS.0,
+        CLAUDE_READ_ONLY_TOOLS.1,
         "--mcp-config",
         r#"{"mcpServers":{}}"#,
         "--strict-mcp-config",
@@ -1169,6 +1185,10 @@ impl OutputParser for ClaudeParser {
                             + n("cache_creation_input_tokens")
                             + n("cache_read_input_tokens"),
                         output_tokens: n("output_tokens"),
+                        cached_input_tokens: u
+                            .get("cache_read_input_tokens")
+                            .and_then(Value::as_u64),
+                        cost_usd: event.get("total_cost_usd").and_then(Value::as_f64),
                     });
                 }
                 Some("Claude Code finished".to_string())
@@ -1352,6 +1372,8 @@ impl OutputParser for CodexParser {
                     self.usage = Some(Usage {
                         input_tokens: n("input_tokens"),
                         output_tokens: n("output_tokens"),
+                        cached_input_tokens: u.get("cached_input_tokens").and_then(Value::as_u64),
+                        cost_usd: None,
                     });
                 }
                 Some("Codex finished".to_string())
@@ -1462,7 +1484,10 @@ mod tests {
         let session = parsed.session.unwrap();
         assert_eq!(session.provider_id, "11111111-2222-4333-8444-555555555555");
         assert!(session.resume.starts_with("claude --resume "));
-        assert!(parsed.usage.unwrap().input_tokens > 0);
+        let usage = parsed.usage.unwrap();
+        assert!(usage.input_tokens > 0);
+        assert!(usage.cached_input_tokens.is_some());
+        assert!(usage.cost_usd.is_some_and(|c| c > 0.0));
     }
 
     #[test]
@@ -1644,7 +1669,10 @@ mod tests {
             "The number in `notes.txt` is 42."
         );
         assert!(parsed.session.unwrap().resume.starts_with("codex resume "));
-        assert_eq!(parsed.usage.unwrap().output_tokens, 142);
+        let usage = parsed.usage.unwrap();
+        assert_eq!(usage.output_tokens, 142);
+        assert!(usage.cached_input_tokens.is_some());
+        assert!(usage.cost_usd.is_none());
     }
 
     #[test]
@@ -1671,6 +1699,7 @@ mod tests {
         let joined = args.join(" ");
         assert!(joined.contains("--permission-mode dontAsk"));
         assert!(joined.contains("--allowedTools Read,Grep,Glob"));
+        assert!(joined.contains("--tools Read,Grep,Glob"));
         assert!(joined.contains("--strict-mcp-config"));
         assert!(!joined.contains("--bare"));
         assert!(joined.ends_with("--model opus --effort high"));
@@ -1864,6 +1893,51 @@ command = 'C:\tools\secondo.exe'
             write: Write::None,
         };
         let stdin = |req: AskRequest| ask_job(req).spec.stdin.unwrap();
+        // Only read-only jobs narrow the tool list; extra `--tools` wins.
+        let tools = |req: AskRequest| {
+            let args = ask_job(req).spec.args;
+            args.windows(2)
+                .filter(|w| w[0] == "--tools")
+                .map(|w| w[1].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tools(base.clone()), ["Read,Grep,Glob"]);
+        for wide in [
+            AskRequest {
+                write: Write::Workspace,
+                ..base.clone()
+            },
+            AskRequest {
+                write: Write::Full,
+                ..base.clone()
+            },
+            AskRequest {
+                inherit_sandbox: true,
+                ..base.clone()
+            },
+        ] {
+            assert!(tools(wide).is_empty());
+        }
+        assert_eq!(
+            tools(AskRequest {
+                extra_args: vec!["--tools".into(), "Read".into()],
+                ..base.clone()
+            }),
+            ["Read"]
+        );
+        // Extra arguments that widen the tools are not undone by it.
+        for widen in [
+            ["--allowedTools", "Bash"],
+            ["--permission-mode", "bypassPermissions"],
+        ] {
+            assert!(
+                tools(AskRequest {
+                    extra_args: widen.iter().map(|a| a.to_string()).collect(),
+                    ..base.clone()
+                })
+                .is_empty()
+            );
+        }
         let read_only = stdin(base.clone());
         assert!(read_only.starts_with("You have the Read, Grep and Glob tools only"));
         assert!(read_only.ends_with("the task"));
