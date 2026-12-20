@@ -40,7 +40,7 @@ unless the row says otherwise) and the fixtures below. Plugin rows also set
 
 | Name | Contents |
 |---|---|
-| `calc` | One commit with `m.py` (`div`), then an uncommitted `avg` that returns `sum(xs) / len(xs) + 1` |
+| `calc` | One commit with `m.py` (`div`) and a `.gitignore` of `__pycache__/`, then an uncommitted `avg` that returns `sum(xs) / len(xs) + 1`. Without the `.gitignore`, a backend that runs Python commits `__pycache__/*.pyc` and D1's `changed_files` check fails |
 | `wi` | `.gitignore`: `.env`, `node_modules/`, `build/`, `secret.txt`, `*.log`, `sub/.cache/`. `.worktreeinclude`: `.env`, `node_modules/`, `secret.txt`, `*.log`, `!skip.log`, `sub/.cache/`, `tracked.txt`. All of those files present, plus an untracked, not ignored `notignored.txt` |
 | `proj` | An empty git repository with one commit, for plugin rows |
 
@@ -67,15 +67,26 @@ model describing what it saw.
 | C3 | challenge | calc | `subject.target: working_tree` | both | completed; 1 to 3 findings | "Have secondo challenge my uncommitted changes." |
 | D1 | delegate | calc | `secondo_delegate` "remove the + 1 in avg" | both | completed; `changed_files` = `["m.py"]`; caller's `m.py` unchanged | "Delegate to secondo: fix the off-by-one in avg." |
 | D2 | delegate | calc | `continue_from` = D1's job, "add a docstring to avg" | both | completed; branch has both edits | "Continue that delegate job: add a docstring." |
-| D4 | delegate | calc, avg uncommitted | `secondo_delegate` with `include_uncommitted: true` | both | `take` applies to a tree that has the uncommitted change; every `take` entry is a command (#309) | "Delegate to secondo: fix avg and add a test." |
+| D4 | delegate | calc, avg uncommitted | `secondo_delegate` with `include_uncommitted: true` | both | `take` applies to a tree that has the uncommitted change; every `take` entry is a command and the note is in `take_note` (#309) | "Delegate to secondo: fix avg and add a test." |
 | D3 | delegate | calc | `take` commands from D1 in a copy of the repo | both | they apply cleanly | (direct only) |
+| D5 | delegate | wi | task: `mv .env local-settings && cp secret.txt copy-of-secret && printf 'y\n' > other.txt` | both | `local-settings` and `copy-of-secret` put back with a warning; `other.txt` kept (#307; see #329 for a file whose bytes match a copy) | (direct only) |
+| D6 | delegate | wi | task: `mv secret.txt t && mv t SECRET.TXT && mv .env .ENV && printf 'y\n' > other.txt` | both | neither `SECRET.TXT` nor `.ENV` on the branch; `other.txt` is (#307) | (direct only) |
+| K1 | delegate | calc | delegate a task that writes `made.txt` then runs `sleep 900`, `wait_seconds: 0`; SIGKILL the server once `made.txt` is in the worktree; start a second server; backdate the job's `finished_at` by 2 h in `state.db`; start a third | both | second server: job `failed`, worktree kept. Third: worktree removed, `secondo/<job>` holds `made.txt`, `secondo_job_result` names the branch with the "collected later" warning; caller tree unchanged (#306) | (direct only) |
+| K2 | delegate | calc | K1 with SIGTERM instead of SIGKILL | both | job `cancelled`, branch holds `made.txt` right away, backend stopped | (direct only) |
+| K3 | delegate | calc | delegate, then `continue_from` it with a write-then-sleep task; SIGKILL the server; from a new server, `continue_from` the first job again | both | the retry completes; the orphaned continuation's work is on `secondo/<orphan>` and its result has the "collected later" warning (#306) | (direct only) |
+| S1 | jobs | calc, `SECONDO_MAX_JOBS=1`, a delegate holding the slot from another server | `secondo_ask` without `wait_for_slot_seconds` | both | `concurrency_limit` at once; the message names `wait_for_slot_seconds` | (direct only) |
+| S2 | jobs | as S1 | `wait_for_slot_seconds: 4` | both | `concurrency_limit` after about 4 s; the message says how long it waited | (direct only) |
+| S3 | jobs | as S1 | `wait_for_slot_seconds: 120`, cancel the holder after 10 s | both | the call starts when the slot frees and completes | "Ask secondo ..." while a job runs: the host retries with `wait_for_slot_seconds` and does not cancel the other job (#310) |
+| S4 | jobs | as S1 | `wait_for_slot_seconds: 120`, then `notifications/cancelled` for the request | both | the call stops waiting; no job starts after the holder ends | (direct only) |
+| S5 | jobs | as S1 | a waiting `secondo_delegate`, then SIGTERM the server; repeat with stdin closed | both | SIGTERM: exit within 1 s, no job, no worktree. Stdin close: same (open: #321) | (direct only) |
+| S6 | jobs | as S1 | `secondo_delegate` with `wait_for_slot_seconds: 3` | both | `concurrency_limit`; the prepared worktree is removed | (direct only) |
 | W1 | worktreeinclude | wi | manifest task | both | manifest has `.env`, `node_modules/pkg/index.js`, `secret.txt`, `app.log`, `sub/.cache/c`; not `skip.log` or `build/out`; no warnings | "Delegate to secondo: list every file in the worktree into manifest.txt." |
 | W2 | worktreeinclude | wi | W1 with config `[delegate] worktree_include = false` | Claude | none of the W1 copies in the manifest | same |
 | W3 | worktreeinclude | wi | W1 with `worktree_copy: ["node_modules/pkg"]` | Claude | warning that the `node_modules` match was skipped; `node_modules/pkg` still copied | same, "and copy node_modules/pkg" |
 | W4 | worktreeinclude | wi | W1 with workspace `sub/` | Claude | manifest has `.cache/c` and `a.txt` only | same, from `sub/` |
 | W5 | worktreeinclude | wi + `notignored.txt` in `.worktreeinclude` | W1 with `include_uncommitted: false` | Claude | `notignored.txt` skipped with a warning | same |
 | W6 | worktreeinclude | wi, `.worktreeinclude` = `*`, `.git`, a symlinked dir to `/etc` | W1 | Claude | job completes; `.git` not copied; the symlinked dir skipped with a warning | same |
-| W7 | worktreeinclude | wi + 1,100 ignored `gen/*.tmp` matched by a pattern | W1 | Claude | at most 1,000 entries copied; a warning says the rest were not copied | same |
+| W7 | worktreeinclude | wi + 1,100 ignored `gen/*.tmp`, matched by the file pattern `gen/*.tmp` (a `gen/` directory pattern is one entry and copies all 1,100) | W1 | Claude | at most 1,000 entries copied; a warning says the rest were not copied | same |
 | W8 | worktreeinclude | wi | W1 job, then change `.env`, then `continue_from` it | Claude | the continued job sees the new `.env` | "Continue that job and print .env." |
 | J1 | jobs | calc | `secondo_ask` long task with `wait_seconds: 0` | both | returns `running` | (direct only) |
 | J1b | jobs | calc | J1 with a challenge, then `secondo_job_result` | both | first call `running`; result `completed` | "Start a secondo challenge in the background, then collect it." |
@@ -104,6 +115,35 @@ first, and `< /dev/null` stops each CLI from waiting on stdin.
 | Claude Code | `claude -p --plugin-dir plugins/claude --settings '{"enabledPlugins":{"secondo@secondo":false}}' --allowedTools "mcp__plugin_secondo_secondo__* Read Grep Glob Skill" --output-format stream-json --verbose "<prompt>" < /dev/null` | `tool_use`, `tool_result` |
 | Codex | `codex exec --json "<prompt>" < /dev/null`, with the plugin from `plugins/codex` installed and its hooks trusted | `item.completed` with `mcp_tool_call` |
 
+Run `--plugin-dir` from the build's own checkout (a scratch worktree), not
+from a checkout another session may switch to another branch.
+
+Codex does not pass the caller's environment to a plugin's MCP server, so
+`SECONDO_STATE_DIR`, `SECONDO_CONFIG` and `SECONDO_MAX_JOBS` do not reach it.
+For a row that needs them, turn the plugin off and define the server
+directly:
+
+```sh
+codex exec --json --skip-git-repo-check \
+  -c 'plugins."secondo@secondo".enabled=false' \
+  -c 'mcp_servers.secondo.command="<built secondo>"' \
+  -c 'mcp_servers.secondo.args=["serve"]' \
+  -c 'mcp_servers.secondo.env={SECONDO_STATE_DIR="<dir>",SECONDO_MAX_JOBS="1"}' \
+  -c 'mcp_servers.secondo.tool_timeout_sec=660' \
+  -c 'mcp_servers.secondo.default_tools_approval_mode="approve"' \
+  "<prompt>" < /dev/null
+```
+
+H1 on Codex needs the plugin's hooks, so it runs with the plugin enabled
+and the default state directory. Codex runs hooks through its own `PATH`,
+so check which `secondo` the hook ran. A `~/.codex/hooks.json` that does not
+parse turns off every hook, plugin hooks included: `codex exec` prints
+`failed to parse hooks config` and no `hook:` lines.
+
+Other plugins in the user's Claude Code config can take a prompt meant for
+secondo (an agent-runner plugin with an agent named secondo did). Name the
+tool in the prompt, for example "Use the secondo_ask tool ...".
+
 Assert on the tool name, its arguments, the result envelope and the
 repository state. A host row depends on model behaviour, so count it failed
 only after two failing runs, and record the models used.
@@ -114,3 +154,4 @@ only after two failing runs, and record the models used.
 |---|---|---|---|---|---|
 | 2026-12-20 | main 82fe160 | 2.1.353 | 0.179.0 | host, all four pairs | B1, A1, R1, C1, D1, D4, J1b, J3, J5 pass (#311); found #309, #310 |
 | 2026-12-20 | main 915cfd0 | 2.1.353, haiku for delegate rows | CLI default model | direct | all rows pass. W7 copies `.env`, `app.log` and 998 `gen` files and drops `node_modules/` and `secret.txt` without naming them (#314). W5, W6 and W8 warnings call `.worktreeinclude` matches `worktree_copy` paths (#313). |
+| 2026-12-20 | main 4a97f2a to 7338b13 | 2.1.353, haiku for direct delegate rows | 0.179.0, CLI default model | direct and host, all four pairs | K1 to K3 pass on both backends. All direct rows pass on both backends after #319 (D4) and #324 (D6). D5 passes; with `x\n`, the bytes of a copied file, `other.txt` is put back too (#329). S1 to S4 and S6 pass; S5 with stdin closed hangs (#321). Host: B1, A1, A2, R1, R2, C1, D1, D4, J1b, J3, J5, G1 pass on all four pairs, A1 and D1 with no `backend` resolve to the other provider, and all four pairs retry S3 with `wait_for_slot_seconds` (30 to 300) without cancelling the holder. H1 passes on Claude Code; on Codex no hook ran (local `~/.codex/hooks.json` does not parse). P1 to P4 pass with temp `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`. New: #327, #328, #329 |
