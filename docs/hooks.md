@@ -56,7 +56,10 @@ config with `[hooks] session = false` or `inbox = false`.
     when HEAD moved during the call to a commit `git commit` made. The
     `PreToolUse` hook records HEAD before each such call; a plugin installed
     before it was added counts only commits that print their ID. The turn is
-    not blocked. `git -C <dir> commit` (another checkout) is not counted.
+    not blocked. Leading `NAME=value` words and `env`, `command`, `exec`,
+    `time`, `nice` or `rtk` in front of `git` are skipped. `git -C <dir>
+    commit`, `env -C <dir>` and a `GIT_DIR` or `GIT_WORK_TREE` prefix
+    (another checkout) are not counted.
   - **A new pull request.** A `Bash` tool call that runs `gh pr create` and
     prints the pull request's URL asks for a review of the branch against
     `origin/<base>`: `--base`, else the branch's `gh-merge-base` setting
