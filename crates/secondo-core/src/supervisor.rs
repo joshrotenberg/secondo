@@ -623,6 +623,13 @@ impl Supervisor {
         true
     }
 
+    /// The job named first in the claim on `path`: the one holding it.
+    pub fn claim_holder(path: &Path) -> Option<String> {
+        let text = std::fs::read_to_string(claim_file(path)).ok()?;
+        let first = text.lines().next()?.trim();
+        (!first.is_empty()).then(|| first.to_string())
+    }
+
     /// Whether `job_id` still holds the claim on `path`: another job may
     /// have taken it over after it expired.
     pub fn holds_claim(path: &Path, job_id: &str) -> bool {
@@ -751,7 +758,8 @@ impl Supervisor {
         wait: Duration,
         keep_waiting: &(dyn Fn() -> bool + Sync),
     ) -> Result<JobInfo, ErrorInfo> {
-        let deadline = Instant::now() + wait;
+        let started = Instant::now();
+        let deadline = started + wait;
         let mut on_finish = req.on_finish.take();
         self.waiting
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -777,7 +785,10 @@ impl Supervisor {
                         if let Some(f) = on_finish.take() {
                             f();
                         }
-                        break Err(self.full_error((!wait.is_zero()).then_some(wait)));
+                        // The time actually waited: a stop asked for by
+                        // `keep_waiting` comes before the deadline (#346).
+                        let waited = wait.min(Instant::now().saturating_duration_since(started));
+                        break Err(self.full_error((!wait.is_zero()).then_some(waited)));
                     }
                     let left = deadline.saturating_duration_since(Instant::now());
                     tokio::time::sleep(SLOT_POLL.min(left)).await;

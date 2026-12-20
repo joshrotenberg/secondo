@@ -765,6 +765,27 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
             &keep_waiting,
         )
         .await;
+    // A continuation that stopped waiting because another job took its
+    // worktree over says so: waiting longer would not help (#346).
+    let info = info.map_err(|e| match &claimed {
+        Some(wt)
+            if e.code == ErrorCode::ConcurrencyLimit
+                && !secondo_core::Supervisor::holds_claim(wt, &id) =>
+        {
+            let by = secondo_core::Supervisor::claim_holder(wt)
+                .map(|h| format!(" by job {h}"))
+                .unwrap_or_default();
+            ErrorInfo::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "the worktree of job {} was taken over{by} while this call waited for a \
+                     slot, so it was not continued",
+                    cont.as_ref().map_or("", |c| c.job_id.as_str())
+                ),
+            )
+        }
+        _ => e,
+    });
     let info = match info {
         Ok(info) => info,
         Err(e) => {
