@@ -412,24 +412,37 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     }
     let (mut copy, missing) = git::check_worktree_copy(&workspace, &copy_paths)?;
     // `.worktreeinclude` matches are checked one by one: one that fails is
-    // skipped, it does not refuse the job.
+    // skipped, it does not refuse the job. git runs here, so off the async
+    // workers.
     let mut include_warnings = Vec::new();
     if config.worktree_include() {
-        let (matches, warnings) = git::worktree_include(&workspace)?;
-        include_warnings.extend(warnings);
-        for p in matches.into_iter().filter(|p| !copy_paths.contains(p)) {
-            match git::check_worktree_copy(&workspace, std::slice::from_ref(&p)) {
-                Ok((found, _)) => {
-                    for f in found {
-                        if !copy.contains(&f) {
-                            copy.push(f);
-                        }
-                    }
+        let ws = workspace.clone();
+        let asked_paths = copy_paths.clone();
+        let (found, warnings) = tokio::task::spawn_blocking(move || {
+            let (matches, mut warnings) = git::worktree_include(&ws)?;
+            let matches: Vec<String> = matches
+                .into_iter()
+                .filter(|p| !asked_paths.contains(p))
+                .collect();
+            let mut found = Vec::new();
+            for (p, checked) in git::check_worktree_copy_each(&ws, &matches)? {
+                match checked {
+                    Ok(Some(path)) => found.push(path),
+                    Ok(None) => {}
+                    Err(e) => warnings.push(format!(
+                        ".worktreeinclude match `{p}` was not copied: {}",
+                        e.message
+                    )),
                 }
-                Err(e) => include_warnings.push(format!(
-                    ".worktreeinclude match `{p}` was not copied: {}",
-                    e.message
-                )),
+            }
+            Ok::<_, ErrorInfo>((found, warnings))
+        })
+        .await
+        .map_err(|e| ErrorInfo::new(ErrorCode::Internal, format!("worktree_include: {e}")))??;
+        include_warnings = warnings;
+        for f in found {
+            if !copy.contains(&f) {
+                copy.push(f);
             }
         }
     }

@@ -2723,14 +2723,21 @@ async fn cleanup_prunes_a_branch_after_its_linked_worktree_is_removed() {
 async fn delegate_copies_what_worktreeinclude_lists() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
-    std::fs::write(work.join(".gitignore"), ".env\nnode_modules/\n*.log\n").unwrap();
+    std::fs::write(
+        work.join(".gitignore"),
+        ".env\nnode_modules/\n*.log\ncache\\[1\\].dat\n",
+    )
+    .unwrap();
     git(&work, &["add", ".gitignore"]);
     git(&work, &["commit", "-q", "-m", "ignore"]);
     std::fs::write(
         work.join(".worktreeinclude"),
-        ".env\nnode_modules/\nsub/*.log\nloose.txt\n",
+        ".env\nnode_modules/\nsub/*.log\nloose.txt\ncache\\[1\\].dat\n",
     )
     .unwrap();
+    // A copied name is a path, not a pattern: it must not hide the
+    // `cache1.dat` the run makes.
+    std::fs::write(work.join("cache[1].dat"), "copied\n").unwrap();
     std::fs::write(work.join(".env"), "TOKEN=fake\n").unwrap();
     std::fs::create_dir_all(work.join("node_modules/pkg")).unwrap();
     std::fs::write(work.join("node_modules/pkg/index.js"), "x\n").unwrap();
@@ -2740,7 +2747,7 @@ async fn delegate_copies_what_worktreeinclude_lists() {
     // Listed but not ignored by git: skipped with a warning.
     std::fs::write(work.join("loose.txt"), "loose\n").unwrap();
     let codex = format!(
-        "#version codex-cli 0.177.4\n#copy .env=seen-env.txt\n#copy node_modules/pkg/index.js=seen-pkg.txt\n#copy sub/run.log=seen-log.txt\n{CODEX_FIXTURE}"
+        "#version codex-cli 0.177.4\n#copy .env=seen-env.txt\n#copy node_modules/pkg/index.js=seen-pkg.txt\n#copy sub/run.log=seen-log.txt\n#write cache1.dat=made by the run\n{CODEX_FIXTURE}"
     );
     let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
     let (envelope, is_error, _) = server
@@ -2752,6 +2759,7 @@ async fn delegate_copies_what_worktreeinclude_lists() {
         ("seen-env.txt", "TOKEN=fake\n"),
         ("seen-pkg.txt", "x\n"),
         ("seen-log.txt", "log\n"),
+        ("cache1.dat", "made by the run\n"),
     ] {
         assert_eq!(git(&work, &["show", &format!("{branch}:{file}")]), want);
     }
