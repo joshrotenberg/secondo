@@ -697,7 +697,9 @@ impl Supervisor {
         };
         let id = text.lines().next().unwrap_or_default();
         match self.db.get(id.trim()) {
-            Ok(Some(record)) => !record.info.state.is_terminal(),
+            // A failed orphan's backend may still be stopping, and writing
+            // there, for a while after its job was marked failed (#344).
+            Ok(Some(record)) => !record.info.state.is_terminal() || self.backend_running(id.trim()),
             Ok(None) => std::fs::metadata(&claim)
                 .and_then(|m| m.modified())
                 .ok()

@@ -97,7 +97,9 @@ the whole tree. That includes a server killed with SIGKILL: on Unix a small
 to it closes, and on Windows the Job Object closes with the server. Both
 the guard and the next server's orphan sweep send SIGTERM first and SIGKILL
 only to a group still there 5 s later, so a backend can stop the commands it
-started in their own process groups.
+started in their own process groups. The sweep first waits 5 s, so it does
+not cut short a guard already stopping the group, and a continuation cannot
+take a failed job's worktree while its backend is still running.
 
 At most `max_jobs` jobs (default 4) run at once across every secondo
 server that shares the state directory. A paid call beyond that fails with
