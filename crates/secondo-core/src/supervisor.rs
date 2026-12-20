@@ -191,13 +191,6 @@ fn lock_claim(worktree: &Path) -> Result<std::fs::File, String> {
     Ok(lock)
 }
 
-/// Run `f` holding the claim lock for `worktree`, or without it if the
-/// lock cannot be taken.
-fn with_claim_lock<T>(worktree: &Path, f: impl FnOnce() -> T) -> T {
-    let _lock = lock_claim(worktree);
-    f()
-}
-
 /// In `claim-locks/` beside the worktrees directory, so nothing that
 /// lists worktrees sees it.
 fn claim_lock_file(worktree: &Path) -> PathBuf {
@@ -572,27 +565,29 @@ impl Supervisor {
     /// fresh, for a claimant that is not recorded yet and is still working.
     /// False when the claim is no longer its own: another job took it over
     /// after it expired, and the caller must stop (#318).
+    ///
+    /// No claim lock: this runs while a job slot is being admitted, inside
+    /// the database's write transaction, and a claimant holding the lock
+    /// may be waiting on the database. A failed touch counts as lost.
     pub fn refresh_claim(path: &Path, job_id: &str) -> bool {
-        with_claim_lock(path, || {
-            if !Self::holds_claim(path, job_id) {
-                return false;
-            }
-            if let Ok(f) = std::fs::File::options().append(true).open(claim_file(path)) {
-                let _ = f.set_modified(std::time::SystemTime::now());
-            }
-            true
-        })
+        Self::holds_claim(path, job_id)
+            && std::fs::File::options()
+                .append(true)
+                .open(claim_file(path))
+                .and_then(|f| f.set_modified(std::time::SystemTime::now()))
+                .is_ok()
     }
 
     /// Release `job_id`'s claim made by [`Supervisor::claim_worktree`]. A
     /// claim another job holds now is left alone, so a release that comes
     /// late or twice cannot drop it (#318).
     pub fn release_worktree(path: &Path, job_id: &str) {
-        with_claim_lock(path, || {
-            if Self::holds_claim(path, job_id) {
-                let _ = std::fs::remove_file(claim_file(path));
-            }
-        });
+        // Without the lock, leave the claim: it expires on its own.
+        if let Ok(_lock) = lock_claim(path)
+            && Self::holds_claim(path, job_id)
+        {
+            let _ = std::fs::remove_file(claim_file(path));
+        }
     }
 
     /// Whether a job's recorded backend process still runs: the same PID
