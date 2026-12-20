@@ -2048,11 +2048,16 @@ pub fn check_worktree_copy_each(
 /// regular files, directories and (on Unix) symlinks are copied.
 /// `std::fs::copy` clones where the filesystem supports it. Returns the
 /// paths copied and warnings.
+///
+/// Each source is checked again to resolve inside `workspace`, the
+/// directory the call's check used.
 pub fn copy_ignored(
     start: &DelegateStart,
+    workspace: &Path,
     paths: &[PathBuf],
     from_include: &[PathBuf],
 ) -> (Vec<PathBuf>, Vec<String>) {
+    let repo_real = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let wt = &start.worktree;
     let (git_dir, work_tree) = (
         start.git_dir.to_string_lossy().into_owned(),
@@ -2128,6 +2133,13 @@ pub fn copy_ignored(
             });
             continue;
         }
+        // Checked again before anything is made for it: the workspace may have
+        // changed since the call's check, and a source or one of its
+        // parents swapped for a link must not read from outside (#300).
+        if let Err(why) = still_inside(&repo_real, &src) {
+            warnings.push(format!("{source} `{shown}` was not copied: {why}"));
+            continue;
+        }
         let dst = wt.join(rel);
         if let Err(why) = safe_destination(wt, rel) {
             warnings.push(format!("{source} `{shown}` was not copied: {why}"));
@@ -2164,6 +2176,22 @@ pub fn copy_ignored(
         ));
     }
     (copied, warnings)
+}
+
+/// Where `src` resolves now must be inside the workspace at `repo_real`
+/// (canonical), and not in a `.git` directory.
+fn still_inside(repo_real: &Path, src: &Path) -> Result<(), String> {
+    let real = std::fs::canonicalize(src).map_err(|e| e.to_string())?;
+    let rel = real
+        .strip_prefix(repo_real)
+        .map_err(|_| "it now resolves outside the workspace".to_string())?;
+    if rel
+        .components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+    {
+        return Err("it now resolves into a .git directory".to_string());
+    }
+    Ok(())
 }
 
 /// The destination must not exist, and every existing directory on the way
@@ -2566,6 +2594,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), wt.join("linked")).unwrap();
         let (copied, warnings) = copy_ignored(
             &start,
+            repo.path(),
             &[PathBuf::from("cache"), PathBuf::from("linked")],
             &[],
         );
@@ -3327,7 +3356,7 @@ mod tests {
         std::fs::write(repo.path().join(".env"), "SECRET=1\n").unwrap();
         let (_s, job, wt) = scratch();
         let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
-        let (copied, _) = copy_ignored(&start, &[PathBuf::from(".env")], &[]);
+        let (copied, _) = copy_ignored(&start, repo.path(), &[PathBuf::from(".env")], &[]);
         assert_eq!(copied, vec![PathBuf::from(".env")]);
         let start = DelegateStart { copied, ..start };
         // A backend that can commit adds the copy with its change.
@@ -3375,7 +3404,7 @@ mod tests {
         std::fs::write(repo.path().join(".env"), "SECRET=1\n").unwrap();
         let (_s, job, wt) = scratch();
         let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
-        let (copied, _) = copy_ignored(&start, &[PathBuf::from(".env")], &[]);
+        let (copied, _) = copy_ignored(&start, repo.path(), &[PathBuf::from(".env")], &[]);
         let start = DelegateStart { copied, ..start };
         // The backend commits the copy on a side branch, then leaves a
         // merge of it pending with another change staged.
@@ -3419,6 +3448,33 @@ mod tests {
         remove_worktree(repo.path(), &wt);
     }
 
+    /// A source swapped for a link outside the repository after the
+    /// call's check is not copied (#300).
+    #[cfg(unix)]
+    #[test]
+    fn a_source_swapped_for_an_outside_link_is_not_copied() {
+        let repo = repo();
+        std::fs::write(repo.path().join(".gitignore"), "cache\n").unwrap();
+        run(repo.path(), &["add", ".gitignore"]);
+        run(repo.path(), &["commit", "-q", "-m", "ignore"]);
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("id_rsa"), "private\n").unwrap();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        // Checked as a directory inside; now a link to outside.
+        std::os::unix::fs::symlink(outside.path(), repo.path().join("cache")).unwrap();
+        let (copied, warnings) = copy_ignored(&start, repo.path(), &[PathBuf::from("cache")], &[]);
+        assert!(copied.is_empty(), "{copied:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("resolves outside the workspace")),
+            "{warnings:?}"
+        );
+        assert!(!wt.join("cache").exists());
+        remove_worktree(repo.path(), &wt);
+    }
+
     #[test]
     fn a_copy_moved_or_renamed_in_case_stays_out_of_the_result() {
         let repo = repo();
@@ -3437,6 +3493,7 @@ mod tests {
         let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
         let (copied, _) = copy_ignored(
             &start,
+            repo.path(),
             &[PathBuf::from(".env"), PathBuf::from("cache")],
             &[],
         );
