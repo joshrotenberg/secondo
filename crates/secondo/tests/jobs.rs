@@ -3682,7 +3682,9 @@ async fn delegate_continues_an_earlier_delegate_on_its_branch() {
     assert!(
         stdin.contains(&format!(
             "your working directory is {}",
-            dir.path()
+            // Resolved, as the backend reports it (#345).
+            std::fs::canonicalize(dir.path())
+                .unwrap()
                 .join("state")
                 .join("worktrees")
                 .join(&first_id)

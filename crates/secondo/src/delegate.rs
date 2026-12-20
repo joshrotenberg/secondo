@@ -283,6 +283,10 @@ fn continue_prompt(
             list.join(", ")
         ));
     }
+    // Named as resolved, as the backend reports its working directory:
+    // Claude Code's edit permission covers only that spelling, so a path
+    // through a symlink (/tmp on macOS) would be refused (#345).
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let mut p = format!(
         "This continues your earlier work on this task. You are in a fresh temporary git \
          worktree; your working directory is {}, the same path as before, and it holds your \
@@ -1159,6 +1163,26 @@ fn take_steps(start: &DelegateStart, branch: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(unix)]
+    #[test]
+    fn a_continuation_prompt_names_the_worktree_as_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let prompt = continue_prompt(&link, "t", None, &[]);
+        let resolved = std::fs::canonicalize(&real).unwrap();
+        assert!(
+            prompt.contains(&format!(
+                "your working directory is {},",
+                resolved.display()
+            )),
+            "{prompt}"
+        );
+    }
+
     use super::*;
 
     /// The apply step brings in files outside the directory it runs in.
