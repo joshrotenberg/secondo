@@ -20,7 +20,7 @@ use crate::config::{Config, Verb};
 use crate::serve::{
     App, DEFAULT_TIMEOUT_SECONDS, SandboxMode, Unknown, check_extra_args, check_sandbox,
     choose_backend, progress_reporter, refuse_inside_job, refuse_unknown, refuse_unknown_names,
-    resolve_workspace, unknown_names, wait_duration,
+    resolve_workspace, slot_wait, unknown_names, wait_duration,
 };
 
 /// Arguments of `secondo_review`.
@@ -81,6 +81,11 @@ pub struct Common {
     /// default 120).
     #[serde(default)]
     pub wait_seconds: Option<u64>,
+    /// When `max_jobs` jobs are already running (on any server), wait up
+    /// to this long for one to end before failing with `concurrency_limit`
+    /// (0 to 600, default 0).
+    #[serde(default)]
+    pub wait_for_slot_seconds: Option<u64>,
     /// Hard limit on the whole job (default 1800).
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
@@ -380,19 +385,24 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
             .unwrap_or(DEFAULT_TIMEOUT_SECONDS)
             .max(1),
     );
-    let info = sup.start(JobRequest {
-        id: Some(slot.id.clone()),
-        kind: kind.to_string(),
-        backend: backend.program().to_string(),
-        workspace,
-        resolved: job.resolved,
-        spec: job.spec,
-        timeout,
-        parser: job.parser,
-        on_finish,
-        host_session: crate::serve::host_session(ctx),
-        after_run: None,
-    });
+    let info = sup
+        .start_waiting(
+            JobRequest {
+                id: Some(slot.id.clone()),
+                kind: kind.to_string(),
+                backend: backend.program().to_string(),
+                workspace,
+                resolved: job.resolved,
+                spec: job.spec,
+                timeout,
+                parser: job.parser,
+                on_finish,
+                host_session: crate::serve::host_session(ctx),
+                after_run: None,
+            },
+            slot_wait(common.wait_for_slot_seconds),
+        )
+        .await;
     let info = match info {
         Ok(info) => info,
         Err(e) => {

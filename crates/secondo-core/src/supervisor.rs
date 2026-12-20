@@ -85,6 +85,16 @@ pub type OnFinish = Box<dyn FnOnce() + Send + 'static>;
 /// delegate's commit and diff. Runs before [`OnFinish`].
 pub type AfterRun = Box<dyn FnOnce(&mut Envelope) + Send + 'static>;
 
+/// How often a call waiting for a job slot checks for one.
+const SLOT_POLL: Duration = Duration::from_millis(500);
+
+/// Why [`Supervisor`] did not start a job.
+enum Refused {
+    /// `max_jobs` jobs are running; the request, handed back.
+    Full(Box<JobRequest>, Option<OnFinish>),
+    Error(ErrorInfo),
+}
+
 /// A job to start.
 pub struct JobRequest {
     /// The job ID, from [`Supervisor::new_job_id`] when the caller needs the
@@ -575,14 +585,55 @@ impl Supervisor {
     /// already running across every server.
     pub fn start(self: &Arc<Self>, mut req: JobRequest) -> Result<JobInfo, ErrorInfo> {
         let on_finish = req.on_finish.take();
-        self.start_inner(req, on_finish)
+        match self.start_inner(req, on_finish, false) {
+            Ok(info) => Ok(info),
+            Err(Refused::Error(e)) => Err(e),
+            // Handed back only when asked to keep it.
+            Err(Refused::Full(..)) => Err(ErrorInfo::new(ErrorCode::Internal, "no job slot")),
+        }
     }
 
+    /// [`Supervisor::start`], but when `max_jobs` jobs are running, wait up
+    /// to `wait` for one to end (on any server) before failing.
+    pub async fn start_waiting(
+        self: &Arc<Self>,
+        mut req: JobRequest,
+        wait: Duration,
+    ) -> Result<JobInfo, ErrorInfo> {
+        let deadline = Instant::now() + wait;
+        let mut on_finish = req.on_finish.take();
+        loop {
+            let now = Instant::now();
+            let keep = now < deadline;
+            match self.start_inner(req, on_finish, keep) {
+                Ok(info) => return Ok(info),
+                Err(Refused::Full(r, f)) => {
+                    (req, on_finish) = (*r, f);
+                    tokio::time::sleep(SLOT_POLL.min(deadline.saturating_duration_since(now)))
+                        .await;
+                }
+                Err(Refused::Error(mut e)) => {
+                    if e.code == ErrorCode::ConcurrencyLimit && !wait.is_zero() {
+                        e.message = format!(
+                            "{} jobs were still running after waiting {} s for one to end",
+                            self.max_jobs(),
+                            wait.as_secs()
+                        );
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// With `keep_when_full`, a full `max_jobs` hands the request back
+    /// instead of failing, so the caller can try again.
     fn start_inner(
         self: &Arc<Self>,
         mut req: JobRequest,
         mut on_finish: Option<OnFinish>,
-    ) -> Result<JobInfo, ErrorInfo> {
+        keep_when_full: bool,
+    ) -> Result<JobInfo, Refused> {
         let cleanup = |on_finish: &mut Option<OnFinish>| {
             if let Some(f) = on_finish.take() {
                 f();
@@ -609,19 +660,27 @@ impl Supervisor {
             Ok(inserted) => inserted,
             Err(e) => {
                 cleanup(&mut on_finish);
-                return Err(e);
+                return Err(Refused::Error(e));
             }
         };
         if !inserted {
+            if keep_when_full {
+                return Err(Refused::Full(Box::new(req), on_finish));
+            }
             cleanup(&mut on_finish);
-            return Err(ErrorInfo::new(
-                ErrorCode::ConcurrencyLimit,
-                match self.max_jobs() {
-                    1 => "1 job is already running, the most allowed at once".to_string(),
-                    n => format!("{n} jobs are already running, the most allowed at once"),
-                },
-            )
-            .next_step(NextStep::tool("secondo_job_status", serde_json::json!({}))));
+            let running = match self.max_jobs() {
+                1 => "1 job is already running, the most allowed at once".to_string(),
+                n => format!("{n} jobs are already running, the most allowed at once"),
+            };
+            return Err(Refused::Error(
+                ErrorInfo::new(
+                    ErrorCode::ConcurrencyLimit,
+                    format!(
+                        "{running}; call again with wait_for_slot_seconds to wait for one to end"
+                    ),
+                )
+                .next_step(NextStep::tool("secondo_job_status", serde_json::json!({}))),
+            ));
         }
 
         let job_dir = self.jobs_dir.join(&id);
@@ -640,9 +699,9 @@ impl Supervisor {
             );
             let _ = self.db.finish(&envelope, now_ms());
             cleanup(&mut on_finish);
-            return Err(envelope.error.unwrap_or_else(|| {
+            return Err(Refused::Error(envelope.error.unwrap_or_else(|| {
                 ErrorInfo::new(ErrorCode::Internal, "could not create the job directory")
-            }));
+            })));
         }
 
         let cancel = Arc::new(Notify::new());

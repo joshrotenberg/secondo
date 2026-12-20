@@ -508,6 +508,64 @@ async fn concurrency_limit_refuses_extra_jobs() {
     server.close().await;
 }
 
+#[tokio::test]
+async fn a_call_can_wait_for_a_free_job_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let limit = [("SECONDO_MAX_JOBS", "1")];
+    let mut busy = Server::start(dir.path(), "#hang\n", &codex_script(), &limit).await;
+    let (first, _, _) = busy
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "wait_seconds": 0}),
+        )
+        .await;
+    assert_eq!(first["job"]["state"], "running");
+    let first_id = first["job"]["id"].as_str().unwrap().to_string();
+
+    // Another server sharing the state directory.
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let env = [
+        ("SECONDO_MAX_JOBS", "1"),
+        ("SECONDO_STATE_DIR", state.to_str().unwrap()),
+    ];
+    let mut waiting = Server::start(&other, &claude_script(), &codex_script(), &env).await;
+
+    // A short wait still fails, and says it waited.
+    let (refused, is_error, _) = waiting
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "codex", "wait_for_slot_seconds": 1}),
+        )
+        .await;
+    assert!(is_error, "{refused}");
+    assert_eq!(refused["error"]["code"], "concurrency_limit");
+    assert!(
+        refused["error"]["message"]
+            .to_string()
+            .contains("after waiting 1 s"),
+        "{refused}"
+    );
+
+    // A longer wait starts once the running job ends.
+    let ask = waiting.call(
+        "secondo_ask",
+        json!({"question": "q", "backend": "codex", "wait_for_slot_seconds": 30}),
+    );
+    let cancel = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        busy.call("secondo_job_cancel", json!({"job_id": first_id}))
+            .await
+    };
+    let ((answer, is_error, _), (cancelled, _, _)) = tokio::join!(ask, cancel);
+    assert_eq!(cancelled["job"]["state"], "cancelled", "{cancelled}");
+    assert!(!is_error, "{answer}");
+    assert_eq!(answer["job"]["state"], "completed", "{answer}");
+    waiting.close().await;
+    busy.close().await;
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .args(args)
