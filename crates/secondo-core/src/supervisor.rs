@@ -1315,6 +1315,11 @@ impl Supervisor {
             tree.kill(KILL_GRACE).await;
         }
         tree.reap();
+        // Waited on: the PID may now go to another process, which cleanup
+        // would take for this backend still running (#397).
+        if matches!(tree.child.try_wait(), Ok(Some(_))) {
+            let _ = self.db.clear_pid(&info.id);
+        }
         if let Some(file) = log.as_mut() {
             let _ = file.flush().await;
         }
