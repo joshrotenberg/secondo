@@ -29,6 +29,8 @@ experimental: its arguments and result may change in a 0.1.x release.
 This README covers setup and a first call. The full reference is in
 [docs/](docs/README.md).
 
+![secondo_review called from mcp-repl on an uncommitted change to pager.py, returning a block verdict with findings by severity, file and line](https://raw.githubusercontent.com/joshrotenberg/secondo/main/docs/media/review.gif)
+
 ## Install
 
 ```bash
@@ -107,6 +109,8 @@ Codex), or the host's own if the other is not installed. See
 
 A call waits up to `wait_seconds` (default 120). A job still running then is
 returned by ID and collected later with `secondo_job_result`.
+
+![secondo_challenge arguing against a plan to cache page() results by page number, returning a verdict, two findings and the assumptions it tested](https://raw.githubusercontent.com/joshrotenberg/secondo/main/docs/media/challenge.png)
 
 ### Without a plugin
 
