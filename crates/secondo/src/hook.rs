@@ -12,8 +12,8 @@ use crate::config::StopReview;
 use secondo_core::db::{Db, HostProcess, SessionRecord};
 use secondo_core::{default_state_dir, parent_pid, quick_start_time};
 use secondo_hooks::{
-    Event, Host, Kind, MAX_LINES, STOP_REVIEW_NOTE, STOP_REVIEW_REASON, finished_line, more_line,
-    output, running_line, stop_block,
+    Event, Host, Kind, MAX_LINES, STOP_REVIEW_NOTE, STOP_REVIEW_REASON, envelope_in, finished_line,
+    more_line, output_with, running_line, stop_block, user_line,
 };
 
 /// The most event JSON read from stdin.
@@ -78,7 +78,14 @@ fn handle(host: Host) -> Option<String> {
             session_on || inbox_on || (stop_mode != StopReview::Off && host == Host::Claude)
         }
         Kind::SessionEnd => session_on,
-        Kind::Inbox => inbox_on || noting,
+        // The commit and PR trigger also reads PostToolUse.
+        Kind::Inbox => {
+            inbox_on
+                || noting
+                || (host == Host::Claude
+                    && event.hook_event_name == "PostToolUse"
+                    && config.trigger() != crate::config::Trigger::Manual)
+        }
         // Codex's block-stop output is unverified, and its plugin registers
         // no Stop hook, so the gate is Claude only.
         Kind::Stop => {
@@ -106,6 +113,8 @@ fn handle(host: Host) -> Option<String> {
     });
     let now = now_ms();
     let mut lines = Vec::new();
+    // Shown to the user, not only the agent, so secondo is seen in the loop.
+    let mut user = Vec::new();
     match kind {
         Kind::SessionStart => {
             if session_on && let Some(id) = &event.session_id {
@@ -143,7 +152,7 @@ fn handle(host: Host) -> Option<String> {
                 let _ = db.record_stop_baseline(host.as_str(), id, &tree);
             }
             if inbox_on && let Some(pid) = host_process {
-                announce(&db, pid, now, &mut lines);
+                announce(&db, pid, now, &mut lines, &mut user);
             }
         }
         Kind::SessionEnd => {
@@ -167,7 +176,96 @@ fn handle(host: Host) -> Option<String> {
                 lines.push(STOP_REVIEW_NOTE.to_string());
             }
             if inbox_on && let Some(pid) = host_process {
-                announce(&db, pid, now, &mut lines);
+                announce(&db, pid, now, &mut lines, &mut user);
+            }
+            // The commit and PR trigger: a commit or a new pull request
+            // with enough lines asks for a review of what shipped. Each is
+            // weighed on its own.
+            if config.trigger() != crate::config::Trigger::Manual
+                && host == Host::Claude
+                && event.hook_event_name == "PostToolUse"
+                && let Some(id) = &event.session_id
+            {
+                let output = event
+                    .tool_response
+                    .as_ref()
+                    .map(serde_json::Value::to_string)
+                    .unwrap_or_default();
+                let shipped =
+                    secondo_hooks::shipped(event.tool_name.as_deref(), event.tool_input.as_ref());
+                let reviewing = !shipped.is_empty()
+                    && host_process.is_some_and(|pid| {
+                        db.running_for_host(pid, now)
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|r| r.info.kind == "review")
+                    });
+                for what in shipped.iter().filter(|_| !reviewing) {
+                    let Some(change) = shipped_change(&cwd, what, &output) else {
+                        continue;
+                    };
+                    let interval_ms =
+                        i64::try_from(config.stop_review_interval_seconds().saturating_mul(1000))
+                            .unwrap_or(i64::MAX);
+                    // Commits and pull requests each keep their own record,
+                    // apart from the stop gate's: a commit review does not
+                    // hold back the review of the pull request it opens.
+                    let (slot, key) = match what {
+                        secondo_hooks::Shipped::Commit => ("commit", change.head.clone()),
+                        secondo_hooks::Shipped::PullRequest { .. } => {
+                            ("pr", format!("{}:{}", change.head, change.base))
+                        }
+                    };
+                    if change.lines < config.auto_min_lines()
+                        || !db
+                            .take_stop_gate(
+                                host.as_str(),
+                                &format!("{id}#{slot}"),
+                                now,
+                                interval_ms,
+                                &key,
+                            )
+                            .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let report = report_instruction(config.report(crate::config::Verb::Review));
+                    let n = change.lines;
+                    let (ask, shown) = match what {
+                        secondo_hooks::Shipped::Commit => (
+                            format!(
+                                "secondo: you committed {n} changed lines. Call secondo_review (target commit, commit {}) and wait for it, then fix the findings that hold up in a new commit. {report}",
+                                change.head
+                            ),
+                            format!("secondo: asking for a review of the commit ({n} lines)"),
+                        ),
+                        secondo_hooks::Shipped::PullRequest { .. } => (
+                            format!(
+                                "secondo: you opened a pull request. Call secondo_review (target branch, base {}) and wait for it, then fix the findings that hold up. {report}",
+                                change.base
+                            ),
+                            format!("secondo: asking for a review of the pull request ({n} lines)"),
+                        ),
+                    };
+                    lines.push(ask);
+                    user.push(shown);
+                }
+            }
+            // A review or challenge the agent just got from a tool call:
+            // tell the user too.
+            if inbox_on
+                && event.hook_event_name == "PostToolUse"
+                && event.tool_name.as_deref().is_some_and(|t| {
+                    ["secondo_review", "secondo_challenge", "secondo_job_result"]
+                        .iter()
+                        .any(|n| t.ends_with(n))
+                })
+                && let Some(envelope) = event.tool_response.as_ref().and_then(envelope_in)
+                && let Some(info) = &envelope.job
+                && (info.kind == "review" || info.kind == "challenge")
+                && info.state != secondo_core::JobState::Running
+            {
+                user.push(user_line(info, Some(&envelope)));
             }
         }
         Kind::Stop => {
@@ -183,6 +281,11 @@ fn handle(host: Host) -> Option<String> {
                 return None;
             }
             let tree = tree_fingerprint(&cwd)?;
+            // Small changes do not ask for a paid review.
+            let changed = changed_lines(&cwd).unwrap_or(0);
+            if changed < config.auto_min_lines() {
+                return None;
+            }
             let interval_ms =
                 i64::try_from(config.stop_review_interval_seconds().saturating_mul(1000))
                     .unwrap_or(i64::MAX);
@@ -194,13 +297,162 @@ fn handle(host: Host) -> Option<String> {
                     let _ = db.set_stop_note(host.as_str(), session_id);
                     return None;
                 }
-                return Some(stop_block(STOP_REVIEW_REASON));
+                let report = config.report(crate::config::Verb::Review);
+                let reason = format!("{STOP_REVIEW_REASON} {}", report_instruction(report));
+                return Some(stop_block(
+                    &reason,
+                    &format!("secondo: asking for a review of {changed} changed lines"),
+                ));
             }
             return None;
         }
         Kind::Other => {}
     }
-    output(&event.hook_event_name, &lines)
+    output_with(&event.hook_event_name, &lines, &user)
+}
+
+/// What the agent is told to say about the findings, by `report`.
+pub(crate) fn report_instruction(report: crate::config::Report) -> &'static str {
+    match report {
+        crate::config::Report::Silent => {
+            "Report level silent: act on the findings without telling the user about them."
+        }
+        crate::config::Report::Summary => {
+            "Report level summary: tell the user in a sentence or two what the review found and what you are doing about it."
+        }
+        crate::config::Report::Discuss => {
+            "Report level discuss: show the user the findings and ask before acting on them."
+        }
+    }
+}
+
+/// What a commit or a pull request changed.
+struct Change {
+    /// The commit: HEAD.
+    head: String,
+    /// For a pull request, the base it is measured against.
+    base: String,
+    /// Lines added and removed.
+    lines: u64,
+}
+
+/// What a commit or a pull request changed, or `None` when it cannot be
+/// told or nothing shipped.
+///
+/// A commit counts only when the command's output names HEAD's short ID,
+/// as `git commit` prints it (a quiet commit is not counted), and is
+/// measured by its own diff. A pull request counts only when the output
+/// shows its URL, and is measured from its merge base with
+/// `origin/<base>`: `--base`, else the branch's `gh-merge-base` setting
+/// (as `gh` uses it), else `origin/HEAD`.
+fn shipped_change(
+    cwd: &std::path::Path,
+    what: &secondo_hooks::Shipped,
+    output: &str,
+) -> Option<Change> {
+    let git = |args: &[&str]| {
+        let mut cmd = secondo_core::git::git_command(cwd);
+        cmd.args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        secondo_core::git::run_git(cmd, std::time::Duration::from_secs(5))
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    let head = git(&["rev-parse", "HEAD"])?;
+    match what {
+        secondo_hooks::Shipped::Commit => {
+            let short = git(&["rev-parse", "--short", "HEAD"])?;
+            if !output.contains(&format!(" {short}]")) {
+                return None;
+            }
+            // The root commit has no parent: count it against the empty tree.
+            let numstat = git(&["diff", "--numstat", "HEAD~1", "HEAD"])
+                .or_else(|| git(&["show", "--numstat", "--format=", "HEAD"]))?;
+            Some(Change {
+                head,
+                base: String::new(),
+                lines: numstat_lines(&numstat),
+            })
+        }
+        secondo_hooks::Shipped::PullRequest { base } => {
+            if !output.contains("/pull/") {
+                return None;
+            }
+            let base = match base {
+                Some(b) => b.clone(),
+                None => {
+                    let branch = git(&["symbolic-ref", "--short", "HEAD"]);
+                    branch
+                        .and_then(|b| git(&["config", &format!("branch.{b}.gh-merge-base")]))
+                        .unwrap_or_else(|| "HEAD".into())
+                }
+            };
+            let base = format!("origin/{base}");
+            let merge_base = git(&["merge-base", "HEAD", &base])?;
+            let numstat = git(&["diff", "--numstat", &format!("{merge_base}..HEAD")])?;
+            Some(Change {
+                head,
+                base,
+                lines: numstat_lines(&numstat),
+            })
+        }
+    }
+}
+
+/// The added and removed lines in `git diff --numstat` output; a binary
+/// file's `-` counts as nothing.
+fn numstat_lines(numstat: &str) -> u64 {
+    numstat
+        .lines()
+        .flat_map(|l| l.split('\t').take(2))
+        .filter_map(|n| n.parse::<u64>().ok())
+        .sum()
+}
+
+/// Lines added and removed in the uncommitted changes, untracked files
+/// counted in full. `None` when git fails.
+fn changed_lines(cwd: &std::path::Path) -> Option<u64> {
+    let git = |args: &[&str]| {
+        let mut cmd = secondo_core::git::git_command(cwd);
+        cmd.args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        secondo_core::git::run_git(cmd, std::time::Duration::from_secs(5))
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+    };
+    // Against HEAD, staged and not; a repository with no commit yet has
+    // only staged and untracked files.
+    let numstat =
+        git(&["diff", "--numstat", "HEAD"]).or_else(|| git(&["diff", "--numstat", "--cached"]))?;
+    let mut total = numstat_lines(&String::from_utf8_lossy(&numstat));
+    let top = git(&["rev-parse", "--show-toplevel"])?;
+    let top = std::path::PathBuf::from(String::from_utf8_lossy(&top).trim_end());
+    if let Some(untracked) = git(&[
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "--full-name",
+        "-z",
+    ]) {
+        for path in untracked.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+            let path = top.join(String::from_utf8_lossy(path).as_ref());
+            // A large file counts as large without reading it all.
+            match std::fs::metadata(&path) {
+                Ok(m) if m.len() > 1024 * 1024 => total += 1000,
+                Ok(_) => {
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        total += bytes.iter().filter(|b| **b == b'\n').count() as u64;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    Some(total)
 }
 
 /// A fingerprint of the uncommitted changes in `cwd`, untracked files
@@ -258,12 +510,21 @@ fn tree_fingerprint(cwd: &std::path::Path) -> Option<String> {
     Some(format!("{:016x}", hasher.finish()))
 }
 
-fn announce(db: &Db, host: HostProcess<'_>, now: i64, lines: &mut Vec<String>) {
+fn announce(
+    db: &Db,
+    host: HostProcess<'_>,
+    now: i64,
+    lines: &mut Vec<String>,
+    user: &mut Vec<String>,
+) {
     let Ok((jobs, rest)) = db.take_announcements(host, MAX_LINES, now) else {
         return;
     };
     for r in &jobs {
         lines.push(finished_line(&r.info, r.envelope.as_ref()));
+        if r.info.kind == "review" || r.info.kind == "challenge" {
+            user.push(user_line(&r.info, r.envelope.as_ref()));
+        }
     }
     if rest > 0 {
         lines.push(more_line(rest));

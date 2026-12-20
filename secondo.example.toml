@@ -86,6 +86,18 @@ allow_full_access = false
 # timeout_seconds = 1800
 # max_findings = 20    # review and challenge: keep at most this many findings; default no limit
 native = false         # review only: Codex's built-in reviewer (codex exec review)
+# User file only: when reviews start. "manual": only when you ask (a slash
+# command or a request). "auto": the hooks ask the agent for a review when a
+# turn ends with new changes, after a commit, and after `gh pr create`
+# (Claude Code). "both": the same as auto; you can still ask. Each automatic
+# review is a paid run. `[hooks] stop_review`, when set, wins for the stop.
+trigger = "manual"
+# User file only: the fewest changed lines an automatic review needs.
+auto_min_lines = 20
+# How much the agent tells you about the findings: "silent" (act on them
+# without comment; secondo's own line still shows), "summary" (a sentence or
+# two), or "discuss" (show them and ask before acting).
+report = "summary"
 # No model set means the CLI's own default, often its largest model. Reviews
 # read a lot of the repository, so a smaller model here cuts their cost; each
 # result shows the model in job.resolved.model and the tokens in usage.
@@ -100,6 +112,7 @@ native = false         # review only: Codex's built-in reviewer (codex exec revi
 # wait_seconds = 300
 # timeout_seconds = 1800
 # max_findings = 10
+report = "summary"     # as in [review]
 # [challenge.claude]
 # effort = "high"
 # [challenge.codex]
@@ -137,7 +150,8 @@ inbox = true
 # User file only: the stop review gate (Claude Code). When a turn ends with
 # uncommitted changes, true (or "block") blocks the stop once and asks for
 # secondo_review; "note" suggests a review on the next prompt instead; false
-# (or "off") turns it off. Each gate can start a paid review.
-stop_review = false
+# (or "off") turns it off. Each gate can start a paid review. Unset, it
+# follows `[review] trigger`: on for "auto" and "both".
+# stop_review = false
 # User file only: the least time between two gates in one session.
 stop_review_interval_seconds = 600

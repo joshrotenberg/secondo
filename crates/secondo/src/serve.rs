@@ -129,6 +129,33 @@ pub struct BackendsOutput {
     /// How a call that names no backend picks one, for the default
     /// workspace and this host.
     pub selection: Selection,
+    /// When reviews start and how much the agent reports about findings.
+    pub reviews: Reviews,
+}
+
+/// `[review] trigger`, `auto_min_lines` and `report`, and `[challenge]
+/// report`, for the default workspace.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Reviews {
+    /// `manual`, `auto` or `both`.
+    pub trigger: String,
+    /// The fewest changed lines an automatic review needs.
+    pub auto_min_lines: u64,
+    /// For a review: `silent`, `summary` or `discuss`.
+    pub report: String,
+    /// For a challenge: `silent`, `summary` or `discuss`.
+    pub challenge_report: String,
+}
+
+impl Reviews {
+    pub(crate) fn of(config: &crate::config::Config) -> Self {
+        Reviews {
+            trigger: config.trigger().name().into(),
+            auto_min_lines: config.auto_min_lines(),
+            report: config.report(Verb::Review).name().into(),
+            challenge_report: config.report(Verb::Challenge).name().into(),
+        }
+    }
 }
 
 /// The layers of backend selection: installed and signed in are in
@@ -453,6 +480,9 @@ pub fn router(app: Arc<App>) -> McpRouter {
                             report,
                         },
                         selection: selection(&app, host.as_deref()).await,
+                        reviews: Reviews::of(
+                            &app.config(&app.default_workspace).unwrap_or_default(),
+                        ),
                     };
                     CallToolResult::from_serialize(&output)
                 },

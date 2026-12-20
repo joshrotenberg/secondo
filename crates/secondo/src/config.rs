@@ -54,6 +54,14 @@ pub struct VerbDefaults {
     pub max_findings: Option<usize>,
     /// Review: use Codex's built-in reviewer.
     pub native: Option<bool>,
+    /// Review, user file only: `manual`, `auto` or `both`.
+    pub trigger: Option<Trigger>,
+    /// Review, user file only: the fewest changed lines an automatic
+    /// review needs.
+    pub auto_min_lines: Option<u64>,
+    /// Review and challenge: how much the agent tells the user about the
+    /// findings: `silent`, `summary` or `discuss`.
+    pub report: Option<Report>,
     /// Delegate, user file only: days to keep a finished job's
     /// `secondo/<job>` branch; 0 keeps branches.
     pub branch_ttl_days: Option<u64>,
@@ -77,6 +85,9 @@ impl VerbDefaults {
             timeout_seconds: self.timeout_seconds.or(base.timeout_seconds),
             max_findings: self.max_findings.or(base.max_findings),
             native: self.native.or(base.native),
+            trigger: self.trigger.or(base.trigger),
+            auto_min_lines: self.auto_min_lines.or(base.auto_min_lines),
+            report: self.report.or(base.report),
             branch_ttl_days: self.branch_ttl_days.or(base.branch_ttl_days),
             // Lists add up: a repository file adds paths, it does not
             // replace the user's.
@@ -135,6 +146,57 @@ pub enum StopReviewSetting {
     /// `"block"`, `"note"` or `"off"`.
     Mode(StopReview),
 }
+
+/// When reviews start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Trigger {
+    /// Only when the user asks: a slash command or a request.
+    #[default]
+    Manual,
+    /// Hooks ask for a review when a turn ends with enough new changes.
+    Auto,
+    /// Both: hooks ask, and the user can ask.
+    Both,
+}
+
+impl Trigger {
+    /// The setting's name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Trigger::Manual => "manual",
+            Trigger::Auto => "auto",
+            Trigger::Both => "both",
+        }
+    }
+}
+
+/// How much the agent tells the user about review findings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Report {
+    /// Act on findings without comment; only secondo's own line shows.
+    Silent,
+    /// Say briefly what the review found and what the agent does about it.
+    #[default]
+    Summary,
+    /// Ask the user before acting on findings.
+    Discuss,
+}
+
+impl Report {
+    /// The setting's name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Report::Silent => "silent",
+            Report::Summary => "summary",
+            Report::Discuss => "discuss",
+        }
+    }
+}
+
+/// Default `[review] auto_min_lines`.
+pub const DEFAULT_AUTO_MIN_LINES: u64 = 20;
 
 /// What the stop review gate does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -200,7 +262,7 @@ pub struct File {
 /// Keys a repository file may not set, as `table.key` for a table's keys.
 /// The stop gate is here because each gate asks for a paid review: a cloned
 /// repository must not turn it on.
-pub const USER_ONLY: [&str; 7] = [
+pub const USER_ONLY: [&str; 9] = [
     "max_jobs",
     "idle_timeout_seconds",
     "allow_extra_args",
@@ -208,6 +270,8 @@ pub const USER_ONLY: [&str; 7] = [
     "hooks.stop_review",
     "hooks.stop_review_interval_seconds",
     "delegate.branch_ttl_days",
+    "review.trigger",
+    "review.auto_min_lines",
 ];
 
 /// The longest `wait_seconds` a call may hold.
@@ -266,6 +330,9 @@ impl File {
             let Some(v) = v else { continue };
             let misplaced = [
                 ("native", v.native.is_some(), "[review]"),
+                ("trigger", v.trigger.is_some(), "[review]"),
+                ("auto_min_lines", v.auto_min_lines.is_some(), "[review]"),
+                ("report", v.report.is_some(), "[review] and [challenge]"),
                 (
                     "max_findings",
                     v.max_findings.is_some(),
@@ -281,7 +348,8 @@ impl File {
             ];
             for (key, set, applies) in misplaced {
                 let fits = match key {
-                    "native" => name == "review",
+                    "native" | "trigger" | "auto_min_lines" => name == "review",
+                    "report" => name == "review" || name == "challenge",
                     "max_findings" => name == "review" || name == "challenge",
                     _ => name == "delegate",
                 };
@@ -305,6 +373,10 @@ impl File {
             self.delegate
                 .as_ref()
                 .is_some_and(|d| d.branch_ttl_days.is_some()),
+            self.review.as_ref().is_some_and(|r| r.trigger.is_some()),
+            self.review
+                .as_ref()
+                .is_some_and(|r| r.auto_min_lines.is_some()),
         ];
         USER_ONLY
             .iter()
@@ -573,11 +645,33 @@ impl Config {
     }
 
     /// What the stop review gate does. Off unless a file turns it on.
+    /// The stop gate: `hooks.stop_review` when set, else `block` for
+    /// `[review] trigger = "auto"` or `"both"`.
     pub fn stop_review(&self) -> StopReview {
-        self.file
-            .hooks
-            .and_then(|h| h.stop_review)
-            .map_or(StopReview::Off, StopReview::from)
+        match self.file.hooks.and_then(|h| h.stop_review) {
+            Some(s) => StopReview::from(s),
+            None => match self.trigger() {
+                Trigger::Auto | Trigger::Both => StopReview::Block,
+                Trigger::Manual => StopReview::Off,
+            },
+        }
+    }
+
+    /// `[review] trigger`.
+    pub fn trigger(&self) -> Trigger {
+        self.verb(Verb::Review).trigger.unwrap_or_default()
+    }
+
+    /// The fewest changed lines an automatic review needs.
+    pub fn auto_min_lines(&self) -> u64 {
+        self.verb(Verb::Review)
+            .auto_min_lines
+            .unwrap_or(DEFAULT_AUTO_MIN_LINES)
+    }
+
+    /// How much the agent reports about a review or challenge.
+    pub fn report(&self, verb: Verb) -> Report {
+        self.verb(verb).report.unwrap_or_default()
     }
 
     /// The least time between two stop gates in one session.
@@ -942,6 +1036,9 @@ mod tests {
                 timeout_seconds,
                 max_findings,
                 native,
+                trigger,
+                auto_min_lines,
+                report,
                 branch_ttl_days,
                 worktree_copy,
                 worktree_include,
@@ -962,9 +1059,12 @@ mod tests {
             );
             if name == "review" || name == "challenge" {
                 assert!(max_findings.is_some(), "[{name}] max_findings");
+                assert!(report.is_some(), "[{name}] report");
             }
             if name == "review" {
                 assert!(native.is_some(), "[review] native");
+                assert!(trigger.is_some(), "[review] trigger");
+                assert!(auto_min_lines.is_some(), "[review] auto_min_lines");
             }
             assert!(
                 claude.is_some() && codex.is_some(),
@@ -1052,6 +1152,16 @@ mod tests {
             StopReview::Block
         );
         assert!(toml::from_str::<File>("[hooks]\nstop_review = \"maybe\"\n").is_err());
+        // Unset, it follows `[review] trigger`; set, it wins.
+        assert_eq!(mode("[review]\ntrigger = \"auto\"\n"), StopReview::Block);
+        assert_eq!(mode("[review]\ntrigger = \"both\"\n"), StopReview::Block);
+        assert_eq!(mode("[review]\ntrigger = \"manual\"\n"), StopReview::Off);
+        assert_eq!(
+            mode("[review]\ntrigger = \"auto\"\n[hooks]\nstop_review = \"note\"\n"),
+            StopReview::Note
+        );
+        assert!(toml::from_str::<File>("[review]\ntrigger = \"often\"\n").is_err());
+        assert!(toml::from_str::<File>("[review]\nreport = \"loud\"\n").is_err());
     }
 
     fn write(dir: &Path, name: &str, text: &str) -> PathBuf {

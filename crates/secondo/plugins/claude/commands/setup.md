@@ -14,11 +14,23 @@ tool, and `default.reason`, the backend a call with none would use and why.
 To use one provider only in this project, set `backends` (for example
 `["claude"]`) in the repository file with `secondo_config`.
 
-If the user asks to change a setting, such as turning on the stop review
-gate (`hooks.stop_review`: `true` blocks the stop and asks for a review,
-`"note"` only suggests one on the next prompt), call `secondo_config` with
+Report `reviews` too:
+- `trigger`: `manual` means reviews start only when asked; `auto` and `both`
+  mean hooks also ask at the end of a turn, after a commit and after
+  `gh pr create`, past `auto_min_lines` changed lines;
+- `report`: how much you say about findings.
+
+To show the last review in Claude Code's status line, the user sets
+`statusLine` to `{"type": "command", "command": "secondo statusline"}`.
+
+If the user asks to change a setting, call `secondo_config` with
 `{"set": {"key": ..., "value": ...}}` and report the file it changed. The
 change applies to the next call without a restart.
+Examples:
+- automatic reviews: `review.trigger` set to `"auto"`;
+- only the stop gate: `hooks.stop_review` set to `true` to block the stop and
+  ask for a review, or `"note"` to suggest one on the next prompt;
+- quieter reports: `review.report` set to `"silent"`.
 
 If a tool call fails because the `secondo` server is not running, tell the
 user that the `secondo` binary must be on `PATH` and that `secondo doctor`

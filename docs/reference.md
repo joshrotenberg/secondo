@@ -176,6 +176,11 @@ reports no token counts; its `usage` is zero.
 
 ## Reviews
 
+`[review] trigger` (`manual`, `auto` or `both`), `auto_min_lines` and
+`report`, and `[challenge] report`, set when reviews start and how much the
+agent says about findings. [hooks.md](hooks.md#review-triggers) describes
+them. `secondo_backends` reports them under `reviews`.
+
 A review reads a snapshot, not the live tree. Secondo records the changes as a
 commit built from a copy of the index (untracked files included, your index and
 tree untouched), checks it out in a detached worktree under the state

@@ -1,9 +1,16 @@
 ---
 name: secondo
-description: Get a second opinion from a separate coding agent session through the secondo MCP tools, either the other provider (Codex from Claude Code, Claude Code from Codex) or the same provider in a fresh context. Use before committing or opening a pull request, when a plan or design has real risk, when stuck on a bug, or when the user asks for a review, a challenge or another agent's view.
+description: Get a second opinion from a separate coding agent session through the secondo MCP tools, either the other provider (Codex from Claude Code, Claude Code from Codex) or the same provider in a fresh context. Use when the user asks for a review, a challenge or another agent's view, when a secondo hook asks for a review, or to offer one before committing, before opening a pull request, when a plan has real risk, or when stuck on a bug.
 ---
 
 # secondo
+
+Each review, challenge, ask and delegate is a paid run on the user's account.
+Start one when the user asks, or when a secondo hook asks for a review (the
+user turned that on with `[review] trigger`). Otherwise, before a commit or
+pull request, for a risky plan, or when stuck, offer one in a sentence and
+start it only if the user agrees, unless `reviews.trigger` from
+`secondo_backends` is `auto` or `both`.
 
 The `secondo` MCP server runs an agent CLI on this machine as a separate
 process and returns its answer. That agent does not inherit this session's
@@ -89,5 +96,11 @@ that job's branch.
 - A review sees a snapshot of the changes, including untracked files, and
   never edits your files.
 - Report the verdict and the findings you agree with to the user; do not
-  paste the whole result.
+  paste the whole result. Follow the report level: the one a secondo hook
+  request names, else `reviews.report` (or `reviews.challenge_report`) from
+  `secondo_backends`.
+  - `silent`: act on the findings and say nothing about them.
+  - `summary` (the default): say in a sentence or two what was found and what
+    you are doing about it.
+  - `discuss`: show the findings and ask the user before acting on them.
 - If a tool returns an error with a `next_step`, follow it.

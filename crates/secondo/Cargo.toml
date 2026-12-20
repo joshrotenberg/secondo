@@ -19,6 +19,7 @@ workspace = true
 clap.workspace = true
 secondo-core.workspace = true
 secondo-backends.workspace = true
+time.workspace = true
 secondo-hooks.workspace = true
 schemars.workspace = true
 serde.workspace = true

@@ -64,6 +64,15 @@ pub struct Event {
     /// blocked the last stop.
     #[serde(default)]
     pub stop_hook_active: Option<bool>,
+    /// `PostToolUse`: the tool that ran.
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    /// `PostToolUse`: the tool's input.
+    #[serde(default)]
+    pub tool_input: Option<Value>,
+    /// `PostToolUse`: what the tool returned.
+    #[serde(default)]
+    pub tool_response: Option<Value>,
 }
 
 /// What a hook event is for.
@@ -148,6 +157,46 @@ pub fn finished_line(info: &JobInfo, envelope: Option<&Envelope>) -> String {
     )
 }
 
+/// The short line shown to the user for a finished review or challenge,
+/// such as `secondo: review j-7k2q on codex (cross) completed: 1 finding`.
+pub fn user_line(info: &JobInfo, envelope: Option<&Envelope>) -> String {
+    let line = finished_line(info, envelope);
+    let line = line
+        .strip_prefix("[secondo] ")
+        .unwrap_or(&line)
+        .rsplit_once(" (secondo_job_result")
+        .map_or(line.as_str(), |(head, _)| head)
+        .to_string();
+    let mode = info
+        .resolved
+        .mode
+        .as_deref()
+        .map(|m| format!(" ({m})"))
+        .unwrap_or_default();
+    // Put the mode after the backend: "review j-1 on codex (cross) ...".
+    let on = format!(" on {}", info.backend);
+    format!("secondo: {}", line.replacen(&on, &format!("{on}{mode}"), 1))
+}
+
+/// The envelope in a `PostToolUse` response of a secondo tool: the
+/// envelope itself, its `structuredContent`, or a text block holding it.
+pub fn envelope_in(response: &Value) -> Option<Envelope> {
+    let try_value = |v: &Value| serde_json::from_value::<Envelope>(v.clone()).ok();
+    if let Some(e) = try_value(response).filter(|e| e.job.is_some() || e.error.is_some()) {
+        return Some(e);
+    }
+    if let Some(sc) = response.get("structuredContent").and_then(try_value) {
+        return Some(sc);
+    }
+    let blocks = response
+        .as_array()
+        .or_else(|| response.get("content").and_then(Value::as_array))?;
+    blocks.iter().find_map(|b| {
+        let text = b.get("text").and_then(Value::as_str)?;
+        serde_json::from_str::<Envelope>(text).ok()
+    })
+}
+
 /// One line for a job still running.
 pub fn running_line(info: &JobInfo) -> String {
     format!(
@@ -176,13 +225,152 @@ and say why you leave any others.";
 pub const STOP_REVIEW_NOTE: &str = "secondo: the last turn left uncommitted changes that were not \
 reviewed. Consider calling secondo_review (target working_tree) before going on.";
 
-/// Claude Code's block-stop response.
-pub fn stop_block(reason: &str) -> String {
-    json!({"decision": "block", "reason": reason}).to_string()
+/// What a shell command shipped, for the commit and PR trigger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shipped {
+    /// `git commit`.
+    Commit,
+    /// `gh pr create`, with its `--base` when given.
+    PullRequest {
+        /// The base branch named on the command line.
+        base: Option<String>,
+    },
+}
+
+/// The simple commands in a shell line, as words: quotes group words and
+/// hide separators, and `&`, `;`, `|` and newlines split commands. Lines
+/// after a heredoc start are its body, not commands, and are dropped.
+fn simple_commands(line: &str) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut heredoc = false;
+    let mut chars = line.chars().peekable();
+    let end_word = |words: &mut Vec<String>, word: &mut String, in_word: &mut bool| {
+        if *in_word {
+            words.push(std::mem::take(word));
+            *in_word = false;
+        }
+    };
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => word.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                in_word = true;
+            }
+            (None, '\\') => {
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                    in_word = true;
+                }
+            }
+            (None, '&' | ';' | '|' | '\n') => {
+                end_word(&mut words, &mut word, &mut in_word);
+                if !words.is_empty() {
+                    heredoc |= words.iter().any(|w| w.starts_with("<<"));
+                    commands.push(std::mem::take(&mut words));
+                }
+                if c == '\n' && heredoc {
+                    return commands;
+                }
+            }
+            (None, c) if c.is_whitespace() => end_word(&mut words, &mut word, &mut in_word),
+            (None, c) => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    end_word(&mut words, &mut word, &mut in_word);
+    if !words.is_empty() {
+        commands.push(words);
+    }
+    commands
+}
+
+/// What a `Bash` tool call may have shipped: each `git commit` and
+/// `gh pr create` in it, from the command's words. Not counted: a dry run
+/// or `--help`; `git -C` (another checkout); `gh pr create` with `--web`,
+/// `--head` or `--repo`, since the branch may not be this one. The caller
+/// still checks that a commit or a pull request was made.
+pub fn shipped(tool_name: Option<&str>, tool_input: Option<&Value>) -> Vec<Shipped> {
+    let Some(command) = tool_input
+        .and_then(|i| i.get("command"))
+        .and_then(Value::as_str)
+        .filter(|_| tool_name == Some("Bash"))
+    else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for words in simple_commands(command) {
+        let at = |i: usize| words.get(i).map(String::as_str);
+        let has = |flags: &[&str]| {
+            words.iter().any(|w| {
+                flags
+                    .iter()
+                    .any(|f| w == f || (f.starts_with("--") && w.starts_with(&format!("{f}="))))
+            })
+        };
+        if has(&["--dry-run", "--help", "-h"]) {
+            continue;
+        }
+        // The subcommand is the first word after `git` that is not an
+        // option or an option's value.
+        if at(0) == Some("git") {
+            let mut i = 1;
+            while let Some(w) = at(i) {
+                if w == "-C" {
+                    // Another checkout: its HEAD is not this one's.
+                    i = usize::MAX;
+                    break;
+                } else if w == "-c" {
+                    i += 2;
+                } else if w.starts_with('-') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if at(i) == Some("commit") && !found.contains(&Shipped::Commit) {
+                found.push(Shipped::Commit);
+            }
+        }
+        if at(0) == Some("gh")
+            && at(1) == Some("pr")
+            && at(2) == Some("create")
+            && !has(&["--web", "-w", "--head", "-H", "--repo", "-R"])
+        {
+            let base = words
+                .iter()
+                .position(|w| w == "--base" || w == "-B")
+                .and_then(|i| at(i + 1).map(str::to_string))
+                .or_else(|| {
+                    words
+                        .iter()
+                        .find_map(|w| w.strip_prefix("--base=").map(str::to_string))
+                });
+            found.push(Shipped::PullRequest { base });
+        }
+    }
+    found
+}
+
+/// Claude Code's block-stop response, with a line shown to the user.
+pub fn stop_block(reason: &str, system_message: &str) -> String {
+    json!({"decision": "block", "reason": reason, "systemMessage": system_message}).to_string()
 }
 
 pub fn output(event_name: &str, lines: &[String]) -> Option<String> {
-    if lines.is_empty() {
+    output_with(event_name, lines, &[])
+}
+
+/// [`output`], plus lines shown to the user as `systemMessage`.
+pub fn output_with(event_name: &str, lines: &[String], user: &[String]) -> Option<String> {
+    if lines.is_empty() && user.is_empty() {
         return None;
     }
     let mut text = String::new();
@@ -194,13 +382,29 @@ pub fn output(event_name: &str, lines: &[String]) -> Option<String> {
         text.push_str(line);
         text.push('\n');
     }
-    let out = json!({
-        "hookSpecificOutput": {
-            "hookEventName": event_name,
-            "additionalContext": text.trim_end(),
+    let mut out = serde_json::Map::new();
+    if !text.is_empty() {
+        out.insert(
+            "hookSpecificOutput".into(),
+            json!({
+                "hookEventName": event_name,
+                "additionalContext": text.trim_end(),
+            }),
+        );
+    }
+    if !user.is_empty() {
+        let mut shown = user.join("\n");
+        if shown.len() > 1024 {
+            let mut cut = 1021;
+            while !shown.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            shown.truncate(cut);
+            shown.push_str("...");
         }
-    });
-    Some(out.to_string())
+        out.insert("systemMessage".into(), Value::String(shown));
+    }
+    Some(Value::Object(out).to_string())
 }
 
 #[cfg(test)]
@@ -331,5 +535,61 @@ mod tests {
                 .unwrap()
                 .starts_with("[secondo] line")
         );
+    }
+
+    #[test]
+    fn shipped_reads_commits_and_new_pull_requests() {
+        let bash = |c: &str| shipped(Some("Bash"), Some(&json!({"command": c})));
+        let commit = vec![Shipped::Commit];
+        let pr = |base: Option<&str>| Shipped::PullRequest {
+            base: base.map(str::to_string),
+        };
+        assert_eq!(bash("git commit -m x"), commit);
+        assert_eq!(bash("git add -A && git commit -qm x"), commit);
+        assert_eq!(bash("git -c user.name=a commit -m x"), commit);
+        assert_eq!(bash("git -C ../repo commit -am x"), vec![]);
+        assert_eq!(bash("git push && gh pr create --draft"), vec![pr(None)]);
+        assert_eq!(
+            bash("gh pr create --base release -t x"),
+            vec![pr(Some("release"))]
+        );
+        assert_eq!(
+            bash("gh pr create --base=release"),
+            vec![pr(Some("release"))]
+        );
+        // Both, so each is weighed on its own.
+        assert_eq!(
+            bash("git commit -m x && git push && gh pr create -t y"),
+            vec![Shipped::Commit, pr(None)]
+        );
+        // Flags inside a message or body are text, not options.
+        assert_eq!(bash("git commit -m 'fix: document --help output'"), commit);
+        assert_eq!(
+            bash("gh pr create -t x --body \"see --head and --repo; ok\""),
+            vec![pr(None)]
+        );
+        assert_eq!(bash("git commit --dry-run"), vec![]);
+        assert_eq!(bash("gh pr create --help"), vec![]);
+        assert_eq!(bash("gh pr create --web"), vec![]);
+        assert_eq!(bash("gh pr create --head other"), vec![]);
+        assert_eq!(bash("git log --grep commit"), vec![]);
+        assert_eq!(bash("echo git commit"), vec![]);
+        assert_eq!(bash("gh pr view"), vec![]);
+        // A heredoc body is not a command.
+        assert_eq!(bash("cat <<'EOF' > notes\ngit commit -m x\nEOF"), vec![]);
+        assert_eq!(
+            shipped(Some("Edit"), Some(&json!({"command": "git commit"}))),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn output_with_shows_a_line_to_the_user() {
+        let out: Value =
+            serde_json::from_str(&output_with("PostToolUse", &[], &["secondo: x".into()]).unwrap())
+                .unwrap();
+        assert_eq!(out["systemMessage"], "secondo: x");
+        assert!(out.get("hookSpecificOutput").is_none());
+        assert_eq!(output_with("PostToolUse", &[], &[]), None);
     }
 }
