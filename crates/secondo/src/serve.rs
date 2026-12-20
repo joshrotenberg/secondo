@@ -1611,7 +1611,7 @@ pub(crate) async fn choose_backend(
                 ),
                 Source::Native => format!(
                     "`native` runs {name}, which is {rel} here and contradicts `mode` {m}; \
-                     leave out `native` or `mode`"
+                     leave out `mode`, or `native` and any `backend` that is not {m}"
                 ),
             };
             return Err(ErrorInfo::new(ErrorCode::InvalidArgument, message));

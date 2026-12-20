@@ -4239,16 +4239,19 @@ async fn mode_cross_records_a_different_provider() {
     );
     // With `native`, the message names `native`, not a `backend` the call
     // did not pass (#395).
-    let (envelope, is_error, _) = server
-        .call("secondo_review", json!({"mode": "fresh", "native": true}))
-        .await;
-    assert!(is_error, "{envelope}");
-    let message = envelope["error"]["message"].as_str().unwrap();
-    assert!(
-        message.contains("`native` runs codex")
-            && message.contains("contradicts `mode` fresh")
-            && message.contains("leave out `native` or `mode`"),
-        "{message}"
-    );
+    for args in [
+        json!({"mode": "fresh", "native": true}),
+        json!({"mode": "fresh", "native": true, "backend": "codex"}),
+    ] {
+        let (envelope, is_error, _) = server.call("secondo_review", args).await;
+        assert!(is_error, "{envelope}");
+        let message = envelope["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("`native` runs codex")
+                && message.contains("contradicts `mode` fresh")
+                && message.contains("leave out `mode`, or `native` and any `backend`"),
+            "{message}"
+        );
+    }
     server.close().await;
 }
