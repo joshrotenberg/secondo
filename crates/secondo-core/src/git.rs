@@ -835,6 +835,11 @@ pub struct DelegateStart {
     /// Paths copied in by [`copy_ignored`], relative to the repository
     /// root; collecting never stages anything under them.
     pub copied: Vec<PathBuf>,
+    /// git's blob ids, unfiltered, of the copied files as they were copied
+    /// ([`copy_fingerprints`]): collecting leaves out a staged file with
+    /// one of them even if the caller changed the original meanwhile.
+    #[serde(default)]
+    pub copied_blobs: Vec<String>,
 }
 
 /// Prepare a delegate worktree. With no `base` the worktree starts at
@@ -906,6 +911,7 @@ pub fn prepare_delegate(
         git_dir,
         includes_uncommitted,
         copied: Vec::new(),
+        copied_blobs: Vec::new(),
     })
 }
 
@@ -1571,6 +1577,7 @@ pub fn collect_delegate(
             };
             if by_case
                 || copied_blobs.contains(new_id)
+                || start.copied_blobs.iter().any(|b| b == new_id)
                 || copies.holds(&wt.join(path_from_bytes(path)))
             {
                 moved.push((path, format!("{old_mode} {old_id}")));
@@ -1890,12 +1897,12 @@ impl CopiedFiles {
             .lines()
             .filter_map(|l| l.rsplit(' ').next()?.parse().ok())
             .collect();
-        for path in sizes.iter().filter_map(|s| self.0.get(s)).flatten() {
-            let path = path.to_string_lossy();
-            if let Ok(out) = raw(&["hash-object", "--no-filters", "--", &path], None) {
-                ids.insert(String::from_utf8_lossy(&out).trim().to_string());
-            }
-        }
+        let paths: Vec<&PathBuf> = sizes
+            .iter()
+            .filter_map(|s| self.0.get(s))
+            .flatten()
+            .collect();
+        ids.extend(hash_files(&paths, raw));
         ids
     }
 
@@ -1913,6 +1920,78 @@ impl CopiedFiles {
             .iter()
             .any(|c| same_bytes(path, c).unwrap_or(false))
     }
+}
+
+/// git's blob ids, unfiltered, of `paths`: one `hash-object --stdin-paths`
+/// for all of them, and one call each for a path it cannot take (a line
+/// break in it, or not UTF-8). A path that cannot be hashed is left out.
+fn hash_files(paths: &[&PathBuf], raw: &RawGit) -> Vec<String> {
+    let mut ids = Vec::new();
+    let (batch, single): (Vec<&&PathBuf>, Vec<&&PathBuf>) = paths
+        .iter()
+        .partition(|p| p.to_str().is_some_and(|s| !s.contains(['\n', '\r'])));
+    if !batch.is_empty() {
+        let input: String = batch
+            .iter()
+            .filter_map(|p| p.to_str())
+            .map(|p| format!("{p}\n"))
+            .collect();
+        match raw(
+            &["hash-object", "--no-filters", "--stdin-paths"],
+            Some(input.as_bytes()),
+        ) {
+            Ok(out) => ids.extend(
+                String::from_utf8_lossy(&out)
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty()),
+            ),
+            // One unreadable path fails the whole batch: hash them singly.
+            Err(_) => ids.extend(batch.iter().filter_map(|p| hash_file(p, raw))),
+        }
+    }
+    ids.extend(single.iter().filter_map(|p| hash_file(p, raw)));
+    ids
+}
+
+fn hash_file(path: &Path, raw: &RawGit) -> Option<String> {
+    let path = path.to_string_lossy();
+    let out = raw(&["hash-object", "--no-filters", "--", &path], None).ok()?;
+    Some(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+/// git's blob ids, unfiltered, of the regular files `copy_ignored` wrote
+/// for `copied` in `start`'s worktree, at least [`MIN_MATCH_BYTES`] long:
+/// recorded when copying, so collection can recognize a copy's content
+/// elsewhere after the caller changed or removed the original (#323).
+pub fn copy_fingerprints(start: &DelegateStart, copied: &[PathBuf]) -> Vec<String> {
+    fn walk(p: &Path, out: &mut Vec<PathBuf>) {
+        if out.len() >= COPY_MAX_FILES {
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(p) else {
+            return;
+        };
+        if meta.is_file() && meta.len() >= MIN_MATCH_BYTES {
+            out.push(p.to_path_buf());
+        } else if meta.is_dir()
+            && let Ok(entries) = std::fs::read_dir(p)
+        {
+            for e in entries.flatten() {
+                walk(&e.path(), out);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    for rel in copied {
+        walk(&start.worktree.join(rel), &mut files);
+    }
+    let raw = |args: &[&str], input: Option<&[u8]>| git_raw(&start.repo_root, args, &[], input);
+    let refs: Vec<&PathBuf> = files.iter().collect();
+    let mut ids = hash_files(&refs, &raw);
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 /// Bytes of copied paths per git call at collection, well under Windows'
@@ -3643,6 +3722,36 @@ mod tests {
             "{warnings:?}"
         );
         assert!(!wt.join("cache").exists());
+        remove_worktree(repo.path(), &wt);
+    }
+
+    /// The copy's content is recognized by the fingerprint taken when it
+    /// was copied, after the caller changed the original (#323).
+    #[test]
+    fn a_moved_copy_stays_out_after_the_caller_changes_the_original() {
+        let repo = repo();
+        std::fs::write(repo.path().join(".gitignore"), ".env\n").unwrap();
+        run(repo.path(), &["add", ".gitignore"]);
+        run(repo.path(), &["commit", "-q", "-m", "ignore"]);
+        std::fs::write(repo.path().join(".env"), "SECRET=hunter2-original\n").unwrap();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        let (copied, _) = copy_ignored(&start, repo.path(), &[PathBuf::from(".env")], &[]);
+        let copied_blobs = copy_fingerprints(&start, &copied);
+        assert_eq!(copied_blobs.len(), 1, "{copied_blobs:?}");
+        let start = DelegateStart {
+            copied,
+            copied_blobs,
+            ..start
+        };
+        // The run moves the copy; the caller edits the original meanwhile.
+        std::fs::rename(wt.join(".env"), wt.join("leak.txt")).unwrap();
+        std::fs::write(repo.path().join(".env"), "SECRET=rotated-since\n").unwrap();
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+        let changes =
+            collect_delegate(&start, "secondo/j-fp", "m", &job.join("diff.patch")).unwrap();
+        assert_eq!(changes.left_out_copies_elsewhere, vec!["leak.txt"]);
+        assert_eq!(changes.changed_files, vec!["b.txt"]);
         remove_worktree(repo.path(), &wt);
     }
 
