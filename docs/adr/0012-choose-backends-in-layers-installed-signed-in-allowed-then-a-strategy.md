@@ -76,14 +76,14 @@ A call that needs a backend narrows the candidates in four layers:
 `secondo_backends` and `secondo doctor` report each layer and the backend the
 default picks, with the reason.
 
-### Proposed, not yet decided
+### Skipped backends, per-command lists and backend options
 
-- A result lists the backends that were skipped (missing, signed out, out of
-  usage), so none is skipped silently.
-- A per-verb list (`[review] backends`, `[delegate] backends`) overrides the
-  global list.
+- A result lists the backends that were skipped and why (missing, signed
+  out, out of usage). No backend is skipped silently.
+- A per-command list (`[review] backends`, `[delegate] backends`) overrides
+  the global `backends` list for that command.
 - Options that belong to one backend go under `[backends.<name>]`. They are
-  checked at load, and an unknown key is an error.
+  checked when the config loads, and an unknown key is an error.
 
 ### What is built
 
@@ -94,7 +94,8 @@ from this decision remain for issue 379:
 
 - `backends` limits the candidates, but its order is not yet the preference:
   the host-relative order still applies.
-- `mode`, the `cross` or `fresh` record, and fan-out are not built.
+- `mode`, the `cross` or `fresh` record, the skipped-backend report,
+  per-command lists, `[backends.<name>]` tables and fan-out are not built.
 
 ## Consequences
 
