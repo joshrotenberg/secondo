@@ -265,8 +265,7 @@ fn to_value(value: &Value) -> Result<Option<toml_edit::Value>, ErrorInfo> {
             (None, Some(f)) => f.into(),
             _ => return Err(invalid(format!("value {n} is out of range"))),
         },
-        // Lists of strings, for `delegate.worktree_copy`; the file check
-        // after the edit refuses a list where a setting takes one value.
+        // Lists of strings, for `delegate.worktree_copy`.
         Value::Array(items) => {
             let mut list = toml_edit::Array::new();
             for item in items {
@@ -327,6 +326,13 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
     let mut doc: toml_edit::DocumentMut = old_text
         .parse()
         .map_err(|e| invalid(format!("{} is not valid TOML: {e}", path.display())))?;
+    // `delegate.worktree_copy` is the one setting that takes a list.
+    if req.value.is_array() && req.key != "delegate.worktree_copy" {
+        return Err(invalid(format!(
+            "{} does not take a list; only delegate.worktree_copy does",
+            req.key
+        )));
+    }
     let value = to_value(&req.value)?;
 
     // Walk to the table that holds the key: standard, dotted or inline.
@@ -581,13 +587,19 @@ mod tests {
         assert_eq!(c.worktree_copy(), vec![".env", "secrets/dev.json"]);
         assert_eq!(out.changed.unwrap().after, list);
 
-        // A list where one value goes, or a list of other things, is refused.
-        let out = run(
-            Some(&user),
-            &ws,
-            Some(&set("wait_seconds", serde_json::json!(["1"]), Scope::User)),
-        );
-        assert!(!out.ok);
+        // A list for any other key, or a list of other things, is refused.
+        for key in ["wait_seconds", "review.claude", "codex"] {
+            let out = run(
+                Some(&user),
+                &ws,
+                Some(&set(key, serde_json::json!(["a", "b", "c"]), Scope::User)),
+            );
+            assert!(!out.ok, "{key}");
+            assert!(
+                out.error.unwrap().message.contains("does not take a list"),
+                "{key}"
+            );
+        }
         let out = run(
             Some(&user),
             &ws,
@@ -1040,7 +1052,7 @@ mod tests {
             ),
             (
                 set("wait_seconds", serde_json::json!([1]), Scope::User),
-                "only strings",
+                "does not take a list",
             ),
             (
                 set("wait_seconds", serde_json::json!({"a": 1}), Scope::User),
