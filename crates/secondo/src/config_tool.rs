@@ -30,8 +30,9 @@ pub struct SetRequest {
     /// The setting, dotted for a table key: `wait_seconds`,
     /// `hooks.stop_review`, `review.codex.effort`.
     pub key: String,
-    /// The new value: a string, number or boolean. `null`, or leaving it
-    /// out, removes the key.
+    /// The new value: a string, number or boolean, or a list of strings
+    /// for `delegate.worktree_copy`. `null`, or leaving it out, removes the
+    /// key.
     #[serde(default)]
     pub value: Value,
     /// The file to change. Default `user`. `max_jobs`, `idle_timeout_seconds`,
@@ -264,8 +265,22 @@ fn to_value(value: &Value) -> Result<Option<toml_edit::Value>, ErrorInfo> {
             (None, Some(f)) => f.into(),
             _ => return Err(invalid(format!("value {n} is out of range"))),
         },
-        Value::Array(_) | Value::Object(_) => {
-            return Err(invalid("value must be a string, number, boolean or null"));
+        // Lists of strings, for `delegate.worktree_copy`; the file check
+        // after the edit refuses a list where a setting takes one value.
+        Value::Array(items) => {
+            let mut list = toml_edit::Array::new();
+            for item in items {
+                let Value::String(s) = item else {
+                    return Err(invalid("a list value must hold only strings"));
+                };
+                list.push(s.as_str());
+            }
+            list.into()
+        }
+        Value::Object(_) => {
+            return Err(invalid(
+                "value must be a string, number, boolean, list of strings or null",
+            ));
         }
     };
     Ok(Some(v))
@@ -545,6 +560,51 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), ErrorInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_takes_a_list_of_strings_for_worktree_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        std::fs::write(&user, "# keep me\n[delegate]\nbranch_ttl_days = 3\n").unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        let list = serde_json::json!([".env", "secrets/dev.json"]);
+        let out = run(
+            Some(&user),
+            &ws,
+            Some(&set("delegate.worktree_copy", list.clone(), Scope::User)),
+        );
+        assert!(out.ok, "{:?}", out.error);
+        let text = std::fs::read_to_string(&user).unwrap();
+        assert!(text.contains("# keep me"), "{text}");
+        let c = crate::config::load(Some(&user), None).unwrap();
+        assert_eq!(c.worktree_copy(), vec![".env", "secrets/dev.json"]);
+        assert_eq!(out.changed.unwrap().after, list);
+
+        // A list where one value goes, or a list of other things, is refused.
+        let out = run(
+            Some(&user),
+            &ws,
+            Some(&set("wait_seconds", serde_json::json!(["1"]), Scope::User)),
+        );
+        assert!(!out.ok);
+        let out = run(
+            Some(&user),
+            &ws,
+            Some(&set(
+                "delegate.worktree_copy",
+                serde_json::json!([1]),
+                Scope::User,
+            )),
+        );
+        assert!(!out.ok);
+        assert_eq!(
+            crate::config::load(Some(&user), None)
+                .unwrap()
+                .worktree_copy(),
+            vec![".env", "secrets/dev.json"]
+        );
+    }
 
     fn set(key: &str, value: Value, file: Scope) -> SetRequest {
         SetRequest {
@@ -980,6 +1040,10 @@ mod tests {
             ),
             (
                 set("wait_seconds", serde_json::json!([1]), Scope::User),
+                "only strings",
+            ),
+            (
+                set("wait_seconds", serde_json::json!({"a": 1}), Scope::User),
                 "string, number",
             ),
         ] {
