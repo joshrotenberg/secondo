@@ -562,6 +562,89 @@ async fn a_call_can_wait_for_a_free_job_slot() {
     busy.close().await;
 }
 
+/// A continuation whose worktree is taken over while it waits for a slot
+/// says so, at once, instead of reporting a full queue (#346).
+#[tokio::test]
+async fn a_waiting_continuation_that_loses_its_worktree_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let work = work_repo(dir.path());
+    let shared = [("SECONDO_STATE_DIR", state.to_str().unwrap())];
+    let quick = format!("#version codex-cli 0.177.4\n#write notes.txt=first\n{CODEX_FIXTURE}");
+    let mut first = Server::start(dir.path(), &claude_script(), &quick, &shared).await;
+    let (done, is_error, _) = first
+        .call("secondo_delegate", json!({"task": "t", "workspace": work}))
+        .await;
+    assert!(!is_error, "{done}");
+    let job = done["job"]["id"].as_str().unwrap().to_string();
+    first.close().await;
+
+    let limit = [
+        ("SECONDO_MAX_JOBS", "1"),
+        ("SECONDO_STATE_DIR", state.to_str().unwrap()),
+    ];
+    let mut busy = Server::start(dir.path(), "#hang\n", &codex_script(), &limit).await;
+    let (held, _, _) = busy
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "wait_seconds": 0}),
+        )
+        .await;
+    assert_eq!(held["job"]["state"], "running");
+
+    // Its own fixtures: rewriting the busy server's would touch its
+    // running backend.
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let mut waiting = Server::start(&other, &claude_script(), &quick, &limit).await;
+    // A plain full queue is still `concurrency_limit`.
+    let (full, is_error, _) = waiting
+        .call(
+            "secondo_delegate",
+            json!({"task": "again", "continue_from": job, "wait_seconds": 0}),
+        )
+        .await;
+    assert!(is_error, "{full}");
+    assert_eq!(full["error"]["code"], "concurrency_limit", "{full}");
+    let claim = state.join("worktrees").join(format!("{job}.claim"));
+    let call = waiting.call(
+        "secondo_delegate",
+        json!({"task": "again", "continue_from": job, "wait_seconds": 0,
+               "wait_for_slot_seconds": 90}),
+    );
+    let take_over = async {
+        for _ in 0..200 {
+            let text = std::fs::read_to_string(&claim).unwrap_or_default();
+            if text
+                .lines()
+                .next()
+                .is_some_and(|l| l != job && !l.is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Replaced whole, as a takeover does.
+        let aside = claim.with_extension("claim.new");
+        std::fs::write(&aside, "j-other\n").unwrap();
+        std::fs::rename(&aside, &claim).unwrap();
+        std::time::Instant::now()
+    };
+    let ((refused, is_error, _), changed) = tokio::join!(call, take_over);
+    assert!(changed.elapsed() < Duration::from_secs(10), "it waited on");
+    assert!(is_error, "{refused}");
+    assert_eq!(refused["error"]["code"], "invalid_argument", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .to_string()
+            .contains("was taken over by job j-other"),
+        "{refused}"
+    );
+    waiting.close().await;
+    busy.close().await;
+}
+
 #[tokio::test]
 async fn closing_stdin_stops_a_slot_wait_and_removes_its_worktree() {
     let dir = tempfile::tempdir().unwrap();

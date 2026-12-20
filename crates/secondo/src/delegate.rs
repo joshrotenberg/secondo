@@ -736,12 +736,21 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     }) as secondo_core::OnFinish;
     // While waiting for a slot, a continuation keeps its claim fresh, so
     // the claim does not expire and let another job take the worktree.
+    // Set when the wait ends because another job took the claim over,
+    // with that job if known: the error then says so (#346). Read here,
+    // since the claim is released before `start_waiting` returns.
+    let lost: std::sync::Mutex<Option<Option<String>>> = std::sync::Mutex::new(None);
     let keep_waiting = || {
         // A claim lost while waiting (another job took it over after it
         // expired) ends the wait.
         if let Some(wt) = &claimed
             && !secondo_core::Supervisor::refresh_claim(wt, &id)
         {
+            if !secondo_core::Supervisor::holds_claim(wt, &id)
+                && let Ok(mut lost) = lost.lock()
+            {
+                *lost = Some(secondo_core::Supervisor::claim_holder(wt));
+            }
             return false;
         }
         !ctx.is_cancelled()
@@ -765,6 +774,23 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
             &keep_waiting,
         )
         .await;
+    // A continuation that stopped waiting because another job took its
+    // worktree over says so: waiting longer would not help (#346).
+    let lost = lost.into_inner().ok().flatten();
+    let info = info.map_err(|e| match lost {
+        Some(holder) if e.code == ErrorCode::ConcurrencyLimit => {
+            let by = holder.map(|h| format!(" by job {h}")).unwrap_or_default();
+            ErrorInfo::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "the worktree of job {} was taken over{by} while this call waited for a \
+                     slot, so it was not continued",
+                    cont.as_ref().map_or("", |c| c.job_id.as_str())
+                ),
+            )
+        }
+        _ => e,
+    });
     let info = match info {
         Ok(info) => info,
         Err(e) => {
