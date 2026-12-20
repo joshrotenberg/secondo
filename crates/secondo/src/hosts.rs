@@ -185,12 +185,11 @@ pub fn claude_installs(claude_dir: Option<&Path>) -> Option<Vec<(String, Option<
         return Some(Vec::new());
     }
     let installed = read_json(&path)?;
-    let entries = installed
-        .pointer("/plugins")
-        .and_then(|p| p.get(PLUGIN))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    // No entry is no install; an entry of another shape is unknown.
+    let entries = match installed.pointer("/plugins").and_then(|p| p.get(PLUGIN)) {
+        None => Vec::new(),
+        Some(v) => v.as_array()?.clone(),
+    };
     Some(
         entries
             .iter()
@@ -596,7 +595,8 @@ fn plugin_content_hash(root: &Path) -> std::io::Result<String> {
 }
 
 /// `path` with symlinks resolved, or as given when it does not exist.
-fn canonical(path: &Path) -> PathBuf {
+/// `path` with links resolved, or as given when it cannot be.
+pub fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 

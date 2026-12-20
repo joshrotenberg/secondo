@@ -234,21 +234,30 @@ pub fn run_steps(
     Ok(warnings)
 }
 
-/// Whether the plugin is installed in a host, read from the host's files.
+/// Whether the plugin is installed where an uninstall with `scope` acts,
+/// read from the host's files. For Claude Code that is the scope (user by
+/// default), and for project and local scopes the current directory.
 /// `None` when that cannot be told.
-fn installed(host: Host) -> Option<bool> {
+fn installed(host: Host, scope: Option<Scope>) -> Option<bool> {
     let paths = crate::hosts::SetupPaths::from_env();
     match host {
         Host::Claude => {
-            crate::hosts::claude_installs(paths.claude_dir.as_deref()).map(|v| !v.is_empty())
+            let installs = crate::hosts::claude_installs(paths.claude_dir.as_deref())?;
+            let target = scope.unwrap_or(Scope::User).as_str();
+            let cwd = std::env::current_dir()
+                .ok()
+                .map(|d| crate::hosts::canonical(&d));
+            Some(installs.iter().any(|(s, project)| {
+                s == target
+                    && (target == "user" || project.as_deref().map(crate::hosts::canonical) == cwd)
+            }))
         }
         Host::Codex => crate::hosts::codex_installed(paths.codex_home.as_deref()),
     }
 }
 
-/// The hosts `--host all` means: every host whose program is found and,
-/// to uninstall, that may have the plugin.
-fn hosts_for_all(action: Action, cmd: &str) -> Result<Vec<Host>, String> {
+/// The hosts `--host all` means: every host whose program is found.
+fn hosts_for_all(cmd: &str) -> Result<Vec<Host>, String> {
     let mut found = Vec::new();
     for host in Host::ALL {
         match host.locate() {
@@ -266,15 +275,13 @@ fn hosts_for_all(action: Action, cmd: &str) -> Result<Vec<Host>, String> {
                 .into(),
         );
     }
-    if action == Action::Uninstall {
-        found.retain(|h| installed(*h) != Some(false));
-    }
     Ok(found)
 }
 
 /// Run one host's steps. Uninstall skips the plugin step when the plugin
-/// is not there, and keeps Claude Code's marketplace while another scope
-/// still installs from it.
+/// is not where it acts, and keeps Claude Code's marketplace while any
+/// install may still use it. A dry run makes the same choices and only
+/// skips running the commands.
 fn act_on(
     host: Host,
     action: Action,
@@ -292,29 +299,46 @@ fn act_on(
                 .map_err(|e| e.to_string())
         })
     };
-    if action == Action::Install || dry_run {
+    if action == Action::Install {
         return run(&all);
     }
     let (plugin_step, marketplace_step) = all.split_at(1);
     let mut warnings = Vec::new();
-    if installed(host) == Some(false) {
-        println!(
-            "secondo's plugin is not installed in {}; nothing to remove.",
-            host.name()
-        );
+    let present = installed(host, scope);
+    if present == Some(false) {
+        let place = match host {
+            Host::Claude => format!("claude's {} scope", scope.unwrap_or(Scope::User).as_str()),
+            Host::Codex => "codex".to_string(),
+        };
+        println!("secondo's plugin is not installed in {place}; nothing to remove.");
     } else {
         warnings.extend(run(plugin_step)?);
     }
     if host == Host::Claude {
         let paths = crate::hosts::SetupPaths::from_env();
-        let left = crate::hosts::claude_installs(paths.claude_dir.as_deref())
-            .map(|v| v.len())
-            .unwrap_or(0);
-        if left > 0 {
-            println!(
-                "Kept the {MARKETPLACE_NAME} marketplace: Claude Code still has {left} other install(s) of secondo, in another scope or project."
-            );
-            return Ok(warnings);
+        let mut left = crate::hosts::claude_installs(paths.claude_dir.as_deref());
+        // A dry run removed nothing: discount the install it would remove.
+        if dry_run
+            && present == Some(true)
+            && let Some(v) = left.as_mut()
+        {
+            v.pop();
+        }
+        match left {
+            Some(v) if v.is_empty() => {}
+            Some(v) => {
+                println!(
+                    "Kept the {MARKETPLACE_NAME} marketplace: Claude Code still has {} other install(s) of secondo, in another scope or project.",
+                    v.len()
+                );
+                return Ok(warnings);
+            }
+            None => {
+                warnings.push(format!(
+                    "kept the {MARKETPLACE_NAME} marketplace: could not read Claude Code's installed plugins to tell whether another scope uses it"
+                ));
+                return Ok(warnings);
+            }
         }
     }
     warnings.extend(run(marketplace_step)?);
@@ -323,10 +347,6 @@ fn act_on(
 
 fn act(action: Action, hosts: &[Host], scope: Option<Scope>, dry_run: bool) -> ExitCode {
     let cmd = format!("secondo plugin {}", action.verb());
-    if hosts.is_empty() {
-        println!("secondo's plugin is not installed in any host found.");
-        return ExitCode::SUCCESS;
-    }
     let mut failed = false;
     for &host in hosts {
         let program = if dry_run {
@@ -413,7 +433,7 @@ fn run(action: Action, one: Option<Host>, scope: Option<Scope>, dry_run: bool) -
         }
         // A dry run of `all` shows both hosts, found or not.
         None if dry_run => Host::ALL.to_vec(),
-        None => match hosts_for_all(action, &cmd) {
+        None => match hosts_for_all(&cmd) {
             Ok(hosts) => hosts,
             Err(e) => {
                 eprintln!("{cmd}: {e}");

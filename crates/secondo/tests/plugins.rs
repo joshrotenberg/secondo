@@ -304,8 +304,15 @@ fn plugin_uninstall_all_hosts_and_scope() {
         ],
     );
     assert_eq!(code, Some(0), "{stderr}");
-    assert!(stdout.contains("not installed in any host"), "{stdout}");
-    assert!(!codex_args.exists(), "nothing ran");
+    assert!(stdout.contains("not installed in codex"), "{stdout}");
+    assert!(!stdout.contains("claude"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(&codex_args)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["plugin", "marketplace", "remove", "secondo"]
+    );
 
     // Claude Code keeps the marketplace while another install uses it.
     let plugins = dir.path().join("claude-home").join("plugins");
@@ -328,6 +335,40 @@ fn plugin_uninstall_all_hosts_and_scope() {
             .collect::<Vec<_>>(),
         ["plugin", "uninstall", "secondo@secondo", "--scope", "user"]
     );
+
+    // Installed only in another project's scope: nothing to remove for the
+    // user scope, and the marketplace stays.
+    std::fs::remove_file(&claude_args).unwrap();
+    std::fs::write(
+        plugins.join("installed_plugins.json"),
+        r#"{"version":2,"plugins":{"secondo@secondo":[{"scope":"project","projectPath":"/home/user/other"}]}}"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = secondo(
+        &["plugin", "uninstall", "--host", "claude"],
+        &[("SECONDO_CLAUDE_BIN", fake_claude.as_os_str())],
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains("not installed in claude's user scope"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Kept the secondo marketplace"), "{stdout}");
+    assert!(!claude_args.exists(), "nothing ran");
+
+    // Unreadable install list: the marketplace stays, with a warning.
+    std::fs::write(plugins.join("installed_plugins.json"), "{not json").unwrap();
+    let (code, stdout, stderr) = secondo(
+        &["plugin", "uninstall", "--host", "claude", "--dry-run"],
+        &[],
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains("$ claude plugin uninstall secondo@secondo"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("marketplace remove"), "{stdout}");
+    assert!(stderr.contains("kept the secondo marketplace"), "{stderr}");
 
     // Installed in Codex: the plugin is removed, then the marketplace.
     std::fs::create_dir_all(dir.path().join("codex-home")).unwrap();
