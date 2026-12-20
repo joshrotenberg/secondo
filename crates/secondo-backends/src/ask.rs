@@ -273,9 +273,9 @@ const GIT_READS_SERVER: &str = "secondo_git";
 
 /// Put before a review prompt that has the git-read tools.
 const CLAUDE_GIT_READS_NOTE: &str = "You have the Read, Grep and Glob tools, and the \
-     secondo_git tools (log, show, blame, diff), which run those git commands in the \
-     repository with the arguments you give, to check the history of the code you review. \
-     There is no shell: do not try to run tests or builds.\n\n";
+     secondo_git tools (log, show, blame, diff), which read the repository's committed \
+     history, to check the history of the code you review. There is no shell: do not try to \
+     run tests or builds.\n\n";
 
 /// `--mcp-config` for a review with git reads: only secondo's git server.
 fn git_reads_mcp_config(secondo: &Path, root: &Path) -> String {

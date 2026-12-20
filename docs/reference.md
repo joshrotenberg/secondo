@@ -157,9 +157,11 @@ The reviewer reads the diff, then the changed files, and other files only to
 check a problem it found. It may run `git log`, `git show`, `git blame` and
 `git diff`, and nothing else: no tests or builds. Claude Code has no shell
 in a review: secondo serves those four commands to it as MCP tools
-(`secondo git-reads`) and runs git itself, with external diff and text
-conversion helpers, the pager and fsmonitor off, and options that write a
-file or read outside the repository (`--output`, `--no-index`) refused.
+(`secondo git-reads`) and runs git itself. The tools take typed fields, not
+git arguments: revisions, paths inside the repository, a line range, and
+switches such as `stat`. They read committed objects only, with hooks,
+fsmonitor, external diff and text conversion helpers, signature checks,
+the pager and lazy fetches off, and each command stops after 30 s.
 Codex runs git in its read-only sandbox and is told to run only those
 commands.
 

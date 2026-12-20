@@ -46,8 +46,12 @@ impl Server {
         let workspace = dir.join("work");
         std::fs::create_dir_all(&workspace).unwrap();
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_secondo"));
+        // A test can start the review git-read server instead.
+        match extra_env.iter().find(|(k, _)| *k == "TEST_GIT_READS_ROOT") {
+            Some((_, root)) => command.args(["git-reads", "--root", root]),
+            None => command.arg("serve"),
+        };
         command
-            .arg("serve")
             .current_dir(&workspace)
             .env("SECONDO_STATE_DIR", dir.join("state"))
             .env("SECONDO_CLAUDE_BIN", &claude)
@@ -3897,5 +3901,73 @@ async fn delegate_continues_an_earlier_delegate_on_its_branch() {
         .call("secondo_job_cancel", json!({"job_id": running_id}))
         .await;
     assert_eq!(cancelled["job"]["state"], "cancelled", "{cancelled}");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn the_review_git_read_tools_read_committed_history_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    std::fs::write(work.join("notes.txt"), "The answer is 42.\n").unwrap();
+    git(&work, &["add", "notes.txt"]);
+    git(&work, &["commit", "-q", "-m", "second"]);
+    let root = work.display().to_string();
+    let mut server = Server::start(
+        dir.path(),
+        &claude_script(),
+        &codex_script(),
+        &[("TEST_GIT_READS_ROOT", root.as_str())],
+    )
+    .await;
+    // Each tool by name (tests/coverage.rs looks for these calls).
+    for (_, is_error, _) in [
+        server.call("log", json!({})).await,
+        server.call("show", json!({"rev": "HEAD"})).await,
+        server.call("blame", json!({"path": "notes.txt"})).await,
+        server.call("diff", json!({"from": "HEAD~1"})).await,
+    ] {
+        assert!(!is_error);
+    }
+    let text = |result: &Value| {
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    };
+    for (tool, args) in [
+        ("log", json!({"oneline": true})),
+        ("show", json!({"rev": "HEAD", "stat": true})),
+        ("blame", json!({"path": "notes.txt"})),
+        ("diff", json!({"from": "HEAD~1"})),
+    ] {
+        let (result, _) = server
+            .request("tools/call", json!({"name": tool, "arguments": args}))
+            .await;
+        assert!(
+            text(&result).contains(match tool {
+                "log" => "second",
+                "show" => "notes.txt",
+                "blame" => "42",
+                _ => "+The answer is 42.",
+            }),
+            "{tool}: {result}"
+        );
+    }
+    // Raw options and paths outside the repository are refused, and a
+    // refused call writes nothing.
+    for (tool, args) in [
+        ("diff", json!({"from": "--output=out.txt"})),
+        ("blame", json!({"path": "/etc/hosts"})),
+        ("log", json!({"paths": ["../x"]})),
+        ("log", json!({"args": ["--output=out.txt"]})),
+    ] {
+        let response = server
+            .raw_request("tools/call", json!({"name": tool, "arguments": args}))
+            .await;
+        let refused = response.get("error").is_some() || response["result"]["isError"] == true;
+        assert!(refused, "{tool}: {response}");
+    }
+    assert!(!work.join("out.txt").exists());
+    assert_eq!(git(&work, &["status", "--porcelain"]).trim(), "");
     server.close().await;
 }
