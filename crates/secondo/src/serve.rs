@@ -141,7 +141,9 @@ pub struct Setup {
 /// argument is read as the argument left out, and arguments that do not
 /// deserialize become an `invalid_argument` error the handler returns as
 /// an envelope, instead of a plain tool error.
-pub struct Args<T>(pub Result<T, ErrorInfo>);
+/// The second field is the arguments as sent, with nulls dropped, for
+/// [`complete_next_step`].
+pub struct Args<T>(pub Result<T, ErrorInfo>, pub serde_json::Value);
 
 /// Drop object members whose value is null, at every depth.
 fn drop_nulls(value: serde_json::Value) -> serde_json::Value {
@@ -172,13 +174,15 @@ impl<S, T: serde::de::DeserializeOwned> tower_mcp::extract::FromToolRequest<S> f
         _state: &S,
         args: &serde_json::Value,
     ) -> Result<Self, Self::Rejection> {
+        let raw = drop_nulls(args.clone());
         Ok(Args(
-            serde_json::from_value(drop_nulls(args.clone())).map_err(|e| {
+            serde_json::from_value(raw.clone()).map_err(|e| {
                 ErrorInfo::new(
                     ErrorCode::InvalidArgument,
                     format!("invalid arguments: {e}"),
                 )
             }),
+            raw,
         ))
     }
 }
@@ -407,10 +411,10 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .output_schema_for::<Envelope>()
         .extractor_handler(
             Arc::clone(&app),
-            |State(app): State<Arc<App>>, ctx: Context, Args(args): Args<AskInput>| async move {
+            |State(app): State<Arc<App>>, ctx: Context, Args(args, sent): Args<AskInput>| async move {
                 let input = take_args!(args);
                 let envelope = ask(&app, &ctx, input).await;
-                envelope_result(&envelope)
+                envelope_result(&complete_next_step(envelope, "secondo_ask", &sent))
             },
         )
         .build();
@@ -429,10 +433,10 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .output_schema_for::<Envelope>()
         .extractor_handler(
             Arc::clone(&app),
-            |State(app): State<Arc<App>>, ctx: Context, Args(args): Args<ReviewInput>| async move {
+            |State(app): State<Arc<App>>, ctx: Context, Args(args, sent): Args<ReviewInput>| async move {
                 let input = take_args!(args);
                 let envelope = crate::review::review(&app, &ctx, input).await;
-                envelope_result(&envelope)
+                envelope_result(&complete_next_step(envelope, "secondo_review", &sent))
             },
         )
         .build();
@@ -452,33 +456,36 @@ pub fn router(app: Arc<App>) -> McpRouter {
             Arc::clone(&app),
             |State(app): State<Arc<App>>,
              ctx: Context,
-             Args(args): Args<crate::delegate::DelegateInput>| async move {
+             Args(args, sent): Args<crate::delegate::DelegateInput>| async move {
                 let input = take_args!(args);
                 let envelope = crate::delegate::delegate(&app, &ctx, input).await;
-                envelope_result(&envelope)
+                envelope_result(&complete_next_step(envelope, "secondo_delegate", &sent))
             },
         )
         .build();
 
-    let challenge = ToolBuilder::new("secondo_challenge")
-        .title("Challenge a plan or change")
-        .description(
-            "Paid: runs a model. Has Claude Code or Codex argue against a subject: a plan or \
+    let challenge =
+        ToolBuilder::new("secondo_challenge")
+            .title("Challenge a plan or change")
+            .description(
+                "Paid: runs a model. Has Claude Code or Codex argue against a subject: a plan or \
              decision as text, files, or git changes as in secondo_review. Returns a verdict \
              (approve, needs_attention, block), findings, and the assumptions it tested. \
              Read-only. Holds up to wait_seconds like secondo_ask.",
-        )
-        .read_only()
-        .output_schema_for::<Envelope>()
-        .extractor_handler(
-            Arc::clone(&app),
-            |State(app): State<Arc<App>>, ctx: Context, Args(args): Args<ChallengeInput>| async move {
-                let input = take_args!(args);
-                let envelope = crate::review::challenge(&app, &ctx, input).await;
-                envelope_result(&envelope)
-            },
-        )
-        .build();
+            )
+            .read_only()
+            .output_schema_for::<Envelope>()
+            .extractor_handler(
+                Arc::clone(&app),
+                |State(app): State<Arc<App>>,
+                 ctx: Context,
+                 Args(args, sent): Args<ChallengeInput>| async move {
+                    let input = take_args!(args);
+                    let envelope = crate::review::challenge(&app, &ctx, input).await;
+                    envelope_result(&complete_next_step(envelope, "secondo_challenge", &sent))
+                },
+            )
+            .build();
 
     let job_status = ToolBuilder::new("secondo_job_status")
         .title("Job status")
@@ -487,7 +494,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .output_schema_for::<JobStatusOutput>()
         .extractor_handler(
             Arc::clone(&app),
-            |State(app): State<Arc<App>>, Args(args): Args<JobStatusInput>| async move {
+            |State(app): State<Arc<App>>, Args(args, _): Args<JobStatusInput>| async move {
                 let input = take_args!(args);
                 match job_status(&app, input) {
                     Ok(output) => CallToolResult::from_serialize(&output),
@@ -506,7 +513,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .output_schema_for::<Envelope>()
         .extractor_handler(
             Arc::clone(&app),
-            |State(app): State<Arc<App>>, ctx: Context, Args(args): Args<JobResultInput>| async move {
+            |State(app): State<Arc<App>>, ctx: Context, Args(args, _): Args<JobResultInput>| async move {
                 let input = take_args!(args);
                 if let Err(e) = refuse_unknown(&input.unknown, "", "") {
                     return envelope_result(&Envelope::error(e));
@@ -534,7 +541,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .output_schema_for::<Envelope>()
         .extractor_handler(
             Arc::clone(&app),
-            |State(app): State<Arc<App>>, Args(args): Args<JobCancelInput>| async move {
+            |State(app): State<Arc<App>>, Args(args, _): Args<JobCancelInput>| async move {
                 let input = take_args!(args);
                 if let Err(e) = refuse_unknown(&input.unknown, "", "") {
                     return envelope_result(&Envelope::error(e));
@@ -576,7 +583,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
             .extractor_handler(
                 Arc::clone(&app),
                 |State(app): State<Arc<App>>,
-                 Args(args): Args<crate::config_tool::ConfigInput>| async move {
+                 Args(args, _): Args<crate::config_tool::ConfigInput>| async move {
                     let input = take_args!(args);
                     // A server inside a job reads config but never changes it:
                     // a backend could otherwise turn on allow_full_access.
@@ -1033,6 +1040,35 @@ fn ask_prompt(question: &str, context: Option<&str>) -> String {
 
 /// The envelope as structured content, with a Markdown rendering as the
 /// text block. Failed calls set `isError`; a running job is not an error.
+/// Make an error's `next_step` that calls `tool` again a complete call:
+/// the arguments as sent, with the step's arguments laid over them (a null
+/// removes one). Steps that name another tool are complete already.
+pub(crate) fn complete_next_step(
+    mut envelope: Envelope,
+    tool: &str,
+    sent: &serde_json::Value,
+) -> Envelope {
+    if let Some(step) = envelope
+        .error
+        .as_mut()
+        .and_then(|e| e.next_step.as_mut())
+        .filter(|s| s.tool.as_deref() == Some(tool))
+        && let (Some(serde_json::Value::Object(change)), serde_json::Value::Object(sent)) =
+            (step.arguments.as_ref(), sent)
+    {
+        let mut call = sent.clone();
+        for (k, v) in change {
+            if v.is_null() {
+                call.remove(k);
+            } else {
+                call.insert(k.clone(), v.clone());
+            }
+        }
+        step.arguments = Some(serde_json::Value::Object(call));
+    }
+    envelope
+}
+
 fn envelope_result(envelope: &Envelope) -> Result<CallToolResult, tower_mcp::Error> {
     let mut result = CallToolResult::from_serialize(envelope)?;
     result.content = vec![Content::text(render_markdown(envelope))];

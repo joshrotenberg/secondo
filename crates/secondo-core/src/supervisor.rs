@@ -500,10 +500,10 @@ impl Supervisor {
             cleanup(&mut on_finish);
             return Err(ErrorInfo::new(
                 ErrorCode::ConcurrencyLimit,
-                format!(
-                    "{} jobs are already running, the most allowed at once",
-                    self.max_jobs()
-                ),
+                match self.max_jobs() {
+                    1 => "1 job is already running, the most allowed at once".to_string(),
+                    n => format!("{n} jobs are already running, the most allowed at once"),
+                },
             )
             .next_step(NextStep::tool("secondo_job_status", serde_json::json!({}))));
         }
