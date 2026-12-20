@@ -4107,7 +4107,7 @@ async fn backends_pins_a_project_to_one_provider() {
             .unwrap()
             .ends_with(".secondo.toml")
     );
-    assert_eq!(selection["strategy"], "cross_provider");
+    assert_eq!(selection["strategy"], "list_order");
     assert_eq!(selection["default"]["backend"], "claude", "{out}");
 
     // No backend named: Claude Code runs, and native is skipped.
@@ -4192,16 +4192,14 @@ async fn a_signed_out_default_gives_way_to_the_host_provider() {
         envelope["job"]["resolved"]["skipped"],
         json!([{"backend": "codex", "reason": "signed_out"}])
     );
-    // `mode: cross` leaves only Codex: it runs though signed out, so the
-    // job reports the real sign-in error.
-    let (envelope, _, _) = server
+    // `mode: cross` leaves only Codex, which is signed out while Claude
+    // can run: refused with the reason, not run signed out.
+    let (envelope, is_error, _) = server
         .call("secondo_review", json!({"mode": "cross"}))
         .await;
-    assert_eq!(envelope["job"]["backend"], "codex", "{envelope}");
-    assert_eq!(
-        envelope["job"]["resolved"]["skipped"],
-        json!([{"backend": "claude", "reason": "mode"}])
-    );
+    assert!(is_error, "{envelope}");
+    let message = envelope["error"]["message"].as_str().unwrap();
+    assert!(message.contains("codex is signed out"), "{message}");
     server.close().await;
 }
 

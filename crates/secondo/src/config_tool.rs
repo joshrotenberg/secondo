@@ -25,7 +25,14 @@ pub enum Scope {
 
 /// The settings whose value is a list of strings. `SetRequest::value`'s
 /// description names them too; a test keeps the two in step.
-const LIST_KEYS: [&str; 2] = ["backends", "delegate.worktree_copy"];
+const LIST_KEYS: [&str; 6] = [
+    "backends",
+    "ask.backends",
+    "review.backends",
+    "challenge.backends",
+    "delegate.backends",
+    "delegate.worktree_copy",
+];
 
 /// A change to one setting.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -35,8 +42,9 @@ pub struct SetRequest {
     /// `hooks.stop_review`, `review.codex.effort`.
     pub key: String,
     /// The new value: a string, number or boolean, or a list of strings
-    /// for `backends` and `delegate.worktree_copy`. `null`, or leaving it
-    /// out, removes the key.
+    /// for `backends`, `ask.backends`, `review.backends`,
+    /// `challenge.backends`, `delegate.backends` and
+    /// `delegate.worktree_copy`. `null`, or leaving it out, removes the key.
     #[serde(default)]
     pub value: Value,
     /// The file to change. Default `user`. `max_jobs`, `idle_timeout_seconds`,
@@ -337,7 +345,7 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
         .map_err(|e| invalid(format!("{} is not valid TOML: {e}", path.display())))?;
     if req.value.is_array() && !LIST_KEYS.contains(&req.key.as_str()) {
         return Err(invalid(format!(
-            "{} does not take a list; only backends and delegate.worktree_copy do",
+            "{} does not take a list; only backends, <tool>.backends and delegate.worktree_copy do",
             req.key
         )));
     }
@@ -655,6 +663,25 @@ mod tests {
             secondo_backends::BackendKind::Codex
         ));
         assert!(c.backends_source().ends_with(".secondo.toml"));
+        // A tool's own list too.
+        let out = run(
+            Some(&user),
+            &ws,
+            Some(&set(
+                "review.backends",
+                serde_json::json!(["codex", "claude"]),
+                Scope::Repository,
+            )),
+        );
+        assert!(out.ok, "{:?}", out.error);
+        let c = crate::config::load(Some(&user), Some(&ws)).unwrap();
+        assert_eq!(
+            c.backends_for(crate::config::Verb::Review),
+            Some(vec![
+                secondo_backends::BackendKind::Codex,
+                secondo_backends::BackendKind::Claude
+            ])
+        );
         // An empty list is a config error, so it is refused.
         let out = run(
             Some(&user),

@@ -72,6 +72,9 @@ pub async fn render_selection(
         None => out.push_str("  allowed: every backend\n"),
     }
     let s = crate::serve::selection_for(config, probe, Some("claude-code")).await;
+    for (verb, list) in &s.lists {
+        let _ = writeln!(out, "  {verb}: allowed {} ({verb}.backends)", names(list));
+    }
     for (verb, b) in &s.configured {
         let _ = writeln!(out, "  {verb}: {} (configured)", b.program());
     }
@@ -80,7 +83,7 @@ pub async fn render_selection(
         ("from Codex", "codex-mcp-client"),
     ] {
         let s = crate::serve::selection_for(config, probe, Some(host)).await;
-        let _ = writeln!(out, "  default {label}: {}", s.default.reason);
+        let _ = writeln!(out, "  review default {label}: {}", s.default.reason);
     }
     out
 }

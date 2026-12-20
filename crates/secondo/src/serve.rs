@@ -135,7 +135,7 @@ pub struct BackendsOutput {
 /// `backends`; this adds what config allows and what the default picks.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Selection {
-    /// The backends `backends` allows; `null` allows every one.
+    /// The top-level `backends` list, in order; `null` allows every one.
     pub allowed: Option<Vec<BackendKind>>,
     /// The file that sets `backends`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -143,11 +143,15 @@ pub struct Selection {
     /// A configured `default_backend` or per-tool backend that wins over
     /// the strategy, by tool (`ask`, `review`, `challenge`, `delegate`).
     pub configured: std::collections::BTreeMap<String, BackendKind>,
-    /// The strategy: `cross_provider` (the provider that is not the host,
-    /// then the host's own).
+    /// A tool's own `backends` list, which wins over `allowed` for it, by
+    /// tool.
+    pub lists: std::collections::BTreeMap<String, Vec<BackendKind>>,
+    /// For a review: `list_order` (the `backends` order) or
+    /// `cross_provider` (the provider that is not the host, then the
+    /// host's own).
     pub strategy: String,
-    /// What the strategy picks for a call that names no backend and has
-    /// none configured.
+    /// What a review that names no backend, with none configured, would
+    /// use.
     pub default: DefaultChoice,
 }
 
@@ -1128,6 +1132,13 @@ pub(crate) async fn selection_for(
     .into_iter()
     .filter_map(|(name, verb)| config.backend(verb).map(|b| (name.to_string(), b)))
     .collect();
+    let lists = [Verb::Ask, Verb::Review, Verb::Challenge, Verb::Delegate]
+        .into_iter()
+        .filter_map(|verb| {
+            let own = config.backends_for(verb);
+            (own != config.backends()).then(|| own.map(|l| (verb.name().to_string(), l)))?
+        })
+        .collect();
     let default = match default_choice(host, probe, config, Verb::Review, Mode::Any).await {
         Ok((d, _)) | Err((d, _)) => d,
     };
@@ -1135,7 +1146,12 @@ pub(crate) async fn selection_for(
         allowed: config.backends(),
         allowed_by: config.backends().map(|_| config.backends_source()),
         configured,
-        strategy: "cross_provider".into(),
+        lists,
+        strategy: if config.backends_for(Verb::Review).is_some() {
+            "list_order".into()
+        } else {
+            "cross_provider".into()
+        },
         default,
     }
 }
@@ -1389,6 +1405,37 @@ pub(crate) async fn default_choice(
             }
         }
     }
+    // A signed-out backend runs only when nothing usable is left at all: a
+    // usable backend that `mode` excluded means the mode is the problem.
+    if fallback.is_some() && mode != Mode::Any {
+        for s in skipped.iter().filter(|s| s.reason == "mode") {
+            let Some(kind) = ALL.iter().copied().find(|k| k.program() == s.backend) else {
+                continue;
+            };
+            if let Ok(path) = executable(kind, probe)
+                && !signed_out(kind, &path, probe).await
+            {
+                let which = if mode == Mode::Cross {
+                    "cross"
+                } else {
+                    "fresh"
+                };
+                return none(
+                    format!("none: the {which} backend is signed out"),
+                    ErrorInfo::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "`mode` {which}: {} is signed out, and {} can run but is not {which}; sign in, or change `mode`",
+                            fallback
+                                .as_ref()
+                                .map_or("the backend", |(k, _)| k.program()),
+                            kind.program()
+                        ),
+                    ),
+                );
+            }
+        }
+    }
     if let Some((kind, path)) = fallback {
         let mut reason = format!(
             "{}: every allowed backend that is installed is signed out",
@@ -1449,6 +1496,9 @@ pub(crate) enum Source {
     Continued,
     /// `native`, which runs on Codex.
     Native,
+    /// `default_backend` or a per-tool `backend` in the config: a
+    /// preference that gives way to `mode`.
+    Configured,
 }
 
 /// The backend to request: the continued job's, else the call's, else the
@@ -1462,7 +1512,7 @@ pub(crate) fn requested(
     continued
         .map(|k| (k, Source::Continued))
         .or(call.map(|k| (k, Source::Call)))
-        .or(config.map(|k| (k, Source::Call)))
+        .or(config.map(|k| (k, Source::Configured)))
 }
 
 /// The requested backend, or [`default_choice`]. A requested backend that
@@ -1476,12 +1526,22 @@ pub(crate) async fn choose_backend(
     probe: &ProbeConfig,
     config: &crate::config::Config,
 ) -> Result<Chosen, ErrorInfo> {
+    // A configured backend that does not fit `mode` gives way to it.
+    let requested = requested.filter(|(kind, source)| {
+        !(*source == Source::Configured && mode != Mode::Any && !fits(mode, host, *kind))
+    });
     let Some((kind, source)) = requested else {
         return default_choice(host, probe, config, verb, mode)
             .await
             .map(|(_, c)| c)
             .map_err(|(_, e)| e);
     };
+    if source == Source::Continued && mode != Mode::Any {
+        return Err(ErrorInfo::new(
+            ErrorCode::InvalidArgument,
+            "`mode` does not apply with `continue_from`, which resumes an existing session; leave out one of them",
+        ));
+    }
     if !config.allows_for(verb, kind) {
         let names: Vec<_> = config
             .backends_for(verb)
@@ -1492,7 +1552,7 @@ pub(crate) async fn choose_backend(
         let (allowed, kind_name) = (names.join(", "), kind.program());
         let where_ = config.backends_source_for(verb);
         let message = match source {
-            Source::Call => format!(
+            Source::Call | Source::Configured => format!(
                 "{where_} allows only {allowed}, so {kind_name} is not used; \
                  leave out `backend`, or change the list with secondo_config"
             ),
@@ -2614,6 +2674,48 @@ mod tests {
             "{}",
             err.message
         );
+
+        // A configured backend gives way to `mode`; a continuation does not
+        // take one.
+        let configured: crate::config::File =
+            toml::from_str("default_backend = \"claude\"").unwrap();
+        let configured = crate::config::Config::from_file(configured);
+        let chosen = choose_backend(
+            requested(None, None, configured.backend(Verb::Review)),
+            Mode::Cross,
+            Verb::Review,
+            Some("claude-code"),
+            &signed_in,
+            &configured,
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen.kind, BackendKind::Codex);
+        let err = choose_backend(
+            requested(Some(BackendKind::Claude), None, None),
+            Mode::Fresh,
+            Verb::Ask,
+            Some("claude-code"),
+            &signed_in,
+            &all,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("continue_from"), "{}", err.message);
+
+        // `mode: cross` with the only cross backend signed out and Claude
+        // usable is refused, not run signed out.
+        let err = choose_backend(
+            None,
+            Mode::Cross,
+            Verb::Review,
+            Some("claude-code"),
+            &both,
+            &all,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("signed out"), "{}", err.message);
     }
 
     #[test]
@@ -2629,7 +2731,7 @@ mod tests {
         );
         assert_eq!(
             requested(None, None, Some(Codex)),
-            Some((Codex, Source::Call))
+            Some((Codex, Source::Configured))
         );
         assert_eq!(requested(None, None, None), None);
     }

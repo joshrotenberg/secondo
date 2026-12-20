@@ -114,8 +114,11 @@ provider other than the host's (a different model), `fresh` for the host's
 own provider in a new process (the same model without the session's
 context), or `any`, the default. Both are supported setups: a fresh context
 gives an independent view, and a different provider adds a second model. A
-`mode` that no allowed backend meets, a `backend` that contradicts it, or a
-`mode` from a client that does not say which host it is, is refused.
+configured `default_backend` or per-tool `backend` that does not fit the
+`mode` gives way to it. Refused: a `mode` that no allowed backend meets, or
+whose only backend is signed out while another can run; a `backend` that
+contradicts it; a `mode` with `continue_from`; and a `mode` from a client
+that does not say which host it is.
 
 Every job records how it was chosen in `job.resolved`: `mode` is `cross` or
 `fresh` (absent when the host is not known), and `skipped` lists the
@@ -123,8 +126,8 @@ backends passed over, each with a reason: `not_installed`, `signed_out`,
 `not_allowed` or `mode`.
 
 `secondo_backends` reports each layer: installed and sign-in state per
-backend, and under `selection` the allowed list, any configured backends, and
-the default with its reason. `secondo doctor` prints the same. `native` is
+backend, and under `selection` the top-level list, each tool's own list, any
+configured backends, the strategy, and the review default with its reason. `secondo doctor` prints the same. `native` is
 Codex's built-in reviewer and applies only to Codex.
 
 ## Jobs
