@@ -335,122 +335,196 @@ fn act_on(
     if present != Some(false) {
         warnings.extend(run(plugin_step)?);
     }
-    if host == Host::Claude {
-        let paths = crate::hosts::SetupPaths::from_env();
-        let mut left = crate::hosts::claude_installs(paths.claude_dir.as_deref());
-        // A dry run removed nothing: discount the install it would remove.
-        if dry_run
-            && present == Some(true)
-            && let Some(v) = left.as_mut()
-        {
-            v.pop();
+    if host == Host::Codex {
+        if marketplace_present(host) == Some(false) {
+            if present == Some(false) {
+                nothing();
+            }
+            return Ok(warnings);
         }
-        match left {
-            Some(v) if v.is_empty() => {}
-            Some(v) => {
-                if present == Some(false) {
-                    nothing();
-                }
-                outln!(
-                    "Kept the {MARKETPLACE_NAME} marketplace: Claude Code still has {} other install(s) of secondo, in another scope or project.",
-                    v.len()
-                );
-                return Ok(warnings);
-            }
-            None => {
-                warnings.push(format!(
-                    "kept the {MARKETPLACE_NAME} marketplace: could not read Claude Code's installed plugins to tell whether another scope uses it"
-                ));
-                return Ok(warnings);
-            }
-        }
-    }
-    // Where the marketplace is to be removed. Claude Code: no install is
-    // left, so from the user scope, where every install adds it, as well as
-    // the project or local scope this call names. Its project files are
-    // left alone unless the call names them.
-    let marketplace_steps: Vec<Step> = match host {
-        Host::Codex if marketplace_present(host) == Some(false) => Vec::new(),
-        Host::Codex => marketplace_step.to_vec(),
-        Host::Claude => {
-            let remove = |s: Scope| {
-                step(
-                    &["plugin", "marketplace", "remove", MARKETPLACE_NAME],
-                    Some(s),
-                    true,
-                )
-            };
-            let mut steps = Vec::new();
-            if marketplace_present(host) != Some(false) {
-                steps.push(remove(Scope::User));
-            }
-            if let Some(s @ (Scope::Project | Scope::Local)) = scope {
-                steps.push(remove(s));
-            }
-            steps
-        }
-    };
-    if marketplace_steps.is_empty() {
         if present == Some(false) {
-            nothing();
+            outln!(
+                "secondo's plugin is not installed in {place}; removing the {MARKETPLACE_NAME} marketplace it left."
+            );
         }
+        warnings.extend(run(marketplace_step)?);
         return Ok(warnings);
     }
+
+    // Claude Code declares the marketplace per settings scope and drops its
+    // copy, and with it every install from it, when the last declaration
+    // goes. A project or local declaration has no other user once that
+    // scope's plugin is gone, but it goes while other installs are left
+    // only if the user declaration stays to carry them. The user one is
+    // kept while any install is left.
+    let remove = |s: Scope| {
+        step(
+            &["plugin", "marketplace", "remove", MARKETPLACE_NAME],
+            Some(s),
+            true,
+        )
+    };
+    let mut marketplace_steps = Vec::new();
+    let paths = crate::hosts::SetupPaths::from_env();
+    let mut left = crate::hosts::claude_installs(paths.claude_dir.as_deref());
+    // A dry run removed nothing: discount the install it would remove.
+    if dry_run
+        && present == Some(true)
+        && let Some(v) = left.as_mut()
+    {
+        v.pop();
+    }
+    let mut kept = None;
+    let others_left = !matches!(&left, Some(v) if v.is_empty());
+    if let Some(s @ (Scope::Project | Scope::Local)) = scope
+        && claude_declared(s) != Some(false)
+    {
+        // A scope whose settings are the same file (CLAUDE_CONFIG_DIR set
+        // to the project's .claude) loses its declaration with this one.
+        let file = claude_settings(s);
+        let another = [Scope::User, Scope::Project, Scope::Local]
+            .into_iter()
+            .filter(|&o| o != s)
+            .filter(|&o| match (claude_settings(o), &file) {
+                (Some(a), Some(b)) => !same_dir(&a, b),
+                _ => true,
+            })
+            .any(|o| claude_declared(o) == Some(true));
+        if !others_left || another {
+            marketplace_steps.push(remove(s));
+        } else {
+            outln!(
+                "Kept the {MARKETPLACE_NAME} marketplace in claude's {} scope: other installs of secondo use it, and no other settings scope here declares it.",
+                s.as_str()
+            );
+        }
+    }
+    match left {
+        Some(v) if v.is_empty() => {
+            if claude_declared(Scope::User) != Some(false) {
+                marketplace_steps.push(remove(Scope::User));
+            }
+        }
+        Some(v) => kept = Some(v.len()),
+        None => warnings.push(format!(
+            "kept the {MARKETPLACE_NAME} marketplace in Claude Code's user settings: could not read Claude Code's installed plugins to tell whether another scope uses it"
+        )),
+    }
     if present == Some(false) {
-        outln!(
-            "secondo's plugin is not installed in {place}; removing the {MARKETPLACE_NAME} marketplace it left."
-        );
+        if marketplace_steps.is_empty() {
+            nothing();
+        } else {
+            outln!(
+                "secondo's plugin is not installed in {place}; removing the {MARKETPLACE_NAME} marketplace it left."
+            );
+        }
     }
     warnings.extend(run(&marketplace_steps)?);
+    if let Some(n) = kept
+        && claude_declared(Scope::User) != Some(false)
+    {
+        outln!(
+            "Kept the {MARKETPLACE_NAME} marketplace in Claude Code's user settings: Claude Code still has {n} other install(s) of secondo, in another scope or project."
+        );
+    }
     Ok(warnings)
 }
 
-/// Whether the host still has secondo's marketplace: for Codex, in its
-/// config.toml; for Claude Code, at user level (declared in its user
-/// settings, or in its list of cloned marketplaces). `None` when that
-/// cannot be told.
-fn marketplace_present(host: Host) -> Option<bool> {
-    let paths = crate::hosts::SetupPaths::from_env();
-    match host {
-        Host::Codex => {
-            let path = paths.codex_home?.join("config.toml");
-            if !path.exists() {
-                return Some(false);
-            }
-            let table: toml::Table = toml::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
-            Some(
-                table
-                    .get("marketplaces")
-                    .and_then(|m| m.get(MARKETPLACE_NAME))
-                    .is_some(),
-            )
-        }
-        Host::Claude => {
-            let dir = paths.claude_dir?;
-            // A missing file holds nothing; one that cannot be read or
-            // parsed cannot tell.
-            let has = |path: std::path::PathBuf, key: Option<&str>| -> Option<bool> {
-                let text = match std::fs::read_to_string(path) {
-                    Ok(t) => t,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
-                    Err(_) => return None,
-                };
-                let value = serde_json::from_str::<serde_json::Value>(&text).ok()?;
-                let table = match key {
-                    Some(k) => &value[k],
-                    None => &value,
-                };
-                Some(table.get(MARKETPLACE_NAME).is_some())
-            };
-            let settings = has(dir.join("settings.json"), Some("extraKnownMarketplaces"));
-            let known = has(dir.join("plugins").join("known_marketplaces.json"), None);
-            match (settings, known) {
-                (Some(true), _) | (_, Some(true)) => Some(true),
-                (Some(false), Some(false)) => Some(false),
-                _ => None,
-            }
-        }
+/// Whether Claude Code's settings for `scope` declare secondo's marketplace:
+/// the user settings, the project settings of the current directory, or the
+/// local settings where Claude Code writes them: at the root of the main
+/// checkout of the current directory's git repository (also from a linked
+/// worktree), beside the project settings on Windows and outside git.
+/// `extraKnownMarketplaces` wins over its alias `additionalMarketplaces`.
+/// `None` when that cannot be told.
+fn claude_declared(scope: Scope) -> Option<bool> {
+    let path = claude_settings(scope)?;
+    // Only a regular file is read: a FIFO would block.
+    match std::fs::metadata(&path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
     }
+    let text = std::fs::read_to_string(path).ok()?;
+    let value = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    let table = match value.get("extraKnownMarketplaces") {
+        Some(t) => t,
+        None => &value["additionalMarketplaces"],
+    };
+    Some(table.get(MARKETPLACE_NAME).is_some())
+}
+
+/// Whether two paths name the same file or directory.
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// The settings file Claude Code uses for `scope` here; see
+/// [`claude_declared`].
+fn claude_settings(scope: Scope) -> Option<PathBuf> {
+    Some(match scope {
+        Scope::User => crate::hosts::SetupPaths::from_env()
+            .claude_dir?
+            .join("settings.json"),
+        Scope::Project => std::env::current_dir().ok()?.join(".claude/settings.json"),
+        Scope::Local => {
+            local_settings_dir(std::env::current_dir().ok()?).join(".claude/settings.local.json")
+        }
+    })
+}
+
+/// Where Claude Code keeps the local settings for `cwd`; see
+/// [`claude_declared`].
+fn local_settings_dir(cwd: PathBuf) -> PathBuf {
+    if cfg!(windows) {
+        return cwd;
+    }
+    let mut cmd = secondo_core::git::git_command(&cwd);
+    cmd.args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let common = secondo_core::git::run_git(cmd, std::time::Duration::from_secs(10))
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim_end()));
+    match common {
+        // A non-bare repository: the main checkout is the parent of `.git`,
+        // unless that is the home directory, where Claude Code falls back to
+        // the current directory. (Its fallback for a root owned by another
+        // user is not followed.)
+        Some(dir) if dir.file_name().is_some_and(|n| n == ".git") => {
+            let root = dir.parent().map(std::path::Path::to_path_buf);
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            match root {
+                Some(r) if home.as_ref().is_none_or(|h| !same_dir(h, &r)) => r,
+                _ => cwd,
+            }
+        }
+        _ => cwd,
+    }
+}
+
+/// Whether Codex's config.toml still has secondo's marketplace. `None`
+/// when that cannot be told.
+fn marketplace_present(host: Host) -> Option<bool> {
+    debug_assert_eq!(host, Host::Codex);
+    let path = crate::hosts::SetupPaths::from_env()
+        .codex_home?
+        .join("config.toml");
+    if !path.exists() {
+        return Some(false);
+    }
+    let table: toml::Table = toml::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+    Some(
+        table
+            .get("marketplaces")
+            .and_then(|m| m.get(MARKETPLACE_NAME))
+            .is_some(),
+    )
 }
 
 fn act(action: Action, hosts: &[Host], scope: Option<Scope>, dry_run: bool) -> ExitCode {
