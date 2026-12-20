@@ -453,6 +453,13 @@ fn claude_declared(scope: Scope) -> Option<bool> {
     Some(table.get(MARKETPLACE_NAME).is_some())
 }
 
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
 /// Where Claude Code keeps the local settings for `cwd`; see
 /// [`claude_declared`].
 fn local_settings_dir(cwd: PathBuf) -> PathBuf {
@@ -468,11 +475,18 @@ fn local_settings_dir(cwd: PathBuf) -> PathBuf {
         .filter(|o| o.status.success())
         .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim_end()));
     match common {
-        // A non-bare repository: the main checkout is the parent of `.git`.
-        Some(dir) if dir.file_name().is_some_and(|n| n == ".git") => dir
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or(cwd),
+        // A non-bare repository: the main checkout is the parent of `.git`,
+        // unless that is the home directory, where Claude Code falls back to
+        // the current directory. (Its fallback for a root owned by another
+        // user is not followed.)
+        Some(dir) if dir.file_name().is_some_and(|n| n == ".git") => {
+            let root = dir.parent().map(std::path::Path::to_path_buf);
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            match root {
+                Some(r) if home.as_ref().is_none_or(|h| !same_dir(h, &r)) => r,
+                _ => cwd,
+            }
+        }
         _ => cwd,
     }
 }

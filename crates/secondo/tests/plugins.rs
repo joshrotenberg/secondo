@@ -538,8 +538,18 @@ fn plugin_uninstall_all_hosts_and_scope() {
             .unwrap()
             .success()
     );
-    std::fs::create_dir_all(repo.join(".claude")).unwrap();
-    std::fs::write(repo.join(".claude").join("settings.local.json"), declared).unwrap();
+    // On Windows Claude Code keeps them beside the project settings.
+    let local_dir = if cfg!(windows) {
+        repo.join("sub")
+    } else {
+        repo.clone()
+    };
+    std::fs::create_dir_all(local_dir.join(".claude")).unwrap();
+    std::fs::write(
+        local_dir.join(".claude").join("settings.local.json"),
+        declared,
+    )
+    .unwrap();
     std::fs::write(
         plugins.join("installed_plugins.json"),
         serde_json::json!({"version": 2, "plugins": {"secondo@secondo": [
@@ -572,6 +582,41 @@ fn plugin_uninstall_all_hosts_and_scope() {
         stdout.contains("$ claude plugin marketplace remove secondo --scope user\n"),
         "{stdout}"
     );
+    // A repository rooted at the home directory keeps its local settings
+    // in the current directory.
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(repo.join(".claude").join("settings.local.json")).unwrap();
+        std::fs::create_dir_all(repo.join("sub").join(".claude")).unwrap();
+        std::fs::write(
+            repo.join("sub").join(".claude").join("settings.local.json"),
+            declared,
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+            .args([
+                "plugin",
+                "uninstall",
+                "--host",
+                "claude",
+                "--scope",
+                "local",
+                "--dry-run",
+            ])
+            .current_dir(repo.join("sub"))
+            .env("HOME", &repo)
+            .env("CLAUDE_CONFIG_DIR", dir.path().join("claude-home"))
+            .env_remove("SECONDO_CLAUDE_BIN")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            stdout.contains("$ claude plugin marketplace remove secondo --scope local\n"),
+            "{stdout}"
+        );
+        std::fs::remove_dir_all(repo.join("sub").join(".claude")).unwrap();
+        std::fs::write(repo.join(".claude").join("settings.local.json"), declared).unwrap();
+    }
     let dry = |cwd: &std::path::Path, args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
             .args(["plugin", "uninstall", "--host", "claude", "--dry-run"])
@@ -615,7 +660,7 @@ fn plugin_uninstall_all_hosts_and_scope() {
     );
     let stdout = dry(&wt, &["--scope", "local"]);
     if cfg!(windows) {
-        assert!(!stdout.contains("--scope local\n$"), "{stdout}");
+        assert!(!stdout.contains("remove secondo --scope local"), "{stdout}");
     } else {
         assert!(
             stdout.contains("$ claude plugin marketplace remove secondo --scope local\n"),
@@ -626,7 +671,9 @@ fn plugin_uninstall_all_hosts_and_scope() {
     // Another declaration of the workspace (here local) carries the other
     // installs, so the project one goes without a user declaration.
     std::fs::write(&user_settings, "{}").unwrap();
+    std::fs::create_dir_all(repo.join(".claude")).unwrap();
     std::fs::write(repo.join(".claude").join("settings.json"), declared).unwrap();
+    std::fs::write(repo.join(".claude").join("settings.local.json"), declared).unwrap();
     std::fs::write(
         plugins.join("installed_plugins.json"),
         serde_json::json!({"version": 2, "plugins": {"secondo@secondo": [
