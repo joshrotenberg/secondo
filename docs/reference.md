@@ -212,14 +212,19 @@ allows reads of:
 - the review's diff, the paths a challenge names, and the repository's git
   directory;
 - what commands need: Codex's `:minimal` set, the Command Line Tools,
-  `/opt/homebrew`, `/usr/local`, `/nix`, and the Codex install.
+  `/opt/homebrew`, `/usr/local`, `/nix`, and the directories of the Codex
+  binary and the links to it (never your home directory itself or `/`).
 
-Everything else, including your home directory and `/tmp`, is denied, and
-nothing can be written. git in the job reads no user config. This does not
-apply on Windows, with `profile` (a config profile can set its own
-`sandbox_mode`, which turns permission profiles off), or with
-`sandbox: inherit`; the first two add a warning to the result. `secondo_ask`
-keeps the read-only sandbox.
+Everything else, including the rest of your home directory and `/tmp`, is
+denied, and nothing can be written. git in the job reads no user config or
+global ignore file. A path whose name Codex would read as a pattern (`[`,
+`*` and the like) cannot be granted, and the result warns about it.
+
+The job keeps the read-only sandbox, with a warning, on Windows, with
+`profile` (a config profile can set its own `sandbox_mode`, which turns
+permission profiles off), and with a Codex older than 0.179.0 or whose
+version cannot be read. `sandbox: inherit` keeps Codex's own config, and
+`secondo_ask` keeps the read-only sandbox.
 
 `native: true` runs Codex's built-in reviewer (`codex exec review`) on the
 same snapshot and maps its findings into the same schema. It always runs on

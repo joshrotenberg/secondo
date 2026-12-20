@@ -230,7 +230,7 @@ pub enum VersionStatus {
 }
 
 /// The leading `major.minor.patch` of a version string.
-fn parse_triple(version: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_triple(version: &str) -> Option<(u64, u64, u64)> {
     let mut parts = version
         .trim()
         .split(|c: char| !c.is_ascii_digit())

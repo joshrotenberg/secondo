@@ -322,7 +322,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
             } else {
                 read_paths
             },
-            git_dir: secondo_backends::ask::git_common_dir(&cwd).filter(|d| !d.starts_with(&cwd)),
+            git_dir: git::common_dir(&cwd).filter(|d| !d.starts_with(&cwd)),
         }),
         // Without it a Claude review or challenge would fall back to the
         // built-in file tools, which read anything (#363, #374).
@@ -357,6 +357,12 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
     let on_finish = cleanup.map(|(root, wt)| {
         Box::new(move || git::remove_worktree(&root, &wt)) as secondo_core::OnFinish
     });
+    // A Codex job is confined only on a version known to support it.
+    let cli_version = if backend == BackendKind::Codex && !inherit_sandbox {
+        secondo_backends::read_version(backend, &program).await.ok()
+    } else {
+        None
+    };
     let job = if let Some(target) = native {
         let req = NativeReviewRequest {
             program,
@@ -372,6 +378,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
             warnings,
             extra_args: common.extra_args.clone().unwrap_or_default(),
             inherit_sandbox,
+            cli_version,
         };
         match native_review_job(backend, req) {
             Some(job) => job,
@@ -400,7 +407,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
             effort: common.effort,
             profile: common.profile,
             codex_home: app.probe.codex_home.clone(),
-            cli_version: None,
+            cli_version,
             structured: Some(Structured {
                 schema: findings::schema(with_assumptions),
                 schema_file: slot.dir.join("schema.json"),
