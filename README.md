@@ -46,7 +46,6 @@ Then check the setup:
 secondo doctor
 ```
 
-
 `secondo doctor` reports which backend CLIs are installed, their versions and
 whether they are signed in. It runs only each CLI's `--version` and status
 command, never a model. It exits 1 when no backend is installed, when a
