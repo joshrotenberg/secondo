@@ -356,6 +356,39 @@ fn plugin_uninstall_all_hosts_and_scope() {
     assert!(stdout.contains("Kept the secondo marketplace"), "{stdout}");
     assert!(!claude_args.exists(), "nothing ran");
 
+    // A project install applies in the project's subdirectories.
+    let proj = dir.path().join("proj");
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(
+        plugins.join("installed_plugins.json"),
+        serde_json::json!({"version": 2, "plugins": {"secondo@secondo": [
+            {"scope": "project", "projectPath": proj}
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+        .args([
+            "plugin",
+            "uninstall",
+            "--host",
+            "claude",
+            "--scope",
+            "project",
+            "--dry-run",
+        ])
+        .current_dir(proj.join("src"))
+        .env("CLAUDE_CONFIG_DIR", dir.path().join("claude-home"))
+        .env_remove("SECONDO_CLAUDE_BIN")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("$ claude plugin uninstall secondo@secondo --scope project"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("marketplace remove secondo"), "{stdout}");
+
     // Unreadable install list: the marketplace stays, with a warning.
     std::fs::write(plugins.join("installed_plugins.json"), "{not json").unwrap();
     let (code, stdout, stderr) = secondo(
@@ -413,6 +446,14 @@ fn plugin_uninstall_all_hosts_and_scope() {
     assert_eq!(code, Some(0));
     assert!(
         stdout.contains("$ claude plugin install secondo@secondo --scope project"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Skipping codex"), "{stdout}");
+    assert!(!stdout.contains("$ codex"), "{stdout}");
+    let (code, stdout, _) = secondo(&["plugin", "install", "--host", "all", "--dry-run"], &[]);
+    assert_eq!(code, Some(0));
+    assert!(
+        stdout.contains("$ claude plugin install secondo@secondo\n"),
         "{stdout}"
     );
     assert!(

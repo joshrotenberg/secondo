@@ -247,9 +247,15 @@ fn installed(host: Host, scope: Option<Scope>) -> Option<bool> {
             let cwd = std::env::current_dir()
                 .ok()
                 .map(|d| crate::hosts::canonical(&d));
+            // An install applies to the directories inside its project, as
+            // `secondo doctor` reads it.
             Some(installs.iter().any(|(s, project)| {
                 s == target
-                    && (target == "user" || project.as_deref().map(crate::hosts::canonical) == cwd)
+                    && (target == "user"
+                        || match (project, &cwd) {
+                            (Some(p), Some(cwd)) => cwd.starts_with(crate::hosts::canonical(p)),
+                            _ => false,
+                        })
             }))
         }
         Host::Codex => crate::hosts::codex_installed(paths.codex_home.as_deref()),
@@ -440,6 +446,19 @@ fn run(action: Action, one: Option<Host>, scope: Option<Scope>, dry_run: bool) -
                 return ExitCode::FAILURE;
             }
         },
+    };
+    // A project or local scope narrows the request; Codex has only a
+    // user-wide plugin, so it is left out.
+    let hosts: Vec<Host> = if one.is_none() && matches!(scope, Some(Scope::Project | Scope::Local))
+    {
+        if hosts.contains(&Host::Codex) {
+            println!(
+                "Skipping codex: --scope project|local is for Claude Code, and Codex plugins are user-wide."
+            );
+        }
+        hosts.into_iter().filter(|h| *h != Host::Codex).collect()
+    } else {
+        hosts
     };
     act(action, &hosts, scope, dry_run)
 }
