@@ -78,12 +78,12 @@ pub struct Common {
     #[serde(default)]
     pub workspace: Option<String>,
     /// How long the call holds before returning a running job (0 to 600,
-    /// default 120).
+    /// default 120). A larger value is capped at 600.
     #[serde(default)]
     pub wait_seconds: Option<u64>,
     /// When `max_jobs` jobs are already running (on any server), wait up
     /// to this long for one to end before failing with `concurrency_limit`
-    /// (0 to 600, default 0).
+    /// (0 to 600, default 0; a larger value is capped at 600).
     #[serde(default)]
     pub wait_for_slot_seconds: Option<u64>,
     /// Hard limit on the whole job (default 1800).
