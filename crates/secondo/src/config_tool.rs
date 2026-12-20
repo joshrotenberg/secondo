@@ -574,6 +574,7 @@ mod tests {
         std::fs::write(&user, "# keep me\n[delegate]\nbranch_ttl_days = 3\n").unwrap();
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::write(ws.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
         let list = serde_json::json!([".env", "secrets/dev.json"]);
         let out = run(
             Some(&user),
@@ -638,6 +639,7 @@ mod tests {
         .unwrap();
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::write(ws.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::write(
             ws.join(".secondo.toml"),
             "default_backend = \"claude\"\n[codex]\nmodel = \"b\"\n",
@@ -666,6 +668,7 @@ mod tests {
         std::fs::write(&user, "# my defaults\nwait_seconds = 60 # short\n").unwrap();
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::write(ws.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::write(ws.join(".secondo.toml"), "wait_seconds = 30\n").unwrap();
 
         let out = run(

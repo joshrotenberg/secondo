@@ -531,10 +531,15 @@ pub fn user_path() -> Option<PathBuf> {
 
 /// The repository config file for a workspace: `.secondo.toml` at the
 /// repository root, or in the workspace when it is not in a repository.
+/// A root is a directory whose `.git` is a file (a linked worktree or
+/// submodule) or a directory with a `HEAD`, as git requires; an empty
+/// `.git` directory, which git does not take for a repository, is passed
+/// over.
 pub fn repo_path(workspace: &Path) -> PathBuf {
     let mut dir = Some(workspace);
     while let Some(d) = dir {
-        if d.join(".git").exists() {
+        let git = d.join(".git");
+        if git.is_file() || git.join("HEAD").is_file() {
             return d.join(REPO_FILE);
         }
         dir = d.parent();
@@ -723,6 +728,22 @@ mod tests {
             model.is_some() && effort.is_some() && profile.is_some(),
             "[{name}] lacks a key"
         );
+    }
+
+    #[test]
+    fn an_empty_git_directory_is_not_a_repository_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().join("outer");
+        let ws = outer.join("sample");
+        std::fs::create_dir_all(outer.join(".git")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        // #302: the empty marker is passed over.
+        assert_eq!(repo_path(&ws), ws.join(REPO_FILE));
+        // A real repository root, or a linked worktree's `.git` file, counts.
+        std::fs::write(outer.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(repo_path(&ws), outer.join(REPO_FILE));
+        std::fs::write(ws.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        assert_eq!(repo_path(&ws), ws.join(REPO_FILE));
     }
 
     #[test]
@@ -944,6 +965,7 @@ effort = "xhigh"
         );
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::create_dir_all(repo.join("sub")).unwrap();
         write(
             &repo,
@@ -991,6 +1013,7 @@ effort = "low"
         );
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
         write(
             &repo,
             REPO_FILE,
