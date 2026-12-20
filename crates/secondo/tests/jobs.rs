@@ -54,6 +54,17 @@ impl Server {
         if let Some((_, file)) = extra_env.iter().find(|(k, _)| *k == "TEST_GIT_READS_FILE") {
             command.args(["--file", file]);
         }
+        // A stored Codex login (placeholder values), so the default choice
+        // sees Codex as signed in; the fake answers `login status`.
+        let home = dir.join("codex-home");
+        if !extra_env.iter().any(|(k, _)| *k == "TEST_CODEX_SIGNED_OUT") {
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(
+                home.join("auth.json"),
+                r#"{"auth_mode":"chatgpt","tokens":{"id_token":"x"}}"#,
+            )
+            .unwrap();
+        }
         command
             .current_dir(&workspace)
             .env("SECONDO_STATE_DIR", dir.join("state"))
@@ -4077,5 +4088,79 @@ async fn a_dismissed_finding_is_not_raised_again_until_undone() {
     let (third, _, _) = server.call("secondo_review", json!({})).await;
     assert_eq!(third["result"]["findings"][0]["id"], "f-1", "{third}");
     assert!(third["result"].get("dismissed").is_none());
+    server.close().await;
+}
+
+#[tokio::test]
+async fn backends_pins_a_project_to_one_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    // Codex native review is configured, but the project allows Claude only.
+    std::fs::write(
+        work.join(".secondo.toml"),
+        "backends = [\"claude\"]\n[review]\nnative = true\n",
+    )
+    .unwrap();
+    let claude = format!("#version 2.1.353 (Claude Code)\n{CLAUDE_REVIEW}");
+    let codex = format!("#version codex-cli 0.177.4\n{CODEX_NATIVE}");
+    let mut server = Server::start(dir.path(), &claude, &codex, &[]).await;
+
+    let (out, _, _) = server.call("secondo_backends", json!({})).await;
+    let selection = &out["selection"];
+    assert_eq!(selection["allowed"], json!(["claude"]), "{out}");
+    assert!(
+        selection["allowed_by"]
+            .as_str()
+            .unwrap()
+            .ends_with(".secondo.toml")
+    );
+    assert_eq!(selection["strategy"], "cross_provider");
+    assert_eq!(selection["default"]["backend"], "claude", "{out}");
+
+    // No backend named: Claude Code runs, and native is skipped.
+    let (envelope, is_error, _) = server.call("secondo_review", json!({})).await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["backend"], "claude");
+    // Naming Codex, or asking for native, is refused with the file named.
+    for args in [json!({"backend": "codex"}), json!({"native": true})] {
+        let (envelope, is_error, _) = server.call("secondo_review", args).await;
+        assert!(is_error, "{envelope}");
+        assert_eq!(envelope["error"]["code"], "invalid_argument");
+        let message = envelope["error"]["message"].as_str().unwrap();
+        assert!(message.contains("allows only claude"), "{message}");
+        assert!(message.contains(".secondo.toml"), "{message}");
+    }
+    server.close().await;
+}
+
+#[tokio::test]
+async fn a_signed_out_default_gives_way_to_the_host_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let claude = format!("#version 2.1.353 (Claude Code)\n{CLAUDE_REVIEW}");
+    let codex = format!("#version codex-cli 0.177.4\n{CODEX_REVIEW}");
+    // No Codex login: the default from a Claude Code host is Claude Code.
+    let mut server = Server::start(
+        dir.path(),
+        &claude,
+        &codex,
+        &[
+            ("TEST_CODEX_SIGNED_OUT", "1"),
+            ("TEST_CLIENT_NAME", "claude-code"),
+        ],
+    )
+    .await;
+    let (out, _, _) = server.call("secondo_backends", json!({})).await;
+    assert_eq!(out["selection"]["default"]["backend"], "claude", "{out}");
+    assert!(
+        out["selection"]["default"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("codex is signed out"),
+        "{out}"
+    );
+    let (envelope, is_error, _) = server.call("secondo_review", json!({})).await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["backend"], "claude");
     server.close().await;
 }

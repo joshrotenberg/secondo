@@ -252,6 +252,12 @@ async fn real_main(command: Cmd) -> ExitCode {
             };
             out!("{}", doctor::render(&probes));
             let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let loaded =
+                config::load(config::user_path().as_deref(), Some(&cwd)).unwrap_or_default();
+            out!(
+                "{}",
+                doctor::render_selection(&loaded, &secondo_backends::ProbeConfig::from_env()).await
+            );
             let (report, setup_ok) = hosts::render_setup(
                 &hosts::SetupPaths::from_env(),
                 &cwd,

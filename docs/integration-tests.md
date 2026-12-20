@@ -54,6 +54,7 @@ model describing what it saw.
 | ID | Area | Fixture | Call | Backend | Pass when | Host prompt |
 |---|---|---|---|---|---|---|
 | B1 | backends | any | `secondo_backends` | both | the backend is installed and signed in | "Which secondo backends are ready?" |
+| B2 | backends | calc | `secondo_config` set `backends` to the host's provider in the repository file, then `secondo_backends`, then `secondo_review` with no `backend`, then with the other `backend`; finally remove the setting | both | `selection.allowed` lists one; the review runs on the host's provider; the other `backend` is refused with `invalid_argument` naming the file | "Use only Claude for secondo in this project." |
 | A1 | ask | calc | `secondo_ask` "What does avg return for [2,4]?" | both | completed; answer contains 4 | "Ask secondo what avg in m.py returns for [2,4]." |
 | A2 | ask | calc | A1 again with `continue_from` = A1's job, "And for [1,2,3]?" | both | completed; answer contains 3 | "Continue that secondo job: and for [1,2,3]?" |
 | A3 | ask | calc | `secondo_ask` with `from_job` = R1's job | both | completed; non-empty answer | "Ask secondo which finding from that review matters most." |

@@ -51,6 +51,40 @@ pub fn render(probes: &[Probe]) -> String {
     out
 }
 
+/// How a call that names no backend picks one, from each host.
+pub async fn render_selection(
+    config: &crate::config::Config,
+    probe: &secondo_backends::ProbeConfig,
+) -> String {
+    let mut out = String::from("selection:\n");
+    let names = |b: &[secondo_backends::BackendKind]| {
+        b.iter().map(|k| k.program()).collect::<Vec<_>>().join(", ")
+    };
+    match config.backends() {
+        Some(b) => {
+            let _ = writeln!(
+                out,
+                "  allowed: {} (backends in {})",
+                names(&b),
+                config.backends_source()
+            );
+        }
+        None => out.push_str("  allowed: every backend\n"),
+    }
+    let s = crate::serve::selection_for(config, probe, Some("claude-code")).await;
+    for (verb, b) in &s.configured {
+        let _ = writeln!(out, "  {verb}: {} (configured)", b.program());
+    }
+    for (label, host) in [
+        ("from Claude Code", "claude-code"),
+        ("from Codex", "codex-mcp-client"),
+    ] {
+        let s = crate::serve::selection_for(config, probe, Some(host)).await;
+        let _ = writeln!(out, "  default {label}: {}", s.default.reason);
+    }
+    out
+}
+
 /// The config files for `cwd` and whether they load. Returns the report
 /// and `false` when a file has an error.
 pub fn render_config(user: Option<&std::path::Path>, cwd: &std::path::Path) -> (String, bool) {

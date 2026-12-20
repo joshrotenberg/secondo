@@ -389,7 +389,9 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
             .or(config.backend(Verb::Delegate)),
         host.as_deref(),
         &app.probe,
-    )?;
+        &config,
+    )
+    .await?;
     if write == Write::Workspace && !inherit_sandbox {
         check_sandbox_version(backend, &program).await?;
     }

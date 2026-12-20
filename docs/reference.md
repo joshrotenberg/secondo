@@ -85,10 +85,28 @@ It exits 1 when:
 
 ## Choosing a backend
 
-Without a `backend` argument, secondo picks the provider that is not the host:
-Codex from Claude Code, Claude Code from Codex. If that one is not installed,
-it uses the host's own provider; `secondo_backends` shows which are
-installed. The same provider is a supported setup in its own right: Claude
+Secondo narrows the backends in layers ([ADR 12](adr/0012-choose-backends-in-layers-installed-signed-in-allowed-then-a-strategy.md)):
+
+1. **Installed:** the CLI is on PATH, or set with `SECONDO_CLAUDE_BIN` or
+   `SECONDO_CODEX_BIN`.
+2. **Signed in:** a CLI that reports it is signed out is skipped when a call
+   names no backend (checked at most every two minutes).
+3. **Allowed:** `backends` in the user config or the repository's
+   `.secondo.toml` lists the backends secondo may use. For Claude only in one
+   project, set `backends = ["claude"]` in its `.secondo.toml` (or ask the
+   agent to, through `secondo_config`). A call or `continue_from` that names
+   another backend is refused, and a configured `default_backend`, per-tool
+   `backend` or `[review] native = true` that needs another is skipped.
+4. **Strategy:** a backend named in the call wins, then a configured
+   `default_backend` or per-tool `backend`, then the provider that is not the
+   host (Codex from Claude Code, Claude Code from Codex), then the host's
+   own. If every allowed backend that is installed is signed out, the first
+   is used and the job reports the sign-in error.
+
+`secondo_backends` reports each layer: installed and sign-in state per
+backend, and under `selection` the allowed list, any configured backends, and
+the default with its reason. `secondo doctor` prints the same. `native` is
+Codex's built-in reviewer and applies only to Codex. The same provider is a supported setup in its own right: Claude
 Code reviewing Claude Code's work gets an independent view, because the
 backend is a new process with none of the session's context. A different
 provider adds a second model on top of that. To choose the same provider,

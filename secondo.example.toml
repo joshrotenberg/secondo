@@ -18,10 +18,17 @@
 
 # Backend when a call names none: "claude" or "codex".
 # Default: the provider that is not the host (Codex from Claude Code, Claude
-# Code from Codex), or the host's own if the other is not installed. The same
-# provider is a supported setup: the backend is a new process without the
-# session's context.
+# Code from Codex), or the host's own if the other is not installed or is
+# signed out. The same provider is a supported setup: the backend is a new
+# process without the session's context.
 # default_backend = "claude"
+
+# The backends secondo may use. Set it to one provider to use only that one,
+# for example ["claude"] in a repository's .secondo.toml when Codex usage runs
+# low. A call or continuation that names another backend is refused, and a
+# configured default_backend, per-tool backend or [review] native = true that
+# needs another is skipped. Default: every backend.
+# backends = ["claude"]
 
 # How long a call holds before returning a running job (0 to 600; a larger
 # value here is refused, while a larger value in a call is capped at 600).

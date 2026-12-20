@@ -16,7 +16,7 @@ use secondo_core::{
     default_state_dir,
 };
 use serde::{Deserialize, Serialize};
-use tower_mcp::extract::{Context, Json, State};
+use tower_mcp::extract::{Context, Json, RawArgs, State};
 use tower_mcp::{CallToolResult, Content, McpRouter, StdioTransport, ToolBuilder};
 
 const INSTRUCTIONS: &str = "\
@@ -126,6 +126,29 @@ pub struct BackendsOutput {
     pub backends: Vec<Probe>,
     /// Config file, state directory and host plugin checks, as `secondo doctor` prints.
     pub setup: Setup,
+    /// How a call that names no backend picks one, for the default
+    /// workspace and this host.
+    pub selection: Selection,
+}
+
+/// The layers of backend selection: installed and signed in are in
+/// `backends`; this adds what config allows and what the default picks.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Selection {
+    /// The backends `backends` allows; `null` allows every one.
+    pub allowed: Option<Vec<BackendKind>>,
+    /// The file that sets `backends`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_by: Option<String>,
+    /// A configured `default_backend` or per-tool backend that wins over
+    /// the strategy, by tool (`ask`, `review`, `challenge`, `delegate`).
+    pub configured: std::collections::BTreeMap<String, BackendKind>,
+    /// The strategy: `cross_provider` (the provider that is not the host,
+    /// then the host's own).
+    pub strategy: String,
+    /// What the strategy picks for a call that names no backend and has
+    /// none configured.
+    pub default: DefaultChoice,
 }
 
 /// The setup part of `secondo_backends`.
@@ -394,9 +417,9 @@ pub fn router(app: Arc<App>) -> McpRouter {
                 "properties": {},
                 "additionalProperties": false
             }))
-            .handler(move |args: serde_json::Value| {
-                let app = Arc::clone(&app);
-                async move {
+            .extractor_handler(
+                Arc::clone(&app),
+                |State(app): State<Arc<App>>, ctx: Context, RawArgs(args): RawArgs| async move {
                     let unknown: Unknown = match args {
                         serde_json::Value::Object(map) => map.into_iter().collect(),
                         _ => Unknown::new(),
@@ -409,16 +432,18 @@ pub fn router(app: Arc<App>) -> McpRouter {
                         &app.default_workspace,
                         app.user_config.as_deref(),
                     );
+                    let host = ctx.client_info().map(|i| i.name);
                     let output = BackendsOutput {
                         backends: probe_all(&app.probe).await,
                         setup: Setup {
                             actions: crate::hosts::action_lines(&report),
                             report,
                         },
+                        selection: selection(&app, host.as_deref()).await,
                     };
                     CallToolResult::from_serialize(&output)
-                }
-            })
+                },
+            )
             .build()
     };
 
@@ -873,7 +898,9 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
             .or(config.backend(Verb::Ask)),
         host.as_deref(),
         &app.probe,
-    )?;
+        &config,
+    )
+    .await?;
     let defaults = config.backend_defaults(Verb::Ask, backend);
     let packed = crate::context::pack(
         sup,
@@ -1063,37 +1090,223 @@ pub(crate) fn resolve_workspace(
     }
 }
 
-/// The requested backend, or the provider that is not the host, falling
-/// back to whichever is installed.
-pub(crate) fn choose_backend(
-    requested: Option<BackendKind>,
-    host: Option<&str>,
+/// The selection layers for the default workspace. A config that does not
+/// load counts as empty; paid calls report its error.
+pub(crate) async fn selection(app: &App, host: Option<&str>) -> Selection {
+    let config = app.config(&app.default_workspace).unwrap_or_default();
+    selection_for(&config, &app.probe, host).await
+}
+
+/// The selection layers for one config.
+pub(crate) async fn selection_for(
+    config: &crate::config::Config,
     probe: &ProbeConfig,
-) -> Result<(BackendKind, PathBuf), ErrorInfo> {
-    let missing = |kind: BackendKind, message: String| {
-        ErrorInfo::new(ErrorCode::BackendMissing, message)
-            .next_step(NextStep::tool("secondo_backends", serde_json::json!({})))
-            .with_backend(kind)
-    };
-    if let Some(kind) = requested {
-        return executable(kind, probe)
-            .map(|path| (kind, path))
-            .map_err(|m| missing(kind, m));
+    host: Option<&str>,
+) -> Selection {
+    let configured = [
+        ("ask", Verb::Ask),
+        ("review", Verb::Review),
+        ("challenge", Verb::Challenge),
+        ("delegate", Verb::Delegate),
+    ]
+    .into_iter()
+    .filter_map(|(name, verb)| config.backend(verb).map(|b| (name.to_string(), b)))
+    .collect();
+    let (default, _, _) = default_choice(host, probe, config).await;
+    Selection {
+        allowed: config.backends(),
+        allowed_by: config.backends().map(|_| config.backends_source()),
+        configured,
+        strategy: "cross_provider".into(),
+        default,
     }
+}
+
+/// The backend a call with no backend would use, and why.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct DefaultChoice {
+    /// `None` when no allowed backend is installed.
+    pub backend: Option<BackendKind>,
+    /// Why, in a sentence.
+    pub reason: String,
+}
+
+/// How long a sign-in check is reused.
+const SIGN_IN_TTL: Duration = Duration::from_secs(120);
+
+/// Whether the backend at `path` reports that it is signed out. A check
+/// that cannot tell counts as signed in: the job then reports the real
+/// error. Results are reused for [`SIGN_IN_TTL`].
+async fn signed_out(kind: BackendKind, path: &Path, probe: &ProbeConfig) -> bool {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static CACHE: Mutex<Option<HashMap<PathBuf, (Instant, bool)>>> = Mutex::new(None);
+    if let Some((at, out)) = CACHE
+        .lock()
+        .ok()
+        .and_then(|c| c.as_ref().and_then(|m| m.get(path).copied()))
+        && at.elapsed() < SIGN_IN_TTL
+    {
+        return out;
+    }
+    let out = secondo_backends::probe(kind, probe).await.auth.state
+        == secondo_backends::AuthState::SignedOut;
+    if let Ok(mut c) = CACHE.lock() {
+        c.get_or_insert_with(HashMap::new)
+            .insert(path.to_path_buf(), (Instant::now(), out));
+    }
+    out
+}
+
+/// The backends in the order a call with none tries them: the provider
+/// that is not the host first, then the host's own, keeping only those
+/// `backends` allows.
+fn default_order(host: Option<&str>, config: &crate::config::Config) -> Vec<BackendKind> {
     let host = host.unwrap_or_default().to_ascii_lowercase();
     let order = if host.contains("codex") {
         [BackendKind::Claude, BackendKind::Codex]
     } else {
         [BackendKind::Codex, BackendKind::Claude]
     };
+    order.into_iter().filter(|k| config.allows(*k)).collect()
+}
+
+/// The backend a call with no backend and no configured one would use:
+/// the first in [`default_order`] that is installed and not signed out,
+/// else the first installed.
+pub(crate) async fn default_choice(
+    host: Option<&str>,
+    probe: &ProbeConfig,
+    config: &crate::config::Config,
+) -> (DefaultChoice, Option<PathBuf>, Option<ErrorInfo>) {
+    let missing = |kind: BackendKind, message: String| {
+        ErrorInfo::new(ErrorCode::BackendMissing, message)
+            .next_step(NextStep::tool("secondo_backends", serde_json::json!({})))
+            .with_backend(kind)
+    };
+    let order = default_order(host, config);
+    let pinned = config.backends().map(|b| {
+        let names: Vec<_> = b.iter().map(|k| k.program()).collect();
+        format!("`backends` allows only {}", names.join(", "))
+    });
     let mut last = None;
-    for kind in order {
+    let mut fallback: Option<(BackendKind, PathBuf)> = None;
+    let mut skipped = Vec::new();
+    for (i, kind) in order.iter().copied().enumerate() {
         match executable(kind, probe) {
-            Ok(path) => return Ok((kind, path)),
+            Ok(path) => {
+                if signed_out(kind, &path, probe).await {
+                    skipped.push(format!("{} is signed out", kind.program()));
+                    fallback.get_or_insert((kind, path));
+                    continue;
+                }
+                let mut why = Vec::new();
+                if let Some(p) = &pinned {
+                    why.push(p.clone());
+                }
+                if i == 0 && pinned.is_none() {
+                    why.push("it is the provider that is not the host".into());
+                }
+                for k in &order[..i] {
+                    if !skipped.iter().any(|s| s.starts_with(k.program())) {
+                        why.push(format!("{} is not installed", k.program()));
+                    }
+                }
+                why.extend(skipped.iter().cloned());
+                let reason = format!("{}: {}", kind.program(), why.join("; "));
+                return (
+                    DefaultChoice {
+                        backend: Some(kind),
+                        reason,
+                    },
+                    Some(path),
+                    None,
+                );
+            }
             Err(m) => last = Some(missing(kind, m)),
         }
     }
-    Err(last.unwrap_or_else(|| ErrorInfo::new(ErrorCode::BackendMissing, "no backend found")))
+    if let Some((kind, path)) = fallback {
+        let mut reason = format!(
+            "{}: every allowed backend that is installed is signed out",
+            kind.program()
+        );
+        if let Some(p) = &pinned {
+            reason.push_str(&format!(" ({p})"));
+        }
+        return (
+            DefaultChoice {
+                backend: Some(kind),
+                reason,
+            },
+            Some(path),
+            None,
+        );
+    }
+    let reason = match &pinned {
+        Some(p) => format!("none: {p}, and it is not installed"),
+        None => "none: no backend is installed".into(),
+    };
+    let err = last.unwrap_or_else(|| ErrorInfo::new(ErrorCode::BackendMissing, "no backend found"));
+    (
+        DefaultChoice {
+            backend: None,
+            reason,
+        },
+        None,
+        Some(err),
+    )
+}
+
+/// The requested backend, or [`default_choice`]. A requested backend that
+/// `backends` does not allow is refused.
+pub(crate) async fn choose_backend(
+    requested: Option<BackendKind>,
+    host: Option<&str>,
+    probe: &ProbeConfig,
+    config: &crate::config::Config,
+) -> Result<(BackendKind, PathBuf), ErrorInfo> {
+    if let Some(kind) = requested {
+        if !config.allows(kind) {
+            let names: Vec<_> = config
+                .backends()
+                .unwrap_or_default()
+                .iter()
+                .map(|k| k.program())
+                .collect();
+            return Err(ErrorInfo::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "`backends` in {} allows only {}, so {} is not used; leave out `backend`, or change `backends` with secondo_config",
+                    config.backends_source(),
+                    names.join(", "),
+                    kind.program()
+                ),
+            ));
+        }
+        return executable(kind, probe)
+            .map(|path| (kind, path))
+            .map_err(|m| {
+                ErrorInfo::new(ErrorCode::BackendMissing, m)
+                    .next_step(NextStep::tool("secondo_backends", serde_json::json!({})))
+                    .with_backend(kind)
+            });
+    }
+    match default_choice(host, probe, config).await {
+        (
+            DefaultChoice {
+                backend: Some(kind),
+                ..
+            },
+            Some(path),
+            _,
+        ) => Ok((kind, path)),
+        (_, _, err) => {
+            Err(err
+                .unwrap_or_else(|| ErrorInfo::new(ErrorCode::BackendMissing, "no backend found")))
+        }
+    }
 }
 
 trait WithBackend {
@@ -1938,23 +2151,62 @@ mod tests {
         );
     }
 
-    #[test]
-    fn host_decides_the_default_backend_order() {
+    #[tokio::test]
+    async fn the_default_backend_is_installed_signed_in_and_allowed() {
         let dir = tempfile::tempdir().unwrap();
-        // Only a codex override that exists: chosen whatever the host.
         let codex = dir.path().join("codex");
+        let claude = dir.path().join("claude");
         std::fs::write(&codex, "").unwrap();
-        let probe = ProbeConfig {
+        std::fs::write(&claude, "").unwrap();
+        let home = dir.path().join("codex-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let all = crate::config::Config::default();
+        // Only codex installed: chosen whatever the host, even signed out
+        // (an empty CODEX_HOME has no login).
+        let only_codex = ProbeConfig {
             claude_bin: Some(dir.path().join("missing")),
-            codex_bin: Some(codex),
-            codex_home: None,
+            codex_bin: Some(codex.clone()),
+            codex_home: Some(home.clone()),
             anthropic_api_key_set: false,
         };
-        let (kind, _) = choose_backend(None, Some("codex-mcp-client"), &probe).unwrap();
-        assert_eq!(kind, BackendKind::Codex);
-        let (kind, _) = choose_backend(None, Some("claude-code"), &probe).unwrap();
-        assert_eq!(kind, BackendKind::Codex);
-        let err = choose_backend(Some(BackendKind::Claude), None, &probe).unwrap_err();
+        for host in ["codex-mcp-client", "claude-code"] {
+            let (kind, _) = choose_backend(None, Some(host), &only_codex, &all)
+                .await
+                .unwrap();
+            assert_eq!(kind, BackendKind::Codex);
+        }
+        let err = choose_backend(Some(BackendKind::Claude), None, &only_codex, &all)
+            .await
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::BackendMissing);
+
+        // Both installed, codex signed out: Claude Code from Claude Code.
+        let both = ProbeConfig {
+            claude_bin: Some(claude),
+            ..only_codex
+        };
+        let (choice, _, _) = default_choice(Some("claude-code"), &both, &all).await;
+        assert_eq!(choice.backend, Some(BackendKind::Claude));
+        assert!(
+            choice.reason.contains("codex is signed out"),
+            "{}",
+            choice.reason
+        );
+
+        // `backends` allows only Codex: a call naming Claude is refused.
+        let pinned: crate::config::File = toml::from_str("backends = [\"codex\"]").unwrap();
+        let pinned = crate::config::Config::from_file(pinned);
+        let (choice, _, _) = default_choice(Some("codex-mcp-client"), &both, &pinned).await;
+        assert_eq!(choice.backend, Some(BackendKind::Codex));
+        assert!(
+            choice.reason.contains("allows only codex"),
+            "{}",
+            choice.reason
+        );
+        let err = choose_backend(Some(BackendKind::Claude), None, &both, &pinned)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(err.message.contains("allows only codex"), "{}", err.message);
     }
 }
