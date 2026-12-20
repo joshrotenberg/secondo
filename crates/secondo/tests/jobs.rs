@@ -1984,7 +1984,17 @@ async fn continuing_again_collects_an_orphaned_continuation_first() {
         let sup =
             secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state.clone()))
                 .unwrap();
-        sup.claim_worktree(&worktree, "j-crashed").unwrap();
+        // The orphan's backend keeps the worktree claimed until it has
+        // stopped (#344), which its guard does within a few seconds.
+        let mut claimed = sup.claim_worktree(&worktree, "j-crashed");
+        for _ in 0..300 {
+            if claimed.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            claimed = sup.claim_worktree(&worktree, "j-crashed");
+        }
+        claimed.unwrap();
         assert_eq!(
             sup.worktree_owner(&worktree).as_deref(),
             Some(orphan.as_str())
