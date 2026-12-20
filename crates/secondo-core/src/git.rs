@@ -271,13 +271,19 @@ fn run_git_input(
     };
     // The deadline covers reading the output too: a process git started,
     // such as a checkout filter, can keep the pipes open after git exits
-    // (#350). Past it, what is left of git's process group is killed and
-    // the call fails; the reader threads end once the pipes close.
+    // (#350). Past it, and a short grace for the last bytes, what is left
+    // of git's process group is killed and the call fails. The reader
+    // threads end once the pipes close; a process that left the group (or
+    // any on Windows) can keep them, and the pipe, until it exits. Like
+    // `stop`, this signals the group by number, which could have been
+    // reused once git was reaped.
+    let drain_deadline = deadline.max(std::time::Instant::now()) + Duration::from_millis(500);
     while !(out.is_finished() && err.is_finished()) {
-        if std::time::Instant::now() >= deadline {
+        if std::time::Instant::now() >= drain_deadline {
             kill_group_of(&child);
             return Err(format!(
-                "a process started by git kept its output open past {} s and was stopped",
+                "git's output was still open {} s after it started, so the processes left \
+                 in its group were stopped",
                 timeout.as_secs()
             ));
         }
@@ -790,6 +796,7 @@ fn add_worktree(root: &Path, worktree: &Path, commit: &str) -> Result<(), ErrorI
             .map_err(|e| internal(format!("could not create {}: {e}", parent.display())))?;
     }
     let path = worktree.display().to_string();
+    let existed = worktree.symlink_metadata().is_ok();
     git(
         root,
         &["worktree", "add", "--detach", "--quiet", &path, commit],
@@ -797,6 +804,11 @@ fn add_worktree(root: &Path, worktree: &Path, commit: &str) -> Result<(), ErrorI
     )
     .map(|_| ())
     .map_err(|e| {
+        // git may have made and registered it before failing (a timeout
+        // on its output, #350): undo that, never what was there before.
+        if !existed {
+            remove_worktree(root, worktree);
+        }
         ErrorInfo::new(
             ErrorCode::WorktreeFailed,
             format!("git worktree add failed: {e}"),
@@ -2996,7 +3008,7 @@ mod tests {
         let started = std::time::Instant::now();
         let err = run_git(cmd, Duration::from_millis(300)).unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(5), "{err}");
-        assert!(err.contains("kept its output open"), "{err}");
+        assert!(err.contains("output was still open"), "{err}");
         let pid: i32 = std::fs::read_to_string(&pidfile)
             .unwrap()
             .trim()
