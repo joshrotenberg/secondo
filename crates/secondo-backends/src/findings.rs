@@ -12,10 +12,11 @@ pub fn schema(with_assumptions: bool) -> Value {
     let finding = json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["severity", "confidence", "title", "file", "line_start", "line_end", "body", "recommendation"],
+        "required": ["severity", "confidence", "verified", "title", "file", "line_start", "line_end", "body", "recommendation"],
         "properties": {
             "severity": {"type": "string", "enum": ["critical", "high", "medium", "low"]},
             "confidence": {"type": "number", "description": "0 to 1"},
+            "verified": {"type": "boolean", "description": "true if you confirmed the problem from the code or its git history; false if you could not, so the asking agent checks it"},
             "title": {"type": "string"},
             "file": {"type": ["string", "null"], "description": "Path relative to the repository root"},
             "line_start": {"type": ["integer", "null"]},
@@ -234,6 +235,7 @@ fn native_entry<S: AsRef<str>>(line: &str, roots: &[S]) -> Option<Map<String, Va
     let mut f = Map::new();
     f.insert("severity".into(), json!(severity));
     f.insert("confidence".into(), Value::Null);
+    f.insert("verified".into(), Value::Null);
     f.insert("title".into(), json!(title.trim()));
     f.insert("file".into(), json!(file));
     f.insert("line_start".into(), json!(line_start));
@@ -301,7 +303,9 @@ fn push_file_lists(p: &mut String, files: &[String], skipped: &[String]) {
 
 /// The review prompt. `skipped` names changed files left out on purpose,
 /// each as `path (reason)`.
+#[allow(clippy::too_many_arguments)]
 pub fn review_prompt(
+    git_reads: bool,
     target: &str,
     diff_path: &str,
     files: &[String],
@@ -313,7 +317,8 @@ pub fn review_prompt(
     let mut p = format!(
         "You are reviewing changes another coding agent made: {target}. Your working \
          directory is a read-only snapshot of the repository with those changes applied. \
-         The diff is in {diff_path}; read it first, then read the surrounding code as needed.\n\
+         The diff is in {diff_path}; read it first. Then read the changed files listed below, \
+         and other files only to check a problem you found there.\n\
          Line numbers in findings are lines of the file in your working directory (the new \
          version), never lines of the diff file. In a hunk header `@@ -a,b +c,d @@`, `c` is \
          the file line of the hunk's first line; open the file to confirm.\n"
@@ -323,13 +328,21 @@ pub fn review_prompt(
             "The diff file was cut at its size limit, so read the changed files directly for the rest.\n",
         );
     }
+    if git_reads {
+        p.push_str(
+            "Read the diff and the files with any read-only command. To check the history of \
+             the code, you may also run `git log`, `git show`, `git blame` and `git diff`. Do not \
+             run tests, builds or anything that writes.\n",
+        );
+    }
     p.push('\n');
     push_file_lists(&mut p, files, skipped);
     p.push_str(
         "\nLook for correctness bugs, security problems, data loss, race conditions, broken \
          error handling and missed edge cases. Skip style and naming. Report each problem \
-         once, with the evidence that shows it. Do not report what you could not confirm \
-         from the code.\n\n",
+         once, with the evidence that shows it. Set `verified` to true only for a problem you \
+         confirmed from the code or its history; report one you could not confirm only if it \
+         would matter, with `verified` false.\n\n",
     );
     p.push_str(SEVERITY_GUIDE);
     p.push('\n');
@@ -436,6 +449,7 @@ mod tests {
         let files = vec!["src/a.rs".to_string()];
         let skipped = vec!["bin.dat (binary)".to_string(), "link (symlink)".to_string()];
         let review = review_prompt(
+            false,
             "commit abc",
             "/d.patch",
             &files,
@@ -462,8 +476,54 @@ mod tests {
             assert!(!p.contains("Do not report them"), "{p}");
             assert!(p.contains("- bin.dat (binary)\n- link (symlink)\n"), "{p}");
         }
-        let none = review_prompt("commit abc", "/d.patch", &files, &[], false, None, None);
+        let none = review_prompt(
+            false,
+            "commit abc",
+            "/d.patch",
+            &files,
+            &[],
+            false,
+            None,
+            None,
+        );
         assert!(!none.contains("left out"), "{none}");
+    }
+
+    #[test]
+    fn the_review_prompt_reads_changed_files_first_and_allows_git_reads_on_request() {
+        let files = vec!["src/a.rs".to_string()];
+        let codex = review_prompt(
+            true,
+            "commit abc",
+            "/d.patch",
+            &files,
+            &[],
+            false,
+            None,
+            None,
+        );
+        assert!(
+            codex.contains("read the changed files listed below"),
+            "{codex}"
+        );
+        assert!(
+            codex.contains("`git log`, `git show`, `git blame` and `git diff`"),
+            "{codex}"
+        );
+        assert!(codex.contains("Do not run tests, builds"), "{codex}");
+        assert!(codex.contains("any read-only command"), "{codex}");
+        assert!(codex.contains("`verified` false"), "{codex}");
+        let plain = review_prompt(
+            false,
+            "commit abc",
+            "/d.patch",
+            &files,
+            &[],
+            false,
+            None,
+            None,
+        );
+        assert!(!plain.contains("git blame"), "{plain}");
     }
 
     #[test]
@@ -472,6 +532,10 @@ mod tests {
             let s = schema(with);
             assert_eq!(s["additionalProperties"], false);
             let props = s["properties"].as_object().unwrap();
+            assert_eq!(
+                s["properties"]["findings"]["items"]["properties"]["verified"]["type"],
+                "boolean"
+            );
             let required: Vec<_> = s["required"]
                 .as_array()
                 .unwrap()

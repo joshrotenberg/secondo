@@ -148,8 +148,24 @@ in the job directory; past `max_diff_bytes` (default 1 MiB) it is cut and
 `coverage.truncated` is set. Binary files, symlinks and submodules are listed
 in `coverage.files_skipped` with the reason. Both backends return the same
 findings schema: `verdict`, `summary`, and findings with `severity`
-(`critical`, `high`, `medium`, `low`), `confidence`, `file`, lines, `body` and
-`recommendation`, each with an `id` and a `fingerprint` that secondo adds.
+(`critical`, `high`, `medium`, `low`), `confidence`, `verified`, `file`, lines,
+`body` and `recommendation`, each with an `id` and a `fingerprint` that secondo
+adds. `verified` is false for a problem the reviewer reports but could not
+confirm from the code or its history, so the asking agent checks it.
+
+The reviewer reads the diff, then the changed files, and other files only to
+check a problem it found. It may run `git log`, `git show`, `git blame` and
+`git diff`, and nothing else: no tests or builds. Claude Code has no shell
+in a review: secondo serves those four commands to it as MCP tools
+(`secondo git-reads`) and runs git itself. The tools take typed fields, not
+git arguments: revisions, paths inside the repository, a line range, and
+switches such as `stat`. Each revision is resolved to a commit first, so they
+read committed objects only, never the working tree or the index. External
+diff and text conversion helpers, signature checks, fsmonitor, the pager and
+fetches are off, paths are literal, output is cut at 256 KiB, and each
+command stops after 30 s.
+Codex runs git in its read-only sandbox and is told to run only those
+commands.
 
 `native: true` runs Codex's built-in reviewer (`codex exec review`) on the
 same snapshot and maps its findings into the same schema. It always runs on
@@ -158,8 +174,8 @@ to Codex and the result warns; an explicit `backend: "claude"` with
 `native: true` is refused. `native = true` in config applies only to reviews
 that would run on Codex anyway: the named or configured backend, or the
 default choice among the installed backends. Without Codex installed, the
-review runs on Claude Code without `native`. Codex's reviewer reports no confidence or
-recommendation field, and it takes no instructions together with a commit or
+review runs on Claude Code without `native`. Codex's reviewer reports no confidence,
+verification or recommendation field (`confidence` and `verified` are null), and it takes no instructions together with a commit or
 base, so `focus`, `context`, `context_paths` and `from_job` are dropped with a
 warning.
 
