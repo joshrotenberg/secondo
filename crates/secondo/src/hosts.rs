@@ -307,9 +307,18 @@ pub fn render_codex(codex_home: Option<&Path>, longest_wait: u64) -> String {
             .find(|(k, _)| k.starts_with(&prefix))
             .map(|(_, v)| v)
     };
+    // A hook turned off in /hooks keeps its entry, with `enabled = false`.
+    let is_off =
+        |event: &str| approval(event).and_then(|a| a.get("enabled")?.as_bool()) == Some(false);
+    let off: Vec<&str> = CODEX_HOOK_EVENTS
+        .iter()
+        .copied()
+        .filter(|e| is_off(e))
+        .collect();
     let stale: Vec<&str> = CODEX_HOOK_EVENTS
         .iter()
         .copied()
+        .filter(|e| !is_off(e))
         .filter(|event| {
             let approved = approval(event).and_then(|a| a.get("trusted_content_hash")?.as_str());
             matches!((approved, &content_hash), (Some(a), Some(Ok(h))) if a != h)
@@ -329,6 +338,19 @@ pub fn render_codex(codex_home: Option<&Path>, longest_wait: u64) -> String {
         .copied()
         .filter(|e| approval(e).is_none())
         .collect();
+    if !off.is_empty() {
+        let _ = writeln!(
+            out,
+            "  hooks: {} turned off ({}); Codex skips {}",
+            off.len(),
+            off.join(", "),
+            if off.len() == 1 { "it" } else { "them" }
+        );
+        let _ = writeln!(
+            out,
+            "  next: open /hooks in Codex and turn secondo's hooks back on"
+        );
+    }
     if !stale.is_empty() {
         let _ = writeln!(
             out,
@@ -341,7 +363,7 @@ pub fn render_codex(codex_home: Option<&Path>, longest_wait: u64) -> String {
             "  next: the plugin changed since its hooks were approved; open /hooks in Codex and approve them again"
         );
     }
-    if untrusted.is_empty() && stale.is_empty() {
+    if untrusted.is_empty() && stale.is_empty() && off.is_empty() {
         let _ = writeln!(out, "  hooks: all {} trusted", CODEX_HOOK_EVENTS.len());
     } else if !untrusted.is_empty() {
         let _ = writeln!(
@@ -609,6 +631,31 @@ trusted_hash = "sha256:z"
         let out = render_codex(Some(home), 120);
         assert!(out.contains("3 approved for an earlier version"), "{out}");
         assert!(out.contains("1 not trusted (session_end)"), "{out}");
+    }
+
+    #[test]
+    fn codex_hook_turned_off_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut text = "[plugins.\"secondo@secondo\"]\nenabled = true\n".to_string();
+        for event in CODEX_HOOK_EVENTS {
+            text.push_str(&format!(
+                "[hooks.state.\"secondo@secondo:hooks/hooks.json:{event}:0:0\"]\ntrusted_hash = \"sha256:x\"\n"
+            ));
+        }
+        let text = text.replace(
+            "session_end:0:0\"]\n",
+            "session_end:0:0\"]\nenabled = false\n",
+        );
+        write(&home.join("config.toml"), &text);
+        let out = render_codex(Some(home), 120);
+        assert!(
+            out.contains("hooks: 1 turned off (session_end); Codex skips it"),
+            "{out}"
+        );
+        assert!(out.contains("turn secondo's hooks back on"), "{out}");
+        assert!(!out.contains("all 4 trusted"), "{out}");
+        assert!(!out.contains("not trusted"), "{out}");
     }
 
     #[test]
