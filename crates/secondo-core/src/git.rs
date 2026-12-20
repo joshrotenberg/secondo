@@ -1600,6 +1600,7 @@ pub fn collect_delegate(
         let mut lf_digests = start.copied_lf_digests.clone();
         lf_digests.sort();
         let mut unfiltered: Vec<(usize, PathBuf)> = Vec::new();
+        let mut by_digest: Vec<usize> = Vec::new();
         let mut moved: Vec<(&[u8], String)> = Vec::new();
         for (i, (path, old_mode, old_id, new_id, link)) in entries.iter().enumerate() {
             let path: &[u8] = path;
@@ -1617,18 +1618,16 @@ pub fn collect_delegate(
             // copied files too.
             let matched = copied_blobs.contains(new_id)
                 || fingerprinted(new_id)
-                || if *link {
-                    !moved_links.is_empty()
-                        && std::fs::read_link(&on_disk).is_ok_and(|t| {
-                            moved_links.contains(sha256_hex(&path_bytes(&t)).as_str())
-                        })
-                } else {
-                    copies.holds(&on_disk)
-                };
+                || (!*link && copies.holds(&on_disk));
             if by_case || matched {
                 moved.push((path, format!("{old_mode} {old_id}")));
-            } else if !*link
-                && (!fingerprints.is_empty() || !lf_digests.is_empty())
+                continue;
+            }
+            if (*link && !moved_links.is_empty()) || (!*link && !lf_digests.is_empty()) {
+                by_digest.push(i);
+            }
+            if !*link
+                && !fingerprints.is_empty()
                 && std::fs::symlink_metadata(&on_disk)
                     .is_ok_and(|m| m.is_file() && m.len() >= MIN_MATCH_BYTES)
             {
@@ -1638,14 +1637,32 @@ pub fn collect_delegate(
         if !unfiltered.is_empty() {
             let paths: Vec<&PathBuf> = unfiltered.iter().map(|(_, p)| p).collect();
             let ids = hash_files(&paths, &raw);
-            for ((i, on_disk), id) in unfiltered.iter().zip(ids) {
-                let converted = || {
-                    !lf_digests.is_empty()
-                        && lf_digest(on_disk, false)
-                            .is_some_and(|d| lf_digests.binary_search(&d).is_ok())
-                };
-                if id.is_some_and(|id| fingerprinted(&id)) || converted() {
+            for ((i, _), id) in unfiltered.iter().zip(ids) {
+                if id.is_some_and(|id| fingerprinted(&id)) {
                     let (path, old_mode, old_id, _, _) = &entries[*i];
+                    if !moved.iter().any(|(p, _)| *p == &path[..]) {
+                        moved.push((path, format!("{old_mode} {old_id}")));
+                    }
+                }
+            }
+        }
+        // The staged bytes themselves: a CRLF copy staged or checked out
+        // in LF form, or a moved copied symlink (whose blob is its target,
+        // whatever is on disk).
+        if !by_digest.is_empty() {
+            let ids: Vec<&str> = by_digest.iter().map(|i| entries[*i].3.as_str()).collect();
+            let digests = blob_digests(&ids, &raw);
+            for i in &by_digest {
+                let (path, old_mode, old_id, new_id, link) = &entries[*i];
+                let Some(d) = digests.get(new_id) else {
+                    continue;
+                };
+                let hit = if *link {
+                    moved_links.contains(d.as_str())
+                } else {
+                    lf_digests.binary_search(d).is_ok()
+                };
+                if hit && !moved.iter().any(|(p, _)| *p == &path[..]) {
                     moved.push((path, format!("{old_mode} {old_id}")));
                 }
             }
@@ -2096,16 +2113,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// sha256 of the LF form of the file at `path` if it is at most
-/// [`FINGERPRINT_READ_MAX`] long and, with `crlf_only`, has CRLF line
-/// endings; None otherwise. One file is held at a time.
-fn lf_digest(path: &Path, crlf_only: bool) -> Option<String> {
+/// sha256 of the LF form of the file at `path` if it has CRLF line endings
+/// and is at most [`FINGERPRINT_READ_MAX`] long; None otherwise. One file is
+/// held at a time.
+fn lf_digest(path: &Path) -> Option<String> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() > FINGERPRINT_READ_MAX {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
-    if crlf_only && !bytes.windows(2).any(|w| w == b"\r\n") {
+    if !bytes.windows(2).any(|w| w == b"\r\n") {
         return None;
     }
     let mut converted = Vec::with_capacity(bytes.len());
@@ -2116,6 +2133,73 @@ fn lf_digest(path: &Path, crlf_only: bool) -> Option<String> {
         }
     }
     Some(sha256_hex(&converted))
+}
+
+/// sha256 of the content of each blob in `ids` at most
+/// [`FINGERPRINT_READ_MAX`] long, by id: sizes first, then contents in
+/// batches of at most 64 MiB, so memory stays bounded.
+fn blob_digests(ids: &[&str], raw: &RawGit) -> std::collections::HashMap<String, String> {
+    const BATCH_BYTES: u64 = 64 * 1024 * 1024;
+    let mut out = std::collections::HashMap::new();
+    let mut input = Vec::new();
+    for id in ids {
+        input.extend_from_slice(id.as_bytes());
+        input.push(b'\n');
+    }
+    let Ok(sizes) = raw(
+        &[
+            "cat-file",
+            "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+        ],
+        Some(&input),
+    ) else {
+        return out;
+    };
+    let mut batches: Vec<(Vec<u8>, u64)> = vec![(Vec::new(), 0)];
+    let mut seen = std::collections::HashSet::new();
+    for line in String::from_utf8_lossy(&sizes).lines() {
+        let mut f = line.split(' ');
+        let (Some(id), Some("blob"), Some(size)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let Ok(size) = size.parse::<u64>() else {
+            continue;
+        };
+        if size > FINGERPRINT_READ_MAX || !seen.insert(id.to_string()) {
+            continue;
+        }
+        let last = batches.last_mut().expect("one batch");
+        if last.1 + size > BATCH_BYTES && !last.0.is_empty() {
+            batches.push((Vec::new(), 0));
+        }
+        let last = batches.last_mut().expect("one batch");
+        last.0.extend_from_slice(id.as_bytes());
+        last.0.push(b'\n');
+        last.1 += size;
+    }
+    for (input, _) in batches.iter().filter(|b| !b.0.is_empty()) {
+        let Ok(bytes) = raw(&["cat-file", "--batch"], Some(input)) else {
+            continue;
+        };
+        // Each object: "<id> <type> <size>\n", the content, "\n".
+        let mut rest: &[u8] = &bytes;
+        while let Some(nl) = rest.iter().position(|b| *b == b'\n') {
+            let header = String::from_utf8_lossy(&rest[..nl]).into_owned();
+            let mut f = header.split(' ');
+            let (Some(id), Some(_), Some(Ok(size))) =
+                (f.next(), f.next(), f.next().map(|s| s.parse::<usize>()))
+            else {
+                break;
+            };
+            let start = nl + 1;
+            let Some(content) = rest.get(start..start + size) else {
+                break;
+            };
+            out.insert(id.to_string(), sha256_hex(content));
+            rest = rest.get(start + size + 1..).unwrap_or_default();
+        }
+    }
+    out
 }
 
 /// The target of the symlink at `rel` in `wt`, reached through real
@@ -2184,7 +2268,7 @@ pub fn copy_fingerprints(start: &DelegateStart, copied: &[PathBuf]) -> CopyFinge
             None => missed.push(path),
         }
     }
-    out.lf_digests = files.iter().filter_map(|p| lf_digest(p, true)).collect();
+    out.lf_digests = files.iter().filter_map(|p| lf_digest(p)).collect();
     for link in &links {
         let target = std::fs::read_link(link).ok();
         match (target, link.strip_prefix(&start.worktree)) {
@@ -2744,7 +2828,12 @@ fn copy_dir(src: &Path, dst: &Path, budget: &mut CopyBudget) -> Result<(), Strin
 }
 
 #[cfg(unix)]
-fn copy_link(from: &Path, to: &Path, _budget: &mut CopyBudget) -> Result<(), String> {
+fn copy_link(from: &Path, to: &Path, budget: &mut CopyBudget) -> Result<(), String> {
+    // Counted like files, so every copied link can be fingerprinted.
+    if budget.files >= COPY_MAX_FILES {
+        return Err(format!("stopped after {COPY_MAX_FILES} files"));
+    }
+    budget.files += 1;
     let target = std::fs::read_link(from).map_err(|e| e.to_string())?;
     std::os::unix::fs::symlink(target, to).map_err(|e| e.to_string())
 }
@@ -4091,25 +4180,31 @@ mod tests {
     #[test]
     fn a_moved_copy_stays_out_after_the_caller_changes_the_original() {
         let repo = repo();
-        std::fs::write(repo.path().join(".gitignore"), ".env\n.crlf\n").unwrap();
+        std::fs::write(repo.path().join(".gitignore"), ".env\n.crlf\n.c16\n").unwrap();
         run(repo.path(), &["add", ".gitignore"]);
         run(repo.path(), &["commit", "-q", "-m", "ignore"]);
         std::fs::write(repo.path().join(".env"), "SECRET=hunter2-original\n").unwrap();
         // CRLF, which staging with autocrlf turns into another blob.
         std::fs::write(repo.path().join(".crlf"), "TOKEN=crlf-original-1\r\n").unwrap();
+        // 16 bytes, so 15 in LF form: under the size cutoff for matching.
+        std::fs::write(repo.path().join(".c16"), "SECRET=1234567\r\n").unwrap();
         let (_s, job, wt) = scratch();
         let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
         let (copied, _) = copy_ignored(
             &start,
             repo.path(),
-            &[PathBuf::from(".env"), PathBuf::from(".crlf")],
+            &[
+                PathBuf::from(".env"),
+                PathBuf::from(".crlf"),
+                PathBuf::from(".c16"),
+            ],
             &[],
         );
         let fp = copy_fingerprints(&start, &copied);
         assert!(fp.warnings.is_empty(), "{:?}", fp.warnings);
-        assert_eq!(fp.blobs.len(), 2, "{fp:?}");
-        // The CRLF file's LF form too.
-        assert_eq!(fp.lf_digests.len(), 1, "{fp:?}");
+        assert_eq!(fp.blobs.len(), 3, "{fp:?}");
+        // The CRLF files' LF forms too.
+        assert_eq!(fp.lf_digests.len(), 2, "{fp:?}");
         let copied_blobs = fp.blobs;
         let copied_lf_digests = fp.lf_digests;
         let start = DelegateStart {
@@ -4126,6 +4221,9 @@ mod tests {
         std::fs::copy(wt.join(".crlf"), wt.join("crlf-leak.txt")).unwrap();
         std::fs::write(wt.join("lf-leak.txt"), "TOKEN=crlf-original-1\n").unwrap();
         std::fs::remove_file(wt.join(".crlf")).unwrap();
+        std::fs::write(wt.join("short-lf.txt"), "SECRET=1234567\n").unwrap();
+        std::fs::remove_file(wt.join(".c16")).unwrap();
+        std::fs::remove_file(repo.path().join(".c16")).unwrap();
         std::fs::write(repo.path().join(".env"), "SECRET=rotated-since\n").unwrap();
         std::fs::remove_file(repo.path().join(".crlf")).unwrap();
         std::fs::write(wt.join("b.txt"), "b\n").unwrap();
@@ -4133,7 +4231,10 @@ mod tests {
             collect_delegate(&start, "secondo/j-fp", "m", &job.join("diff.patch")).unwrap();
         let mut elsewhere = changes.left_out_copies_elsewhere.clone();
         elsewhere.sort();
-        assert_eq!(elsewhere, vec!["crlf-leak.txt", "leak.txt", "lf-leak.txt"]);
+        assert_eq!(
+            elsewhere,
+            vec!["crlf-leak.txt", "leak.txt", "lf-leak.txt", "short-lf.txt"]
+        );
         assert_eq!(changes.changed_files, vec!["b.txt"]);
         remove_worktree(repo.path(), &wt);
     }
