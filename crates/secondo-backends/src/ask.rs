@@ -363,10 +363,20 @@ fn codex_read_profile(
     }
     // A named path is granted as its real path (`../x` is outside the
     // workspace), unless the workspace grant covers it.
+    // The caller's spelling is granted too when it is a link, so the path
+    // the prompt names exists in Linux's sandbox, which mounts what it grants.
     let named = files
         .iter()
-        .filter_map(|f| std::fs::canonicalize(f).ok())
-        .filter(|real| !real.starts_with(&real_workspace));
+        .filter_map(|f| std::fs::canonicalize(f).ok().map(|real| (f, real)))
+        .filter(|(_, real)| !real.starts_with(&real_workspace))
+        .flat_map(|(f, real)| {
+            let plain = f.is_absolute()
+                && !f
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir));
+            let spelled = (plain && f.as_path() != real).then(|| f.clone());
+            std::iter::once(real).chain(spelled)
+        });
     let reads = CODEX_TOOL_DIRS
         .iter()
         .map(PathBuf::from)
@@ -379,6 +389,14 @@ fn codex_read_profile(
         if has_glob(&path) {
             warnings.push(format!(
                 "Codex cannot be given read access to `{path}`, whose name it would read as a pattern"
+            ));
+            continue;
+        }
+        // A shared temp directory itself stays denied: on macOS Codex makes
+        // it writable scratch space when it is not.
+        if CODEX_TMP_DIRS.contains(&path.as_str()) {
+            warnings.push(format!(
+                "Codex was not given read access to `{path}`, a shared temporary directory"
             ));
             continue;
         }
@@ -433,6 +451,23 @@ fn codex_profile_name() -> String {
     )
 }
 
+/// `git_dir` and the object stores it borrows from (`objects/info/alternates`,
+/// as `git clone --shared` or `--reference` writes), which a confined job's
+/// git must read too.
+pub fn git_dir_reads(git_dir: &Path) -> Vec<PathBuf> {
+    let objects = git_dir.join("objects");
+    let mut dirs = vec![git_dir.to_path_buf()];
+    if let Ok(text) = std::fs::read_to_string(objects.join("info/alternates")) {
+        dirs.extend(
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .filter_map(|l| std::fs::canonicalize(objects.join(l)).ok()),
+        );
+    }
+    dirs
+}
+
 /// Files that hold managed Codex requirements, which can replace the
 /// generated permission profile.
 const CODEX_MANAGED_FILES: [&str; 3] = [
@@ -451,7 +486,16 @@ fn codex_not_confinable(profile: Option<&str>, version: Option<&str>) -> Option<
         // permission profiles off.
         return Some("with `profile`".into());
     }
-    if let Some(file) = CODEX_MANAGED_FILES.iter().find(|f| Path::new(f).exists()) {
+    // macOS also manages preferences per user.
+    let user_prefs = std::env::var("USER")
+        .ok()
+        .map(|u| format!("/Library/Managed Preferences/{u}/com.openai.codex.plist"));
+    if let Some(file) = CODEX_MANAGED_FILES
+        .iter()
+        .map(|f| f.to_string())
+        .chain(user_prefs)
+        .find(|f| Path::new(f).exists())
+    {
         // Managed requirements can replace a profile they do not list with
         // their own default.
         return Some(format!("with Codex requirements managed in `{file}`"));
@@ -862,8 +906,8 @@ pub(crate) fn codex_native_review(req: NativeReviewRequest) -> AskJob {
     // repository's own git directory.
     let confined = !req.inherit_sandbox && {
         let git_dir: Vec<PathBuf> = secondo_core::git::common_dir(&req.worktree)
-            .into_iter()
-            .collect();
+            .map(|d| git_dir_reads(&d))
+            .unwrap_or_default();
         codex_confine(
             &mut args,
             0,
@@ -1189,7 +1233,12 @@ pub(crate) fn codex_job(req: AskRequest) -> AskJob {
     if req.inherit_sandbox {
         drop_pairs(&mut args, &CODEX_READ_ONLY);
     } else if let Some(reads) = confinable {
-        let files: Vec<PathBuf> = reads.files.iter().chain(&reads.git_dir).cloned().collect();
+        let files: Vec<PathBuf> = reads
+            .files
+            .iter()
+            .cloned()
+            .chain(reads.git_dir.iter().flat_map(|d| git_dir_reads(d)))
+            .collect();
         confined = codex_confine(
             &mut args,
             tail,
@@ -2502,6 +2551,68 @@ command = 'C:\tools\secondo.exe'
         });
         assert!(ask.spec.args.windows(2).any(|w| w == ["-s", "read-only"]));
         assert!(ask.spec.env.iter().all(|(k, _)| k != "GIT_CONFIG_GLOBAL"));
+    }
+
+    /// A borrowed object store is read too, or git in the job cannot find
+    /// the objects of a `--shared` clone.
+    #[test]
+    fn git_dir_reads_include_alternates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let store = root.join("store/objects");
+        std::fs::create_dir_all(&store).unwrap();
+        let git = root.join("repo/.git");
+        std::fs::create_dir_all(git.join("objects/info")).unwrap();
+        std::fs::write(
+            git.join("objects/info/alternates"),
+            "# note\n../../../store/objects\n",
+        )
+        .unwrap();
+        assert_eq!(git_dir_reads(&git), [git.clone(), store]);
+    }
+
+    /// A named link is granted as itself and as its target, so the path the
+    /// prompt names opens in Linux's sandbox too.
+    #[cfg(unix)]
+    #[test]
+    fn a_named_link_is_granted_as_spelled_and_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(root.join("ws")).unwrap();
+        std::fs::write(root.join("spec.md"), "s").unwrap();
+        std::os::unix::fs::symlink(root.join("spec.md"), root.join("link.md")).unwrap();
+        let (args, _) = codex_read_profile(
+            Path::new("/no/such/codex"),
+            &root.join("ws"),
+            &[root.join("link.md")],
+            None,
+        );
+        let table = args.last().unwrap();
+        for p in ["spec.md", "link.md"] {
+            assert!(
+                table.contains(&format!(r#""{}"="read""#, root.join(p).display())),
+                "{p}: {table}"
+            );
+        }
+    }
+
+    /// A shared temp directory stays denied when the Codex binary is in it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_program_in_shared_temp_does_not_open_it() {
+        let (args, warnings) = codex_read_profile(
+            Path::new("/tmp/codex"),
+            Path::new("/nonexistent-ws"),
+            &[],
+            None,
+        );
+        let table = args.last().unwrap();
+        assert!(table.contains(r#""/tmp"="deny""#), "{table}");
+        assert!(table.contains(r#""/private/tmp"="deny""#), "{table}");
+        assert!(
+            warnings.iter().any(|w| w.contains("shared temporary")),
+            "{warnings:?}"
+        );
     }
 
     #[test]

@@ -211,13 +211,15 @@ allows reads of:
   text or `paths`), by its path, so a resumed session does not bring back
   the roots of an earlier one;
 - the review's diff, the paths a challenge names, and the repository's git
-  directory;
+  directory and any object stores it borrows from;
 - what commands need: Codex's `:minimal` set, the Command Line Tools,
   `/opt/homebrew`, `/usr/local`, `/nix`, and the directories of the Codex
   binary and the links to it (never your home directory itself or `/`).
 
-Everything else, including the rest of your home directory, `/tmp` and
-`/var/tmp`, is denied, and nothing can be written. git in the job reads no user config or
+Commands Codex runs in its sandbox can read nothing else, including the
+rest of your home directory, `/tmp` and `/var/tmp`, and can write nothing.
+The profile does not cover MCP servers configured in Codex or commands an
+`allow` rule in your Codex config lets run outside the sandbox. git in the job reads no user config or
 global ignore file. A path whose name Codex would read as a pattern (`[`,
 `*` and the like) cannot be granted, and the result warns about it.
 
