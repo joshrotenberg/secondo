@@ -180,6 +180,14 @@ pub struct JobRecord {
 }
 
 /// The state database.
+/// SQLITE_BUSY or SQLITE_LOCKED.
+fn is_busy(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
 pub struct Db {
     conn: Mutex<Connection>,
 }
@@ -189,28 +197,46 @@ impl Db {
     pub fn open(path: &Path) -> DbResult<Self> {
         let conn = Connection::open(path).map_err(err)?;
         conn.busy_timeout(Duration::from_secs(5)).map_err(err)?;
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(err)?;
-        conn.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(err)?;
-        conn.execute_batch(SCHEMA).map_err(err)?;
-        for (table, column, ty) in ADDED_COLUMNS {
-            let present: bool = conn
-                .query_row(
-                    &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"),
-                    params![column],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map_err(err)?
-                > 0;
-            if !present {
-                // Another process may add it first; a duplicate column is fine.
-                let _ = conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"), []);
+        // Switching a new database to WAL while another process does the
+        // same can return SQLITE_BUSY without waiting on the busy timeout
+        // (#368), so setup is retried for as long as that timeout.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut pause = Duration::from_millis(5);
+        loop {
+            match Self::setup(&conn) {
+                Ok(()) => break,
+                Err(e) if is_busy(&e) && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(Duration::from_millis(200));
+                }
+                Err(e) => return Err(err(e)),
             }
         }
         Ok(Db {
             conn: Mutex::new(conn),
         })
+    }
+
+    /// WAL, the schema, and any columns added since a table was created.
+    fn setup(conn: &Connection) -> rusqlite::Result<()> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.execute_batch(SCHEMA)?;
+        for (table, column, ty) in ADDED_COLUMNS {
+            let present: bool = conn.query_row(
+                &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"),
+                params![column],
+                |row| row.get::<_, i64>(0),
+            )? > 0;
+            if !present {
+                // Another process may add it first; a duplicate column is fine.
+                match conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"), []) {
+                    Err(e) if is_busy(&e) => return Err(e),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut Connection) -> DbResult<T>) -> DbResult<T> {
@@ -957,6 +983,53 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<JobRecord>>
 mod tests {
     use super::*;
     use crate::envelope::Resolved;
+
+    /// Servers that start together on a new state directory all open it
+    /// (#368). Separate processes: within one, SQLite shares its locks.
+    #[test]
+    fn opening_a_new_database_from_many_processes_at_once_succeeds() {
+        if let Some(path) = std::env::var_os("SECONDO_TEST_OPEN_DB") {
+            // A child: open, and report through the exit status.
+            if let Err(e) = Db::open(Path::new(&path)) {
+                eprintln!("{e}");
+                std::process::exit(3);
+            }
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let mut failed = Vec::new();
+        for _ in 0..10 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state.db");
+            let children: Vec<_> = (0..6)
+                .map(|_| {
+                    std::process::Command::new(&exe)
+                        .args([
+                            "--exact",
+                            "db::tests::opening_a_new_database_from_many_processes_at_once_succeeds",
+                            "--test-threads=1",
+                            "--nocapture",
+                        ])
+                        .env("SECONDO_TEST_OPEN_DB", &path)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::piped())
+                        .spawn()
+                        .unwrap()
+                })
+                .collect();
+            for child in children {
+                let out = child.wait_with_output().unwrap();
+                if !out.status.success() {
+                    failed.push(String::from_utf8_lossy(&out.stderr).into_owned());
+                }
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "{} opens failed: {failed:?}",
+            failed.len()
+        );
+    }
 
     fn job(id: &str) -> JobInfo {
         JobInfo {
