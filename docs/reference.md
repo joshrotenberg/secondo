@@ -161,7 +161,7 @@ that repository moves a matching finding to `result.dismissed`, with
 `dismissed_as` and `dismissal_note`, IDs `d-1` onward, and a warning with the
 count. A finding matches when it names the same file and has the same
 fingerprint, the same title (case and spacing ignored), or the same lines and
-a title that shares at least half its words; another problem at the same
+a title that shares at least two thirds of its words; another problem at the same
 lines stays in `findings`. Only findings that name a file can be dismissed.
 Dismissed findings do not count toward `max_findings`, and when every finding
 is dismissed the verdict is `approve`, with the backend's in

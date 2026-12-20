@@ -180,6 +180,21 @@ fn dismiss(app: &App, input: DismissInput) -> Result<DismissOutput, ErrorInfo> {
             input.job_id, record.info.workspace
         ))
     })?;
+    // Check every finding before writing any, so a refused call changes
+    // nothing.
+    if !input.undo {
+        for id in &input.finding_ids {
+            let f = find(id).expect("checked above");
+            if f.get("file")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                return Err(invalid(format!(
+                    "finding {id} names no file; only findings in a file can be dismissed"
+                )));
+            }
+        }
+    }
     let mut changed = Vec::new();
     for id in &input.finding_ids {
         let f = find(id).expect("checked above");
