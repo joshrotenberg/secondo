@@ -66,8 +66,30 @@ jobs:
           fetch-depth: 0
           persist-credentials: true
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: release-plz/action@c9b2af555d8665af2c6ade3b71b996702975ee79 # v0.5.149
+      - id: release-pr
+        uses: release-plz/action@c9b2af555d8665af2c6ade3b71b996702975ee79 # v0.5.149
         with:
           command: release-pr
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # release-plz bumps only the crates; the plugins carry the same
+      # version, which tests/plugins.rs checks.
+      - name: Set the plugin versions on the release PR
+        if: steps.release-pr.outputs.prs_created == 'true'
+        env:
+          PR: ${{ steps.release-pr.outputs.pr }}
+        run: |
+          branch=$(jq -r .head_branch <<<"$PR")
+          git fetch origin "$branch"
+          git switch "$branch"
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "secondo") | .version')
+          for f in plugins/claude/.claude-plugin/plugin.json plugins/codex/.codex-plugin/plugin.json; do
+            sed -i -E "s/(\"version\": \")[^\"]*\"/\1${version}\"/" "$f"
+          done
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -am "chore: set the plugin versions to ${version}"
+            git push origin "$branch"
+          fi
