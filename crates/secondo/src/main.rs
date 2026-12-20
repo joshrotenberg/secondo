@@ -41,6 +41,7 @@ mod config;
 mod config_tool;
 mod context;
 mod delegate;
+mod dismiss;
 mod doctor;
 mod fake;
 mod feedback;

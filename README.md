@@ -108,6 +108,7 @@ independent read. See
 | `secondo_challenge` | Argues against a plan, a decision, files or a diff. |
 | `secondo_delegate` | Experimental. Does a task in a temporary worktree and returns a branch and a diff. |
 | `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free. |
+| `secondo_dismiss` | Marks review or challenge findings as known or not relevant, so later reviews of the same repository move a matching finding to `dismissed`. `undo` removes it. Free. |
 
 A call waits up to `wait_seconds` (default 120). A job still running then is
 returned by ID and collected later with `secondo_job_result`.

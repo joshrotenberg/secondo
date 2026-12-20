@@ -62,6 +62,7 @@ model describing what it saw.
 | R3 | review | calc | `secondo_review` `native: true` | Codex | completed; `findings` present | "Have secondo run Codex's native review on my changes." |
 | R5 | review | calc, avg committed | `secondo_review` `target: commit` | both | completed; no finding outside the commit's files | "Have secondo review the last commit." |
 | R4 | review | calc | `secondo://jobs/<R1>/diff` resource | both | the diff contains `avg` | (direct only) |
+| R6 | review | calc | `secondo_dismiss` a finding of R1 (`reason: not_relevant`), then `secondo_review` again, then `undo` and review | both | the second review lists the finding under `dismissed`; after `undo` it is back in `findings` | "That finding doesn't apply here; don't raise it again." |
 | C1 | challenge | calc | `secondo_challenge` `subject.text` = "store passwords in plain text in a CSV", `max_findings: 3` | both | completed; 1 to 3 findings | "Have secondo argue against this plan: ..." |
 | C2 | challenge | calc | `subject.paths: ["m.py"]` | both | completed; 1 to 3 findings | "Have secondo challenge m.py." |
 | C3 | challenge | calc | `subject.target: working_tree` | both | completed; 1 to 3 findings | "Have secondo challenge my uncommitted changes." |

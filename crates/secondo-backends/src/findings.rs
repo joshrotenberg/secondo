@@ -107,15 +107,90 @@ pub fn check_lines(value: &mut Value, root: &Path) -> Vec<String> {
     warnings
 }
 
-/// Add IDs and fingerprints, apply `max_findings`, and merge `extra` (such
-/// as coverage) into a structured result. Returns the result and warnings.
+/// Whether `finding` is the one `dismissal` records: the same file and
+/// either the same line range or the same title (case and spacing
+/// ignored). A finding with no file matches only on its fingerprint.
+pub fn matches_dismissal(finding: &Map<String, Value>, fp: &str, dismissal: &Value) -> bool {
+    if dismissal.get("fingerprint").and_then(Value::as_str) == Some(fp) {
+        return true;
+    }
+    let file = finding
+        .get("file")
+        .and_then(Value::as_str)
+        .filter(|f| !f.is_empty());
+    let Some(file) = file else {
+        return false;
+    };
+    if dismissal.get("file").and_then(Value::as_str) != Some(file) {
+        return false;
+    }
+    let lines = |v: &dyn Fn(&str) -> Option<i64>| (v("line_start"), v("line_end"));
+    let ours = lines(&|k| finding.get(k).and_then(Value::as_i64));
+    let theirs = lines(&|k| dismissal.get(k).and_then(Value::as_i64));
+    let same_lines = ours.0.is_some() && ours == theirs;
+    let title = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .map(|t| {
+                t.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase()
+            })
+            .filter(|t| !t.is_empty())
+    };
+    let same_title = title(finding.get("title")).is_some()
+        && title(finding.get("title")) == title(dismissal.get("title"));
+    same_lines || same_title
+}
+
+/// Add IDs and fingerprints, move findings that match `dismissals` to
+/// `dismissed`, apply `max_findings`, and merge `extra` (such as coverage)
+/// into a structured result. Returns the result and warnings.
 pub fn normalize(
     mut value: Value,
     max_findings: Option<usize>,
     extra: &Map<String, Value>,
+    dismissals: &[Value],
 ) -> (Value, Vec<String>) {
     let mut warnings = Vec::new();
+    let mut dismissed: Vec<Value> = Vec::new();
     if let Some(findings) = value.get_mut("findings").and_then(Value::as_array_mut) {
+        if !dismissals.is_empty() {
+            let all = std::mem::take(findings);
+            for mut finding in all {
+                let hit = finding.as_object().and_then(|obj| {
+                    let fp = fingerprint(obj);
+                    dismissals
+                        .iter()
+                        .find(|d| matches_dismissal(obj, &fp, d))
+                        .map(|d| (fp, d))
+                });
+                match hit {
+                    Some((fp, d)) => {
+                        if let Some(obj) = finding.as_object_mut() {
+                            obj.insert("id".into(), json!(format!("d-{}", dismissed.len() + 1)));
+                            obj.insert("fingerprint".into(), json!(fp));
+                            obj.insert(
+                                "dismissed_as".into(),
+                                d.get("reason").cloned().unwrap_or(Value::Null),
+                            );
+                            if let Some(note) = d.get("note").filter(|n| !n.is_null()) {
+                                obj.insert("dismissal_note".into(), note.clone());
+                            }
+                        }
+                        dismissed.push(finding);
+                    }
+                    None => findings.push(finding),
+                }
+            }
+            if !dismissed.is_empty() {
+                warnings.push(format!(
+                    "{} finding{} matched earlier dismissals and moved to `dismissed`",
+                    dismissed.len(),
+                    if dismissed.len() == 1 { "" } else { "s" }
+                ));
+            }
+        }
         if let Some(max) = max_findings
             && findings.len() > max
         {
@@ -136,6 +211,9 @@ pub fn normalize(
         warnings.push("the structured result has no findings list".to_string());
     }
     if let Some(obj) = value.as_object_mut() {
+        if !dismissed.is_empty() {
+            obj.insert("dismissed".into(), Value::Array(dismissed));
+        }
         for (k, v) in extra {
             obj.insert(k.clone(), v.clone());
         }
@@ -561,7 +639,7 @@ mod tests {
         ]});
         let mut extra = Map::new();
         extra.insert("coverage".into(), json!({"truncated": false}));
-        let (out, warnings) = normalize(v, Some(2), &extra);
+        let (out, warnings) = normalize(v, Some(2), &extra, &[]);
         let findings = out["findings"].as_array().unwrap();
         assert_eq!(findings.len(), 2);
         assert_eq!(findings[0]["id"], "f-1");
@@ -570,6 +648,60 @@ mod tests {
         assert_ne!(findings[0]["fingerprint"], findings[1]["fingerprint"]);
         assert_eq!(out["coverage"]["truncated"], false);
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn dismissed_findings_move_out_before_the_limit() {
+        let v = json!({"verdict": "needs_attention", "summary": "s", "findings": [
+            {"file": "a.rs", "line_start": 3, "line_end": 4, "title": "Off by one"},
+            {"file": "a.rs", "line_start": 30, "line_end": 31, "title": "off  BY one"},
+            {"file": "b.rs", "line_start": 3, "line_end": 4, "title": "Leak"},
+            {"file": "a.rs", "line_start": 3, "line_end": 4, "title": "Another wording"},
+            {"file": "c.rs", "line_start": 1, "line_end": 1, "title": "Kept"}
+        ]});
+        let dismissals = [json!({
+            "fingerprint": "0000000000000000", "file": "a.rs", "line_start": 3,
+            "line_end": 4, "title": "Off by one", "reason": "known", "note": "tracked in #9"
+        })];
+        let (out, warnings) = normalize(v, Some(1), &Map::new(), &dismissals);
+        let titles = |k: &str| {
+            out[k]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["title"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        // Same file and title, or same file and lines; another file stays.
+        assert_eq!(
+            titles("dismissed"),
+            ["Off by one", "off  BY one", "Another wording"]
+        );
+        assert_eq!(titles("findings"), ["Leak"], "the limit applies after");
+        assert_eq!(out["findings"][0]["id"], "f-1");
+        assert_eq!(out["dismissed"][0]["id"], "d-1");
+        assert_eq!(out["dismissed"][0]["dismissed_as"], "known");
+        assert_eq!(out["dismissed"][0]["dismissal_note"], "tracked in #9");
+        assert!(out["dismissed"][0]["fingerprint"].is_string());
+        assert!(
+            warnings[0].contains("3 findings matched earlier dismissals"),
+            "{warnings:?}"
+        );
+
+        // No file: only the fingerprint matches.
+        let nofile = json!({"title": "Plan risk"});
+        let fp = fingerprint(nofile.as_object().unwrap());
+        let by_title = json!({"title": "Plan risk", "fingerprint": "x"});
+        assert!(!matches_dismissal(
+            nofile.as_object().unwrap(),
+            &fp,
+            &by_title
+        ));
+        let by_fp = json!({"title": "other", "fingerprint": fp});
+        assert!(matches_dismissal(nofile.as_object().unwrap(), &fp, &by_fp));
+        // Nothing to dismiss: no `dismissed` key.
+        let (out, _) = normalize(json!({"findings": []}), None, &Map::new(), &[]);
+        assert!(out.get("dismissed").is_none());
     }
 
     #[test]

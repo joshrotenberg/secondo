@@ -53,7 +53,52 @@ CREATE TABLE IF NOT EXISTS stop_gates (
     note_pending INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (host, session_id)
 );
+CREATE TABLE IF NOT EXISTS dismissals (
+    repo TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    file TEXT,
+    line_start INTEGER,
+    line_end INTEGER,
+    title TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    note TEXT,
+    job_id TEXT NOT NULL,
+    finding_id TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (repo, fingerprint)
+);
 ";
+
+/// A finding the agent dismissed, so later reviews of the same repository
+/// do not raise it again.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+pub struct Dismissal {
+    /// The repository: its canonical git common directory, or the
+    /// workspace outside git.
+    pub repo: String,
+    /// The finding's fingerprint when it was dismissed.
+    pub fingerprint: String,
+    /// The file it named, relative to the repository root.
+    pub file: Option<String>,
+    /// Its first line.
+    pub line_start: Option<i64>,
+    /// Its last line.
+    pub line_end: Option<i64>,
+    /// Its title.
+    pub title: String,
+    /// `known` or `not_relevant`.
+    pub reason: String,
+    /// Why, in the agent's words.
+    pub note: Option<String>,
+    /// The job that reported it.
+    pub job_id: String,
+    /// Its ID in that job's result.
+    pub finding_id: String,
+    /// When it was dismissed, in Unix milliseconds.
+    pub at: i64,
+}
 
 /// Columns added after the first release, as (table, column, type).
 const ADDED_COLUMNS: [(&str, &str, &str); 8] = [
@@ -553,6 +598,76 @@ impl Db {
                 )
                 .map_err(err)?;
             Ok(changed == 1 && dirty)
+        })
+    }
+
+    /// Record a dismissal, replacing one with the same fingerprint.
+    pub fn add_dismissal(&self, d: &Dismissal) -> DbResult<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT OR REPLACE INTO dismissals
+                 (repo, fingerprint, file, line_start, line_end, title, reason, note, job_id,
+                  finding_id, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    d.repo,
+                    d.fingerprint,
+                    d.file,
+                    d.line_start,
+                    d.line_end,
+                    d.title,
+                    d.reason,
+                    d.note,
+                    d.job_id,
+                    d.finding_id,
+                    d.at
+                ],
+            )
+            .map(|_| ())
+            .map_err(err)
+        })
+    }
+
+    /// Remove a dismissal; true if there was one.
+    pub fn remove_dismissal(&self, repo: &str, fingerprint: &str) -> DbResult<bool> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM dismissals WHERE repo = ?1 AND fingerprint = ?2",
+                params![repo, fingerprint],
+            )
+            .map(|n| n == 1)
+            .map_err(err)
+        })
+    }
+
+    /// A repository's dismissals, oldest first.
+    pub fn dismissals(&self, repo: &str) -> DbResult<Vec<Dismissal>> {
+        self.with(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT repo, fingerprint, file, line_start, line_end, title, reason, note,
+                            job_id, finding_id, at
+                     FROM dismissals WHERE repo = ?1 ORDER BY at, fingerprint",
+                )
+                .map_err(err)?;
+            let rows = stmt
+                .query_map(params![repo], |r| {
+                    Ok(Dismissal {
+                        repo: r.get(0)?,
+                        fingerprint: r.get(1)?,
+                        file: r.get(2)?,
+                        line_start: r.get(3)?,
+                        line_end: r.get(4)?,
+                        title: r.get(5)?,
+                        reason: r.get(6)?,
+                        note: r.get(7)?,
+                        job_id: r.get(8)?,
+                        finding_id: r.get(9)?,
+                        at: r.get(10)?,
+                    })
+                })
+                .map_err(err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(err)
         })
     }
 

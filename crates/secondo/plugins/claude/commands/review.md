@@ -18,3 +18,8 @@ ones you rejected and why. End with one line giving the model
 (`job.resolved.model`, or "the CLI's default model" when it is absent) and
 the tokens (`usage.input_tokens` and `usage.output_tokens`, or "not
 reported" when both are zero).
+
+For a finding you rejected as already known or not relevant here, call
+`secondo_dismiss` with the job ID, the finding ID, `reason` and a short
+`note`, and say so, so later reviews do not raise it again. Findings under
+`result.dismissed` matched an earlier dismissal; mention how many.

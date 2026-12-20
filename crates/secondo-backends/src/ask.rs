@@ -360,6 +360,8 @@ pub struct Structured {
     pub extra: Map<String, Value>,
     /// Where the files the findings name are, to check their line ranges.
     pub check_root: Option<PathBuf>,
+    /// Earlier dismissals: matching findings move to `dismissed`.
+    pub dismissals: Vec<Value>,
 }
 
 /// How a parser turns the final output into a result.
@@ -370,6 +372,7 @@ pub(crate) enum Shape {
         max_findings: Option<usize>,
         extra: Map<String, Value>,
         check_root: Option<PathBuf>,
+        dismissals: Vec<Value>,
     },
     /// `codex exec review` prose, with paths relative to `root`.
     NativeReview {
@@ -377,6 +380,7 @@ pub(crate) enum Shape {
         max_findings: Option<usize>,
         extra: Map<String, Value>,
         check_root: Option<PathBuf>,
+        dismissals: Vec<Value>,
     },
 }
 
@@ -388,6 +392,7 @@ impl Shape {
                 max_findings: s.max_findings,
                 extra: s.extra.clone(),
                 check_root: s.check_root.clone(),
+                dismissals: s.dismissals.clone(),
             },
         }
     }
@@ -406,12 +411,13 @@ impl Shape {
                 max_findings,
                 extra,
                 check_root,
+                dismissals,
             } => {
                 let value = structured.or_else(|| parse_json_text(&text));
                 match value {
                     Some(value) if value.is_object() => {
                         let (mut value, mut warnings) =
-                            findings::normalize(value, *max_findings, extra);
+                            findings::normalize(value, *max_findings, extra, dismissals);
                         if let Some(root) = check_root {
                             warnings.extend(findings::check_lines(&mut value, root));
                         }
@@ -429,10 +435,11 @@ impl Shape {
                 max_findings,
                 extra,
                 check_root,
+                dismissals,
             } => match findings::parse_native_review(&text, roots) {
                 Some(value) => {
                     let (mut value, mut warnings) =
-                        findings::normalize(value, *max_findings, extra);
+                        findings::normalize(value, *max_findings, extra, dismissals);
                     if let Some(root) = check_root {
                         warnings.extend(findings::check_lines(&mut value, root));
                     }
@@ -495,6 +502,8 @@ pub struct NativeReviewRequest {
     pub max_findings: Option<usize>,
     /// Merged into the result, such as `coverage`.
     pub extra: Map<String, Value>,
+    /// Earlier dismissals: matching findings move to `dismissed`.
+    pub dismissals: Vec<Value>,
     /// Warnings to return with the result.
     pub warnings: Vec<String>,
     /// Appended to the CLI arguments as given.
@@ -574,6 +583,7 @@ pub(crate) fn codex_native_review(req: NativeReviewRequest) -> AskJob {
         max_findings: req.max_findings,
         extra: req.extra,
         check_root: Some(req.worktree.clone()),
+        dismissals: req.dismissals,
     };
     AskJob {
         spec: ProcessSpec {
@@ -1873,6 +1883,7 @@ command = 'C:\tools\secondo.exe'
             max_findings: None,
             extra,
             check_root: None,
+            dismissals: Vec::new(),
         }
     }
 
@@ -1952,6 +1963,7 @@ command = 'C:\tools\secondo.exe'
             max_findings: None,
             extra: Map::new(),
             check_root: None,
+            dismissals: Vec::new(),
         };
         let base = AskRequest {
             git_reads: None,

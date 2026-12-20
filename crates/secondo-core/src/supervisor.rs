@@ -1111,6 +1111,28 @@ impl Supervisor {
         self.db.continued_by(id).ok().flatten()
     }
 
+    /// Record a dismissed finding.
+    pub fn dismiss(&self, mut d: db::Dismissal) -> Result<(), ErrorInfo> {
+        d.at = now_ms();
+        self.db
+            .add_dismissal(&d)
+            .map_err(|e| ErrorInfo::new(ErrorCode::Internal, e))
+    }
+
+    /// Remove a dismissal; true if there was one.
+    pub fn undismiss(&self, repo: &str, fingerprint: &str) -> Result<bool, ErrorInfo> {
+        self.db
+            .remove_dismissal(repo, fingerprint)
+            .map_err(|e| ErrorInfo::new(ErrorCode::Internal, e))
+    }
+
+    /// A repository's dismissals, oldest first.
+    pub fn dismissals(&self, repo: &str) -> Result<Vec<db::Dismissal>, ErrorInfo> {
+        self.db
+            .dismissals(repo)
+            .map_err(|e| ErrorInfo::new(ErrorCode::Internal, e))
+    }
+
     /// One job's record.
     pub fn record(&self, id: &str) -> Result<JobRecord, ErrorInfo> {
         match self.db.get(id) {
