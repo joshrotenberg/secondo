@@ -1,6 +1,7 @@
 {
   "name": "secondo",
-  "description": "Second opinions from Claude Code or Codex: review, challenge and ask, with background jobs",
+  "version": "0.1.0",
+  "description": "Second opinions from Claude Code or Codex: review, challenge, ask and delegate, with background jobs",
   "author": {
     "name": "Josh Rotenberg"
   },
@@ -13,7 +14,7 @@
   "interface": {
     "displayName": "secondo",
     "shortDescription": "Second opinions from another coding agent",
-    "longDescription": "Ask Claude Code (or another Codex) to review your changes, challenge a plan, or answer a question, in the foreground or as a background job. Needs the secondo binary on PATH.",
+    "longDescription": "Ask Claude Code (or another Codex) to review your changes, challenge a plan, answer a question, or make a change in a temporary worktree, in the foreground or as a background job. Needs the secondo binary on PATH.",
     "developerName": "Josh Rotenberg",
     "category": "Developer Tools",
     "capabilities": ["Read"],

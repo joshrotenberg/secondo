@@ -62,6 +62,17 @@ fn marketplaces_point_at_the_plugins() {
 }
 
 #[test]
+fn plugin_versions_match_the_release() {
+    // The release-pr job in release-plz.yml sets them on the release PR.
+    for path in [
+        "plugins/claude/.claude-plugin/plugin.json",
+        "plugins/codex/.codex-plugin/plugin.json",
+    ] {
+        assert_eq!(json(path)["version"], env!("CARGO_PKG_VERSION"), "{path}");
+    }
+}
+
+#[test]
 fn codex_manifest_paths_resolve() {
     let m = json("plugins/codex/.codex-plugin/plugin.json");
     for key in ["hooks", "mcpServers", "skills"] {

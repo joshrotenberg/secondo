@@ -1,13 +1,13 @@
 {
   "name": "secondo",
-  "description": "secondo: ask another coding agent to review, challenge or answer, over MCP.",
+  "description": "secondo: ask another coding agent to review, challenge, answer or delegate, over MCP.",
   "owner": {
     "name": "Josh Rotenberg"
   },
   "plugins": [
     {
       "name": "secondo",
-      "description": "Second opinions from Codex or Claude Code: review, challenge and ask, with background jobs",
+      "description": "Second opinions from Codex or Claude Code: review, challenge, ask and delegate, with background jobs",
       "source": "./plugins/claude"
     }
   ]
