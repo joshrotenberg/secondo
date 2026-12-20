@@ -20,12 +20,13 @@ use tower_mcp::extract::{Context, Json, State};
 use tower_mcp::{CallToolResult, Content, McpRouter, StdioTransport, ToolBuilder};
 
 const INSTRUCTIONS: &str = "\
-secondo lets you ask another coding agent CLI (Claude Code or Codex) for a \
-second opinion. Call secondo_backends first: it is free and reports which \
+secondo lets you ask a separate coding agent CLI (Claude Code or Codex) for a \
+second opinion. The backend starts without this session's context, so the same \
+provider as the host gives an independent view too. Call secondo_backends first: it is free and reports which \
 backends are installed and signed in. secondo_ask answers a read-only \
 question, secondo_review reviews git changes and returns findings, and \
 secondo_challenge argues against a plan, files or changes. \
-secondo_delegate has the other agent make a change in a temporary git \
+secondo_delegate has the backend make a change in a temporary git \
 worktree and returns it as a branch and a diff, never applied to your tree. \
 Each runs as a job; if it is still running when the call returns, collect it with \
 secondo_job_result. A job's result, raw log and reviewed diff are also \

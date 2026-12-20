@@ -1,19 +1,26 @@
 ---
 name: secondo
-description: Get a second opinion from another coding agent (Codex from Claude Code, Claude Code from Codex) through the secondo MCP tools. Use before committing or opening a pull request, when a plan or design has real risk, when stuck on a bug, or when the user asks for a review, a challenge or another agent's view.
+description: Get a second opinion from a separate coding agent session through the secondo MCP tools, either the other provider (Codex from Claude Code, Claude Code from Codex) or the same provider in a fresh context. Use before committing or opening a pull request, when a plan or design has real risk, when stuck on a bug, or when the user asks for a review, a challenge or another agent's view.
 ---
 
 # secondo
 
-The `secondo` MCP server runs another agent CLI on this machine and returns
-its answer. By default the other agent is the one that is not the host:
-Codex when you are Claude Code, Claude Code when you are Codex. The same
-provider is fine too: the backend is a fresh process without this
-session's context. Pass `backend` only when the user names one: secondo
-applies the config's `default_backend` and per-tool `backend` itself.
-Every call
-that runs a model costs money and time, so ask when the answer can change
-what you do.
+The `secondo` MCP server runs an agent CLI on this machine as a separate
+process and returns its answer. That agent does not inherit this session's
+conversation, so its review or challenge does not start from your reasoning,
+whichever provider runs it. Claude Code reviewing Claude Code's work this
+way is a normal use, as is Codex reviewing Codex's. It still loads the
+user's CLI config and instruction files, and the same provider runs the same
+model; a different provider adds a second model's view.
+
+With no `backend` argument or setting, secondo picks the provider that is
+not the host (Codex when you are Claude Code, Claude Code when you are
+Codex), and the host's own when the other is not installed. Pass `backend`
+only when the user names one: secondo applies the config's
+`default_backend` and per-tool `backend` itself.
+
+Every call that runs a model costs money and time, so ask when the answer
+can change what you do.
 
 ## Which tool
 
@@ -57,7 +64,7 @@ read the diff, check it, and leave applying it to the user. Pass
 
 ## Using the result
 
-- Findings are claims from another model, not facts. Check each one
+- Findings are claims from another agent, not facts. Check each one
   against the code before acting on it, and say which ones you checked and
   which you rejected and why.
 - A review sees a snapshot of the changes, including untracked files, and
