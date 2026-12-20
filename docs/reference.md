@@ -70,7 +70,8 @@ Codex from Claude Code, Claude Code from Codex. If that one is not installed,
 it uses the host's own provider; `secondo_backends` shows which are
 installed. The same provider is a supported setup in its own right: Claude
 Code reviewing Claude Code's work gets an independent view, because the
-backend is a new process with none of the session's context. To choose it,
+backend is a new process with none of the session's context. A different
+provider adds a second model on top of that. To choose the same provider,
 pass `backend`, or set `default_backend` in the config (or `backend` under a
 verb table such as `[review]` for that tool only), for example with
 `secondo_config`.

@@ -5,7 +5,7 @@ as a quick reference.
 
 secondo is written in Rust. `secondo serve` is an MCP server that lets
 Claude Code, Codex or any MCP client ask another agent CLI (Claude Code or
-Codex, either direction) to review changes, challenge a plan, or do a task in a
+Codex, the other provider or the same one in a fresh context) to review changes, challenge a plan, or do a task in a
 temporary git worktree. `secondo hook` handles host hook events.
 
 ## Commands
