@@ -358,7 +358,7 @@ fn handle(host: Host) -> Option<String> {
 /// level allows (#401):
 /// - silent: `fix`, and say nothing about the review;
 /// - summary: `fix`, then a sentence or two to the user;
-/// - discuss: show the findings and ask before changing anything.
+/// - discuss: show any findings and ask before changing anything for them.
 pub(crate) fn review_request(target: &str, fix: &str, report: crate::config::Report) -> String {
     let call = format!("Call secondo_review ({target}) and wait for it");
     match report {
@@ -369,7 +369,7 @@ pub(crate) fn review_request(target: &str, fix: &str, report: crate::config::Rep
             "{call}, then {fix}. Report level summary: tell the user in a sentence or two what the review found, what you fixed and why you left any others."
         ),
         crate::config::Report::Discuss => format!(
-            "{call}, then show the user the findings and ask which to act on before you change anything. Report level discuss."
+            "{call}. If it finds anything, show the user the findings and ask which to act on before you change anything for them. Report level discuss."
         ),
     }
 }
