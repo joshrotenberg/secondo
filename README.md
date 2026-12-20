@@ -79,10 +79,10 @@ It exits 1 when:
 - no installed backend can run a job (none is installed, or every installed
   one reports it is signed out);
 - `SECONDO_CLAUDE_BIN` or `SECONDO_CODEX_BIN` points at a missing file;
-- a backend is older than secondo's minimum, or its version cannot be read.
-  The minimum is Claude Code 2.1.83 on macOS and Linux, the first release
-  that refuses to run Bash when its sandbox cannot start;
-  `secondo_delegate` refuses sandboxed work on an older one;
+- on macOS and Linux, Claude Code is older than 2.1.83 (the first release
+  that refuses to run Bash when its sandbox cannot start) or its version
+  cannot be read or compared; `secondo_delegate` refuses sandboxed work on
+  such a Claude Code;
 - a setup check prints a `problem:` line.
 
 ### Host plugins
@@ -148,7 +148,7 @@ change its defaults:
 |---|---|---|
 | `SECONDO_CLAUDE_BIN`, `SECONDO_CODEX_BIN` | found on `PATH` | Path of the backend executable |
 | `SECONDO_STATE_DIR` | per platform, below | Job database and job logs (absolute path) |
-| `SECONDO_MAX_JOBS` | 4, or `max_jobs` in config | Running jobs allowed across every secondo server on the machine |
+| `SECONDO_MAX_JOBS` | 4, or `max_jobs` in config | Running jobs allowed across every secondo server that shares this state directory |
 | `SECONDO_IDLE_TIMEOUT_SECONDS` | 300, or `idle_timeout_seconds` in config | A job that prints nothing for this long is stopped |
 | `SECONDO_CONFIG` | per platform, see Configuration | User config file |
 
@@ -217,7 +217,9 @@ same snapshot and maps its findings into the same schema. It always runs on
 Codex: when the configured or default backend is Claude Code, the review moves
 to Codex and the result warns; an explicit `backend: "claude"` with
 `native: true` is refused. `native = true` in config applies only to reviews
-that would run on Codex anyway. Codex's reviewer reports no confidence or
+whose named, configured or default backend is Codex, and in 0.1.0 it needs
+Codex installed: without it the review fails with `backend_missing`
+([#268](https://github.com/joshrotenberg/secondo/issues/268)). Codex's reviewer reports no confidence or
 recommendation field, and it takes no instructions together with a commit or
 base, so `focus`, `context`, `context_paths` and `from_job` are dropped with a
 warning.
