@@ -1479,7 +1479,8 @@ pub fn collect_delegate(
             &[
                 "diff",
                 "--cached",
-                "--name-only",
+                "--raw",
+                "--no-abbrev",
                 "--no-renames",
                 "--diff-filter=d",
                 "-z",
@@ -1489,8 +1490,17 @@ pub fn collect_delegate(
         )
         .map_err(|e| fail("git diff --cached failed", e))?;
         let copies = CopiedFiles::scan(root, &start.copied);
-        let mut moved: Vec<&[u8]> = Vec::new();
-        for path in staged.split(|&b| b == 0).filter(|p| !p.is_empty()) {
+        // Each entry is `:<old mode> <new mode> <old id> <new id> <status>`
+        // then the path; the old mode and id are the base entry to restore.
+        let mut moved: Vec<(&[u8], String)> = Vec::new();
+        let mut fields = staged.split(|&b| b == 0);
+        while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
+            let meta = String::from_utf8_lossy(meta);
+            let mut parts = meta.trim_start_matches(':').split(' ');
+            let (Some(old_mode), _, Some(old_id)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
             let shown = String::from_utf8_lossy(path);
             let by_case = ignore_case && {
                 let p = shown.to_lowercase();
@@ -1501,16 +1511,26 @@ pub fn collect_delegate(
                 })
             };
             if by_case || copies.holds(&wt.join(path_from_bytes(path))) {
-                moved.push(path);
+                moved.push((path, format!("{old_mode} {old_id}")));
             }
         }
         if !moved.is_empty() {
-            restore_base_entries(&start.base, &moved, &raw)
-                .map_err(|e| fail("restoring base entries failed", e))?;
+            // Exact entries through stdin, not pathspecs: nothing below a
+            // path is touched, no command line grows, and path bytes are
+            // kept. An old mode of zero takes the path out of the index.
+            let mut info = Vec::new();
+            for (path, entry) in &moved {
+                info.extend_from_slice(entry.as_bytes());
+                info.push(b'\t');
+                info.extend_from_slice(path);
+                info.push(0);
+            }
+            raw(&["update-index", "-z", "--index-info"], Some(&info))
+                .map_err(|e| fail("git update-index failed", e))?;
         }
         left_out_copies_elsewhere = moved
             .iter()
-            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .map(|(p, _)| String::from_utf8_lossy(p).into_owned())
             .collect();
     }
     // Leave out links into the caller's .git, home directory and so on, so
@@ -1679,36 +1699,39 @@ struct CopiedFiles(std::collections::HashMap<u64, Vec<PathBuf>>);
 
 impl CopiedFiles {
     fn scan(root: &Path, copied: &[PathBuf]) -> Self {
-        let mut by_size: std::collections::HashMap<u64, Vec<PathBuf>> = Default::default();
+        let mut files = Self(Default::default());
         let mut seen = 0;
-        let mut stack: Vec<(PathBuf, bool)> = copied.iter().map(|p| (root.join(p), true)).collect();
-        while let Some((p, top)) = stack.pop() {
-            if seen >= COPY_MAX_FILES {
-                break;
+        for p in copied {
+            files.walk(&root.join(p), true, &mut seen);
+        }
+        files
+    }
+
+    /// Depth first, in directory order, as `copy_dir` copies.
+    fn walk(&mut self, p: &Path, top: bool, seen: &mut usize) {
+        if *seen >= COPY_MAX_FILES {
+            return;
+        }
+        let meta = if top {
+            std::fs::metadata(p)
+        } else {
+            std::fs::symlink_metadata(p)
+        };
+        let Ok(meta) = meta else { return };
+        if meta.is_file() {
+            *seen += 1;
+            if meta.len() > 0 {
+                self.0.entry(meta.len()).or_default().push(p.to_path_buf());
             }
-            let meta = if top {
-                std::fs::metadata(&p)
-            } else {
-                std::fs::symlink_metadata(&p)
-            };
-            let Ok(meta) = meta else { continue };
-            if meta.is_file() {
-                seen += 1;
-                if meta.len() > 0 {
-                    by_size.entry(meta.len()).or_default().push(p);
+        } else if meta.is_dir()
+            && let Ok(entries) = std::fs::read_dir(p)
+        {
+            for e in entries.flatten() {
+                if !e.file_name().eq_ignore_ascii_case(".git") {
+                    self.walk(&e.path(), false, seen);
                 }
-            } else if meta.is_dir()
-                && let Ok(entries) = std::fs::read_dir(&p)
-            {
-                stack.extend(
-                    entries
-                        .flatten()
-                        .filter(|e| !e.file_name().eq_ignore_ascii_case(".git"))
-                        .map(|e| (e.path(), false)),
-                );
             }
         }
-        Self(by_size)
     }
 
     /// Whether the regular file at `path` has the bytes of a copied file.
@@ -1721,63 +1744,10 @@ impl CopiedFiles {
         let Some(same_size) = self.0.get(&meta.len()).filter(|_| meta.is_file()) else {
             return false;
         };
-        let Ok(bytes) = std::fs::read(path) else {
-            return false;
-        };
         same_size
             .iter()
-            .any(|c| std::fs::read(c).is_ok_and(|b| b == bytes))
+            .any(|c| same_bytes(path, c).unwrap_or(false))
     }
-}
-
-/// Runs git in the worktree with raw input and output.
-type RawGit<'a> = dyn Fn(&[&str], Option<&[u8]>) -> Result<Vec<u8>, String> + 'a;
-
-/// Puts each of `paths` back to its exact entry at `base` in the index,
-/// or takes it out where `base` has no file there. Exact entries, not
-/// pathspecs: nothing below a path is touched. Paths go through stdin, so
-/// no command line grows with them and their bytes are kept.
-fn restore_base_entries(base: &str, paths: &[&[u8]], raw: &RawGit) -> Result<(), String> {
-    let mut query = Vec::new();
-    let mut usable = Vec::new();
-    for p in paths {
-        // A name with a newline cannot be asked about one per line: it
-        // leaves the index, which drops a copy and at worst a run's change.
-        if !p.contains(&b'\n') {
-            query.extend_from_slice(base.as_bytes());
-            query.push(b':');
-            query.extend_from_slice(p);
-            query.push(b'\n');
-            usable.push(*p);
-        }
-    }
-    let out = raw(
-        &[
-            "cat-file",
-            "--batch-check=%(objectmode) %(objecttype) %(objectname)",
-        ],
-        Some(&query),
-    )?;
-    let answers: Vec<&[u8]> = out.split(|&b| b == b'\n').collect();
-    let mut info = Vec::new();
-    // `base` is a full commit id, so its length is the hash format's.
-    let zero = "0".repeat(base.len().max(40));
-    for p in paths {
-        let answer = usable
-            .iter()
-            .position(|u| u == p)
-            .and_then(|i| answers.get(i))
-            .map(|a| String::from_utf8_lossy(a).into_owned())
-            .unwrap_or_default();
-        let fields: Vec<&str> = answer.split(' ').collect();
-        match fields.as_slice() {
-            [mode, "blob", id] => info.extend_from_slice(format!("{mode} {id}\t").as_bytes()),
-            _ => info.extend_from_slice(format!("0 {zero}\t").as_bytes()),
-        }
-        info.extend_from_slice(p);
-        info.push(0);
-    }
-    raw(&["update-index", "-z", "--index-info"], Some(&info)).map(|_| ())
 }
 
 /// Bytes of copied paths per git call at collection, well under Windows'
