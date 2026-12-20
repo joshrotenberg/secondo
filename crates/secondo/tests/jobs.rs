@@ -62,6 +62,12 @@ impl Server {
         for (k, v) in extra_env {
             command.env(k, v);
         }
+        // A test can pose as a host by setting this (it reaches the child
+        // too, which ignores it).
+        let client = extra_env
+            .iter()
+            .find(|(k, _)| *k == "TEST_CLIENT_NAME")
+            .map_or("test-client", |(_, v)| *v);
         let mut child = command.spawn().unwrap();
         let stdin = child.stdin.take();
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -78,7 +84,7 @@ impl Server {
                 json!({
                     "protocolVersion": "2025-11-25",
                     "capabilities": {},
-                    "clientInfo": {"name": "test-client", "version": "0"}
+                    "clientInfo": {"name": client, "version": "0"}
                 }),
             )
             .await;
@@ -752,6 +758,31 @@ async fn native_review_runs_codex_exec_review_on_the_snapshot() {
         .await;
     assert!(is_error);
     assert_eq!(envelope["error"]["code"], "invalid_argument");
+    server.close().await;
+
+    // From a Codex host with nothing configured the default reviewer is
+    // Claude: a config `native` does not apply, and a call's `native` says
+    // it replaced the default.
+    std::fs::write(dir.path().join("config.toml"), "[review]\nnative = true\n").unwrap();
+    let mut server = Server::start(
+        dir.path(),
+        &claude_script(),
+        &codex,
+        &[("TEST_CLIENT_NAME", "codex-mcp-client")],
+    )
+    .await;
+    let (envelope, is_error, _) = server.call("secondo_review", json!({})).await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["backend"], "claude");
+    let (envelope, is_error, _) = server.call("secondo_review", json!({"native": true})).await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["backend"], "codex");
+    assert!(
+        envelope["warnings"]
+            .to_string()
+            .contains("the default backend claude was not used"),
+        "{envelope}"
+    );
     server.close().await;
 }
 

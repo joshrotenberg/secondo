@@ -461,32 +461,42 @@ async fn start_review(
     )?;
     let extra_context = packed.with_context(input.common.context.as_deref());
     let config = app.config(&workspace)?;
+    let host = ctx.client_info().map(|i| i.name);
+    // The backend that would run without `native`: the call's, the
+    // config's, or the provider that is not the host.
+    let configured = input.common.backend.or(config.backend(Verb::Review));
+    let would_run = configured.unwrap_or_else(|| {
+        if host
+            .as_deref()
+            .is_some_and(|h| h.to_ascii_lowercase().contains("codex"))
+        {
+            BackendKind::Claude
+        } else {
+            BackendKind::Codex
+        }
+    });
+    let has_native = |b: BackendKind| secondo_backends::backend(b).capabilities().native_review;
     // `native` from config applies only where a backend with a built-in
     // reviewer would run anyway.
-    let native = input.native.unwrap_or_else(|| {
-        config.native()
-            && input
-                .common
-                .backend
-                .or(config.backend(Verb::Review))
-                .is_none_or(|b| secondo_backends::backend(b).capabilities().native_review)
-    });
-    let host = ctx.client_info().map(|i| i.name);
-    // A configured backend with no built-in reviewer gives way to Codex
-    // when the call asks for `native`; say so.
+    let native = input
+        .native
+        .unwrap_or_else(|| config.native() && has_native(would_run));
+    // A backend with no built-in reviewer gives way to Codex when the call
+    // asks for `native`; say so.
     let mut switched = None;
     let requested = if native {
         match input.common.backend {
             None => {
-                if let Some(configured) = config.backend(Verb::Review)
-                    && !secondo_backends::backend(configured)
-                        .capabilities()
-                        .native_review
-                {
+                if !has_native(would_run) {
+                    let which = if configured.is_some() {
+                        "configured"
+                    } else {
+                        "default"
+                    };
                     switched = Some(format!(
-                        "native review runs on {}; the configured backend {} was not used",
+                        "native review runs on {}; the {which} backend {} was not used",
                         NATIVE_DEFAULT.program(),
-                        configured.program()
+                        would_run.program()
                     ));
                 }
                 Some(NATIVE_DEFAULT)
