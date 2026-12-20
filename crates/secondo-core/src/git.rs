@@ -885,8 +885,9 @@ pub struct DelegateChanges {
     /// many links or steps, or an outside link that cannot be read or
     /// depends on the process following it), so every new link was left out.
     pub unresolved_links: Vec<String>,
-    /// The run's own commits touched symlinks, so the result was made one
-    /// commit on the base.
+    /// The run's own commits touched symlinks, or the job copied
+    /// `worktree_copy` paths and the run made commits of its own or left a
+    /// merge pending, so the result was made one commit on the base.
     pub squashed: bool,
     /// Files under a `worktree_copy` path that the run created or changed
     /// and that would otherwise have been committed, left out because
@@ -1396,6 +1397,23 @@ pub fn collect_delegate(
     )
     .map_err(|e| fail("git log failed", e))?
     .contains("120000");
+    // Nor is a copied path (an `.env`, say) left in their history: the
+    // final tree drops copies, but a commit that added one would still
+    // carry it into the branch. Matching paths through history misses
+    // merges, renames and case variants, so with copies the result is
+    // always rebuilt as one commit on the base, which also drops the second
+    // parent of a merge the run left pending.
+    let copies = !start.copied.is_empty();
+    let own_history = copies
+        && (run_wt(
+            &["rev-list", "--count", &format!("{}..HEAD", start.base)],
+            &[],
+        )
+        .map_err(|e| fail("git rev-list failed", e))?
+        .trim()
+            != "0"
+            || start.git_dir.join("MERGE_HEAD").exists());
+    let squash = own_commits_touch_links || copies;
     run_wt(&["add", "-A"], &[]).map_err(|e| fail("git add failed", e))?;
     // Copies from worktree_copy never go in the commit, even if the run
     // changed .gitignore. Nothing under them was tracked at the base.
@@ -1505,7 +1523,7 @@ pub fn collect_delegate(
     }
     let head = run_wt(&["rev-parse", "HEAD"], &[]).map_err(|e| fail("git rev-parse", e))?;
     let mut head = head.trim().to_string();
-    if own_commits_touch_links {
+    if squash {
         let tree = format!("{head}^{{tree}}");
         head = git(
             root,
@@ -1558,7 +1576,7 @@ pub fn collect_delegate(
         removed_git_entries,
         removed_symlinks,
         unresolved_links,
-        squashed: own_commits_touch_links,
+        squashed: own_commits_touch_links || own_history,
         left_out_under_copies,
     })
 }
@@ -2983,6 +3001,107 @@ mod tests {
         .unwrap();
         assert!(!log.contains("evil"), "{log}");
         assert_eq!(changes.changed_files, vec!["b.txt"]);
+    }
+
+    #[test]
+    fn a_copied_path_in_the_runs_own_commits_is_not_kept_in_history() {
+        let repo = repo();
+        std::fs::write(repo.path().join(".gitignore"), ".env\n").unwrap();
+        run(repo.path(), &["add", ".gitignore"]);
+        run(repo.path(), &["commit", "-q", "-m", "ignore"]);
+        std::fs::write(repo.path().join(".env"), "SECRET=1\n").unwrap();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        let (copied, _) = copy_ignored(&start, &[PathBuf::from(".env")]);
+        assert_eq!(copied, vec![PathBuf::from(".env")]);
+        let start = DelegateStart { copied, ..start };
+        // A backend that can commit adds the copy with its change.
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+        run(&wt, &["add", "-f", ".env", "b.txt"]);
+        run(
+            &wt,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "task",
+            ],
+        );
+
+        let changes =
+            collect_delegate(&start, "secondo/j-copy", "m", &job.join("diff.patch")).unwrap();
+        assert!(changes.squashed);
+        let log = git(
+            repo.path(),
+            &[
+                "log",
+                "--name-only",
+                "--format=%s",
+                &format!("{}..secondo/j-copy", start.base),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert!(!log.contains(".env"), "{log}");
+        assert_eq!(changes.changed_files, vec!["b.txt"]);
+        remove_worktree(repo.path(), &wt);
+    }
+
+    #[test]
+    fn a_merge_left_pending_with_a_copied_path_is_not_kept_in_history() {
+        let repo = repo();
+        std::fs::write(repo.path().join(".gitignore"), ".env\n").unwrap();
+        run(repo.path(), &["add", ".gitignore"]);
+        run(repo.path(), &["commit", "-q", "-m", "ignore"]);
+        std::fs::write(repo.path().join(".env"), "SECRET=1\n").unwrap();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        let (copied, _) = copy_ignored(&start, &[PathBuf::from(".env")]);
+        let start = DelegateStart { copied, ..start };
+        // The backend commits the copy on a side branch, then leaves a
+        // merge of it pending with another change staged.
+        let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        run(&wt, &["checkout", "-q", "-b", "side"]);
+        run(&wt, &["add", "-f", ".env"]);
+        run(&wt, &[&id[..], &["commit", "-q", "-m", "side"]].concat());
+        run(&wt, &["checkout", "-q", "--detach", &start.base]);
+        run(
+            &wt,
+            &[&id[..], &["merge", "-q", "--no-ff", "--no-commit", "side"]].concat(),
+        );
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+
+        let changes =
+            collect_delegate(&start, "secondo/j-merge", "m", &job.join("diff.patch")).unwrap();
+        assert!(changes.squashed);
+        let log = git(
+            repo.path(),
+            &[
+                "log",
+                "--name-only",
+                "--format=%s",
+                &format!("{}..secondo/j-merge", start.base),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert!(!log.contains(".env"), "{log}");
+        let parents = git(
+            repo.path(),
+            &["rev-list", "--parents", "-1", "secondo/j-merge"],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            parents.split_whitespace().count(),
+            2,
+            "one parent: {parents}"
+        );
+        remove_worktree(repo.path(), &wt);
     }
 
     #[test]
