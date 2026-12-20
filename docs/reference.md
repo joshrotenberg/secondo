@@ -92,7 +92,9 @@ value in a call is capped at 600, while a config file refuses one). If the job
 is still running then, the result names it, and `secondo_job_result`
 collects it later. Every job runs in its own process group (a Job Object on
 Windows), and cancel, timeout, an inactivity watchdog and server exit kill
-the whole tree.
+the whole tree. That includes a server killed with SIGKILL: on Unix a small
+`/bin/sh` guard beside each backend stops its group when the server's pipe
+to it closes, and on Windows the Job Object closes with the server.
 
 At most `max_jobs` jobs (default 4) run at once across every secondo
 server that shares the state directory. A paid call beyond that fails with
