@@ -681,17 +681,9 @@ pub(crate) fn claude_job(req: AskRequest) -> AskJob {
             &mut warnings,
         );
     }
-    // Extra arguments that set the tool list replace secondo's.
-    if req
-        .extra_args
-        .iter()
-        .any(|a| a.split('=').next() == Some("--tools"))
-    {
-        drop_pairs(&mut args, &[CLAUDE_READ_ONLY_TOOLS]);
-    }
-    args.extend(req.extra_args.iter().cloned());
     // Extra arguments that change the tools or the permission mode make
-    // the note untrue, so it is left out.
+    // the note untrue, so it is left out, and they would be undone by
+    // secondo's narrowed tool list, so that goes too.
     let tools_changed = req.extra_args.iter().any(|a| {
         let flag = a.split('=').next().unwrap_or(a);
         matches!(
@@ -703,6 +695,10 @@ pub(crate) fn claude_job(req: AskRequest) -> AskJob {
                 | "--dangerously-skip-permissions"
         )
     });
+    if tools_changed {
+        drop_pairs(&mut args, &[CLAUDE_READ_ONLY_TOOLS]);
+    }
+    args.extend(req.extra_args.iter().cloned());
     let read_only = req.write == Write::None && !req.inherit_sandbox && !tools_changed;
     let prompt = if read_only {
         format!("{CLAUDE_READ_ONLY_NOTE}{}", req.prompt)
@@ -1189,7 +1185,9 @@ impl OutputParser for ClaudeParser {
                             + n("cache_creation_input_tokens")
                             + n("cache_read_input_tokens"),
                         output_tokens: n("output_tokens"),
-                        cached_input_tokens: Some(n("cache_read_input_tokens")),
+                        cached_input_tokens: u
+                            .get("cache_read_input_tokens")
+                            .and_then(Value::as_u64),
                         cost_usd: event.get("total_cost_usd").and_then(Value::as_f64),
                     });
                 }
@@ -1927,6 +1925,19 @@ command = 'C:\tools\secondo.exe'
             }),
             ["Read"]
         );
+        // Extra arguments that widen the tools are not undone by it.
+        for widen in [
+            ["--allowedTools", "Bash"],
+            ["--permission-mode", "bypassPermissions"],
+        ] {
+            assert!(
+                tools(AskRequest {
+                    extra_args: widen.iter().map(|a| a.to_string()).collect(),
+                    ..base.clone()
+                })
+                .is_empty()
+            );
+        }
         let read_only = stdin(base.clone());
         assert!(read_only.starts_with("You have the Read, Grep and Glob tools only"));
         assert!(read_only.ends_with("the task"));
