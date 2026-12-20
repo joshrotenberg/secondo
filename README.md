@@ -21,7 +21,8 @@ Codex's, or either reviews itself in a fresh context.
   killed with it.
 - **One binary.** macOS, Linux and Windows. No Node or Python.
 
-Requires git and Claude Code 2.1.83 or later, Codex, or both. Building from
+Requires git and Claude Code, Codex, or both. On macOS and Linux, delegate
+and `secondo doctor` need Claude Code 2.1.83 or later. Building from
 source needs Rust 1.90 or later. Status: 0.1. `secondo_delegate` is
 experimental: its arguments and result may change in a 0.1.x release.
 
@@ -34,7 +35,8 @@ This README covers setup and a first call. The full reference is in
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/joshrotenberg/secondo/releases/latest/download/secondo-installer.sh | sh
 ```
 
-The installer puts `secondo` in `~/.cargo/bin`, which must be on your `PATH`.
+The installer puts `secondo` in `$CARGO_HOME/bin` (`~/.cargo/bin` by default),
+which must be on your `PATH`.
 
 <details>
 <summary>Other install methods</summary>
@@ -86,9 +88,10 @@ calls `secondo_ask`; "ask Codex to review my uncommitted changes" calls
 `/secondo:review`, `/secondo:challenge`, `/secondo:ask`, `/secondo:delegate`,
 `/secondo:jobs`, `/secondo:setup`, `/secondo:feedback`.
 
-Without a `backend` argument, secondo uses the provider that is not the host
-(Codex from Claude Code, Claude Code from Codex), or the host's own if the
-other is not installed.
+Without a `backend` argument or a `default_backend` setting, secondo uses the
+provider that is not the host (Codex from Claude Code, Claude Code from
+Codex), or the host's own if the other is not installed. See
+[choosing a backend](docs/reference.md#choosing-a-backend).
 
 ## Usage
 
@@ -141,13 +144,17 @@ environment variables are in [docs/configuration.md](docs/configuration.md).
 - Ask, review and challenge run the backend read-only by default. A review reads a
   snapshot of your changes in a detached worktree under secondo's state
   directory, not your live tree.
-- Delegate writes only inside its own worktree: Codex with
-  `workspace-write`, Claude Code with edits scoped to the worktree and Bash in
-  its sandbox. The result is a branch; nothing is applied to your tree. See
-  [docs/delegate.md](docs/delegate.md) for the exact limits.
-- A repository's `.secondo.toml` cannot raise limits, accept `extra_args`,
-  allow `sandbox: "full"` or turn on the stop review gate. Those keys are
-  user-file only.
+- By default (`sandbox: "workspace_write"`), delegate writes only inside its
+  own worktree and a job temp directory: Codex with `workspace-write`, Claude
+  Code with edits scoped to the worktree and Bash in its sandbox (which can
+  also write in the shared `/tmp/claude-<uid>`). `sandbox: "inherit"` leaves
+  sandboxing to the CLI's own config; `sandbox: "full"` needs
+  `allow_full_access = true` in the user file. The result is a branch;
+  nothing is applied to your tree. Details: [docs/delegate.md](docs/delegate.md).
+- A repository's `.secondo.toml` cannot set `max_jobs`,
+  `idle_timeout_seconds`, `allow_extra_args`, `allow_full_access`,
+  `branch_ttl_days` or the stop review gate. Those keys are user-file only.
+  It can set `timeout_seconds`, models and effort.
 - Every paid tool runs a model on your account.
 
 ## Non-goals

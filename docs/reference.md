@@ -3,6 +3,30 @@
 Tools, jobs, reviews, sessions, resources and `secondo doctor`. Setup is in the
 [README](../README.md); delegate, hooks and configuration have their own pages.
 
+## Tools
+
+| Tool | Does |
+|---|---|
+| `secondo_backends` | Lists installed backends, versions and sign-in state, and the `secondo doctor` setup report (config files, state directory, host plugins). Free. |
+| `secondo_config` | Shows the config files, each setting with the file it comes from, and problems. With `set`, changes one setting, keeping the file's comments and refusing a change that would make it invalid. Free. |
+| `secondo_ask` | Read-only question or second opinion. |
+| `secondo_review` | Reviews the working tree, staged changes, a branch or a commit. Returns findings and coverage. |
+| `secondo_challenge` | Argues against a plan, a decision, files or a diff. Returns a verdict, findings and the assumptions tested. |
+| `secondo_delegate` | Experimental. Does a task in a temporary worktree and returns the change as a branch and a diff, never applied to your tree. See [delegate.md](delegate.md). |
+| `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free. |
+
+## Plugins
+
+The plugins add the MCP server, the hooks, a skill and (in Claude Code) slash
+commands. Both run the `secondo` on your `PATH`.
+
+In a Claude Code session: `/plugin marketplace add joshrotenberg/secondo`,
+then `/plugin install secondo@secondo`.
+
+Codex runs plugin hooks only after you trust them in `/hooks`. The Codex
+plugin's MCP entry sets `default_tools_approval_mode = "approve"` and a tool
+timeout above the longest wait.
+
 ## secondo doctor
 
 `secondo doctor` reports which backend CLIs are installed, their versions and
