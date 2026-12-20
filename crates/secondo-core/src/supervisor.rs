@@ -381,13 +381,13 @@ impl Supervisor {
                             continue;
                         }
                         let keep = |envelope: &Envelope| {
-                            let _ = self.db.replace_envelope(&id, envelope);
+                            let _ = self.db.replace_envelope(&id, envelope, now_ms());
                             // The claim names the job again, for next time.
                             let _ = std::fs::write(&claim, &id);
                         };
                         match collector.map(|c| c(&record, &job_dir(&self.state_dir, &id), &path)) {
                             Some(Collected::Stored(envelope)) => {
-                                if self.db.replace_envelope(&id, &envelope).is_err() {
+                                if self.db.replace_envelope(&id, &envelope, now_ms()).is_err() {
                                     let _ = std::fs::write(&claim, &id);
                                     continue;
                                 }
@@ -527,7 +527,7 @@ impl Supervisor {
     /// Replace a finished job's stored envelope: work collected after the
     /// job ended.
     pub fn store_envelope(&self, id: &str, envelope: &Envelope) -> Result<(), String> {
-        self.db.replace_envelope(id, envelope)
+        self.db.replace_envelope(id, envelope, now_ms())
     }
 
     /// Whether a live claim holds `path`: its job is running, or has no

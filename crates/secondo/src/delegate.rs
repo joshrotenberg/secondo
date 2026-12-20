@@ -493,7 +493,17 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                 if let Some(owner) = owner
                     && let Ok(job_dir) = sup.job_dir(&owner.info.id)
                 {
-                    match collect_orphan(&owner, &job_dir, &wt) {
+                    // git runs here, so off the async workers.
+                    let (record, at) = (owner.clone(), wt.clone());
+                    let collected =
+                        tokio::task::spawn_blocking(move || collect_orphan(&record, &job_dir, &at))
+                            .await
+                            .unwrap_or_else(|_| match owner.envelope.clone() {
+                                // Keep the worktree: nothing is known about it.
+                                Some(envelope) => Collected::Failed(envelope),
+                                None => Collected::Nothing,
+                            });
+                    match collected {
                         Collected::Stored(envelope)
                             if sup.store_envelope(&owner.info.id, &envelope).is_ok() => {}
                         Collected::Stored(envelope) | Collected::Failed(envelope) => {
@@ -769,8 +779,15 @@ pub(crate) fn collect_orphan(
     // No plan: a job from before plans were written, with nothing to go
     // on. A plan that cannot be read keeps the worktree.
     let plan_path = job_dir.join(COLLECT_PLAN);
-    if !plan_path.exists() {
-        return Collected::Nothing;
+    match plan_path.try_exists() {
+        Ok(true) => {}
+        Ok(false) => return Collected::Nothing,
+        Err(e) => {
+            return failed(
+                envelope,
+                format!("{COLLECT_PLAN} could not be checked: {e}"),
+            );
+        }
     }
     let plan = match std::fs::read_to_string(&plan_path)
         .map_err(|e| e.to_string())
@@ -783,12 +800,20 @@ pub(crate) fn collect_orphan(
     if std::fs::symlink_metadata(worktree).is_ok_and(|m| m.file_type().is_symlink()) {
         return failed(envelope, "the worktree path is a symlink".to_string());
     }
+    // A plan written for this job names this worktree; anything else
+    // (a moved state directory, say) is kept for a person to look at.
     let same = std::fs::canonicalize(&plan.start.worktree)
         .ok()
         .zip(std::fs::canonicalize(worktree).ok())
         .is_some_and(|(a, b)| a == b);
     if !same {
-        return Collected::Nothing;
+        return failed(
+            envelope,
+            format!(
+                "its plan names the worktree {}",
+                plan.start.worktree.display()
+            ),
+        );
     }
     let branch = format!("secondo/{id}");
     // Its server made the branch, then went away before storing the

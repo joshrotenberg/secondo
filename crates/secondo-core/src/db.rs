@@ -751,15 +751,16 @@ impl Db {
         })
     }
 
-    /// Replace a finished job's stored envelope, keeping its state and
-    /// times: work collected after the job ended.
-    pub fn replace_envelope(&self, id: &str, envelope: &Envelope) -> DbResult<()> {
+    /// Replace a finished job's stored envelope, keeping its state: work
+    /// collected after the job ended. `finished_at` becomes `now`, so the
+    /// branch it made gets the full branch TTL.
+    pub fn replace_envelope(&self, id: &str, envelope: &Envelope, now: i64) -> DbResult<()> {
         let env_json = serde_json::to_string(envelope).map_err(|e| e.to_string())?;
         self.with(|c| {
             // A branch collected late is pruned like any other.
             c.execute(
-                "UPDATE jobs SET envelope = ?2, branch_pruned = 0 WHERE id = ?1",
-                params![id, env_json],
+                "UPDATE jobs SET envelope = ?2, branch_pruned = 0, finished_at = ?3 WHERE id = ?1",
+                params![id, env_json, now],
             )
             .map(|_| ())
             .map_err(err)
