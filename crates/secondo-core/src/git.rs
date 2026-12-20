@@ -1464,8 +1464,9 @@ pub fn collect_delegate(
         }
         // A copy can also reach the tree under another name: moved by the
         // run, or spelled in another case on a volume that ignores case.
-        // Staged files holding a copied file's content, or named like a
-        // copy but for case where git ignores it, go back to the base.
+        // Staged files whose bytes in the worktree equal a copied file's,
+        // or named like a copy but for case where git ignores it, go back
+        // to their exact base entries (or out of the index).
         let raw = |args: &[&str], input: Option<&[u8]>| {
             let envs = in_wt(&literal);
             let envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -1478,44 +1479,39 @@ pub fn collect_delegate(
             &[
                 "diff",
                 "--cached",
-                "--raw",
-                "--no-abbrev",
-                "-z",
+                "--name-only",
                 "--no-renames",
+                "--diff-filter=d",
+                "-z",
                 &start.base,
             ],
             None,
         )
         .map_err(|e| fail("git diff --cached failed", e))?;
-        let mut entries = Vec::new();
-        let mut fields = staged.split(|&b| b == 0);
-        while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
-            let meta = String::from_utf8_lossy(meta);
-            let blob = meta.split_whitespace().nth(3).unwrap_or("").to_string();
-            entries.push((String::from_utf8_lossy(path).into_owned(), blob));
-        }
-        let copied_blobs = copied_blob_ids(root, &start.copied, &entries, &raw);
-        let mut moved = Vec::new();
-        for (path, new_blob) in entries {
-            let by_content = new_blob != EMPTY_BLOB && copied_blobs.contains(&new_blob);
+        let copies = CopiedFiles::scan(root, &start.copied);
+        let mut moved: Vec<&[u8]> = Vec::new();
+        for path in staged.split(|&b| b == 0).filter(|p| !p.is_empty()) {
+            let shown = String::from_utf8_lossy(path);
             let by_case = ignore_case && {
-                let p = path.to_lowercase();
+                let p = shown.to_lowercase();
                 lower.iter().any(|c| {
                     p == *c
                         || p.strip_prefix(c.as_str())
                             .is_some_and(|r| r.starts_with('/'))
                 })
             };
-            if by_content || by_case {
+            if by_case || copies.holds(&wt.join(path_from_bytes(path))) {
                 moved.push(path);
             }
         }
-        for chunk in moved.chunks(200) {
-            let mut args = vec!["reset", "-q", &start.base, "--"];
-            args.extend(chunk.iter().map(String::as_str));
-            run_wt(&args, &literal).map_err(|e| fail("git reset failed", e))?;
+        if !moved.is_empty() {
+            restore_base_entries(&start.base, &moved, &raw)
+                .map_err(|e| fail("restoring base entries failed", e))?;
         }
-        left_out_copies_elsewhere = moved;
+        left_out_copies_elsewhere = moved
+            .iter()
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect();
     }
     // Leave out links into the caller's .git, home directory and so on, so
     // taking the result cannot create them: a new one is unstaged, a
@@ -1661,77 +1657,127 @@ fn git_spelling(p: &Path) -> String {
     }
 }
 
-/// git's id of the empty blob: an empty copied file matches every empty
-/// file, so it is not used to recognize copies.
-const EMPTY_BLOB: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+/// A path git printed, as the platform spells it: raw bytes on Unix.
+fn path_from_bytes(p: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(p))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(p).into_owned())
+    }
+}
+
+/// The regular files a delegate job copied, as they are in the caller's
+/// tree now, by size: walked the way `copy_ignored` copies (an asked-for
+/// path is followed, links below it are not, `.git` entries are skipped),
+/// at most [`COPY_MAX_FILES`]. Empty files are left out: an empty copy
+/// would match every empty file.
+struct CopiedFiles(std::collections::HashMap<u64, Vec<PathBuf>>);
+
+impl CopiedFiles {
+    fn scan(root: &Path, copied: &[PathBuf]) -> Self {
+        let mut by_size: std::collections::HashMap<u64, Vec<PathBuf>> = Default::default();
+        let mut seen = 0;
+        let mut stack: Vec<(PathBuf, bool)> = copied.iter().map(|p| (root.join(p), true)).collect();
+        while let Some((p, top)) = stack.pop() {
+            if seen >= COPY_MAX_FILES {
+                break;
+            }
+            let meta = if top {
+                std::fs::metadata(&p)
+            } else {
+                std::fs::symlink_metadata(&p)
+            };
+            let Ok(meta) = meta else { continue };
+            if meta.is_file() {
+                seen += 1;
+                if meta.len() > 0 {
+                    by_size.entry(meta.len()).or_default().push(p);
+                }
+            } else if meta.is_dir()
+                && let Ok(entries) = std::fs::read_dir(&p)
+            {
+                stack.extend(
+                    entries
+                        .flatten()
+                        .filter(|e| !e.file_name().eq_ignore_ascii_case(".git"))
+                        .map(|e| (e.path(), false)),
+                );
+            }
+        }
+        Self(by_size)
+    }
+
+    /// Whether the regular file at `path` has the bytes of a copied file.
+    /// Compares bytes as they are on disk, before any filter git applies
+    /// when staging.
+    fn holds(&self, path: &Path) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        let Some(same_size) = self.0.get(&meta.len()).filter(|_| meta.is_file()) else {
+            return false;
+        };
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        same_size
+            .iter()
+            .any(|c| std::fs::read(c).is_ok_and(|b| b == bytes))
+    }
+}
 
 /// Runs git in the worktree with raw input and output.
 type RawGit<'a> = dyn Fn(&[&str], Option<&[u8]>) -> Result<Vec<u8>, String> + 'a;
 
-/// git's blob ids of the regular files under `copied` in the caller's tree
-/// at `root` (what was copied, if the caller has not changed them since)
-/// that could equal a staged blob: only files of a staged blob's size are
-/// hashed, so a large copied tree costs a walk, not a hash of every file.
-/// At most [`COPY_MAX_FILES`] files are looked at.
-fn copied_blob_ids(
-    root: &Path,
-    copied: &[PathBuf],
-    staged: &[(String, String)],
-    raw: &RawGit,
-) -> std::collections::HashSet<String> {
-    let mut ids = std::collections::HashSet::new();
-    let mut input = Vec::new();
-    for (_, blob) in staged {
-        if blob.len() >= 40 && blob.bytes().any(|b| b != b'0') && blob != EMPTY_BLOB {
-            input.extend_from_slice(blob.as_bytes());
-            input.push(b'\n');
+/// Puts each of `paths` back to its exact entry at `base` in the index,
+/// or takes it out where `base` has no file there. Exact entries, not
+/// pathspecs: nothing below a path is touched. Paths go through stdin, so
+/// no command line grows with them and their bytes are kept.
+fn restore_base_entries(base: &str, paths: &[&[u8]], raw: &RawGit) -> Result<(), String> {
+    let mut query = Vec::new();
+    let mut usable = Vec::new();
+    for p in paths {
+        // A name with a newline cannot be asked about one per line: it
+        // leaves the index, which drops a copy and at worst a run's change.
+        if !p.contains(&b'\n') {
+            query.extend_from_slice(base.as_bytes());
+            query.push(b':');
+            query.extend_from_slice(p);
+            query.push(b'\n');
+            usable.push(*p);
         }
     }
-    if input.is_empty() {
-        return ids;
+    let out = raw(
+        &[
+            "cat-file",
+            "--batch-check=%(objectmode) %(objecttype) %(objectname)",
+        ],
+        Some(&query),
+    )?;
+    let answers: Vec<&[u8]> = out.split(|&b| b == b'\n').collect();
+    let mut info = Vec::new();
+    // `base` is a full commit id, so its length is the hash format's.
+    let zero = "0".repeat(base.len().max(40));
+    for p in paths {
+        let answer = usable
+            .iter()
+            .position(|u| u == p)
+            .and_then(|i| answers.get(i))
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .unwrap_or_default();
+        let fields: Vec<&str> = answer.split(' ').collect();
+        match fields.as_slice() {
+            [mode, "blob", id] => info.extend_from_slice(format!("{mode} {id}\t").as_bytes()),
+            _ => info.extend_from_slice(format!("0 {zero}\t").as_bytes()),
+        }
+        info.extend_from_slice(p);
+        info.push(0);
     }
-    let Ok(out) = raw(&["cat-file", "--batch-check=%(objectsize)"], Some(&input)) else {
-        return ids;
-    };
-    let sizes: std::collections::HashSet<u64> = String::from_utf8_lossy(&out)
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect();
-    let mut seen = 0;
-    let mut files = Vec::new();
-    let mut stack: Vec<PathBuf> = copied.iter().map(|p| root.join(p)).collect();
-    while let Some(p) = stack.pop() {
-        if seen >= COPY_MAX_FILES {
-            break;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if meta.is_file() {
-            seen += 1;
-            if sizes.contains(&meta.len()) {
-                files.push(p);
-            }
-        } else if meta.is_dir()
-            && let Ok(entries) = std::fs::read_dir(&p)
-        {
-            stack.extend(entries.flatten().map(|e| e.path()));
-        }
-    }
-    for chunk in files.chunks(1000) {
-        let mut input = Vec::new();
-        for f in chunk {
-            input.extend_from_slice(f.to_string_lossy().as_bytes());
-            input.push(b'\n');
-        }
-        if let Ok(out) = raw(
-            &["hash-object", "--no-filters", "--stdin-paths"],
-            Some(&input),
-        ) {
-            ids.extend(String::from_utf8_lossy(&out).lines().map(str::to_string));
-        }
-    }
-    ids
+    raw(&["update-index", "-z", "--index-info"], Some(&info)).map(|_| ())
 }
 
 /// Bytes of copied paths per git call at collection, well under Windows'
@@ -3242,9 +3288,12 @@ mod tests {
     fn a_copy_moved_or_renamed_in_case_stays_out_of_the_result() {
         let repo = repo();
         std::fs::write(repo.path().join(".gitignore"), ".env\ncache/\n").unwrap();
-        run(repo.path(), &["add", ".gitignore"]);
+        std::fs::create_dir(repo.path().join("settings")).unwrap();
+        std::fs::write(repo.path().join("settings/old.toml"), "old\n").unwrap();
+        run(repo.path(), &["add", ".gitignore", "settings"]);
         run(repo.path(), &["commit", "-q", "-m", "ignore"]);
-        std::fs::write(repo.path().join(".env"), "SECRET=1\n").unwrap();
+        // CRLF, which staging with autocrlf turns into another blob.
+        std::fs::write(repo.path().join(".env"), "SECRET=1\r\n").unwrap();
         std::fs::create_dir_all(repo.path().join("cache")).unwrap();
         std::fs::write(repo.path().join("cache/data"), "cached\n").unwrap();
         let (_s, job, wt) = scratch();
@@ -3252,8 +3301,13 @@ mod tests {
         let (copied, _) = copy_ignored(&start, &[PathBuf::from(".env"), PathBuf::from("cache")]);
         assert_eq!(copied.len(), 2, "{copied:?}");
         let start = DelegateStart { copied, ..start };
-        // The run moves the copy to a tracked name and makes its own change.
-        std::fs::rename(wt.join(".env"), wt.join("local-settings")).unwrap();
+        // The run moves the copy to a new name, staged with line endings
+        // converted, copies it over a tracked directory it deleted, and
+        // makes its own change.
+        run(&wt, &["config", "core.autocrlf", "true"]);
+        std::fs::copy(wt.join(".env"), wt.join("local-settings")).unwrap();
+        std::fs::remove_dir_all(wt.join("settings")).unwrap();
+        std::fs::rename(wt.join(".env"), wt.join("settings")).unwrap();
         std::fs::write(wt.join("b.txt"), "b\n").unwrap();
         // Where git ignores case, a file the run puts in a copied
         // directory spelled in another case is the copy's too. Only a
@@ -3269,12 +3323,13 @@ mod tests {
             collect_delegate(&start, "secondo/j-moved", "m", &job.join("diff.patch")).unwrap();
         let mut elsewhere = changes.left_out_copies_elsewhere.clone();
         elsewhere.sort();
-        let mut want = vec!["local-settings"];
+        let mut want = vec!["local-settings", "settings"];
         if case_sensitive {
             want.insert(0, "CACHE/new.txt");
         }
         assert_eq!(elsewhere, want);
-        assert_eq!(changes.changed_files, vec!["b.txt"]);
+        // The deletion under `settings` is the run's own and stays.
+        assert_eq!(changes.changed_files, vec!["b.txt", "settings/old.toml"]);
         let patch = std::fs::read_to_string(job.join("diff.patch")).unwrap();
         assert!(!patch.contains("SECRET"), "{patch}");
         remove_worktree(repo.path(), &wt);
