@@ -352,8 +352,10 @@ fn act_on(
     }
 
     // Claude Code declares the marketplace per settings scope and drops its
-    // copy when the last declaration goes. A project or local declaration
-    // has no other user once that scope's plugin is gone. The user one is
+    // copy, and with it every install from it, when the last declaration
+    // goes. A project or local declaration has no other user once that
+    // scope's plugin is gone, but it goes while other installs are left
+    // only if the user declaration stays to carry them. The user one is
     // kept while any install is left.
     let remove = |s: Scope| {
         step(
@@ -363,11 +365,6 @@ fn act_on(
         )
     };
     let mut marketplace_steps = Vec::new();
-    if let Some(s @ (Scope::Project | Scope::Local)) = scope
-        && claude_declared(s) != Some(false)
-    {
-        marketplace_steps.push(remove(s));
-    }
     let paths = crate::hosts::SetupPaths::from_env();
     let mut left = crate::hosts::claude_installs(paths.claude_dir.as_deref());
     // A dry run removed nothing: discount the install it would remove.
@@ -378,6 +375,19 @@ fn act_on(
         v.pop();
     }
     let mut kept = None;
+    let others_left = !matches!(&left, Some(v) if v.is_empty());
+    if let Some(s @ (Scope::Project | Scope::Local)) = scope
+        && claude_declared(s) != Some(false)
+    {
+        if !others_left || claude_declared(Scope::User) == Some(true) {
+            marketplace_steps.push(remove(s));
+        } else {
+            outln!(
+                "Kept the {MARKETPLACE_NAME} marketplace in claude's {} scope: other installs of secondo use it, and Claude Code's user settings do not declare it.",
+                s.as_str()
+            );
+        }
+    }
     match left {
         Some(v) if v.is_empty() => {
             if claude_declared(Scope::User) != Some(false) {
@@ -410,17 +420,22 @@ fn act_on(
 }
 
 /// Whether Claude Code's settings for `scope` declare secondo's marketplace:
-/// the user settings, or the project or local settings of the current
-/// directory, where Claude Code reads them. `None` when that cannot be told.
+/// the user settings, the project settings of the current directory, or the
+/// local settings at the root of its git repository (the current directory
+/// outside git), where Claude Code writes them. `None` when that cannot be
+/// told.
 fn claude_declared(scope: Scope) -> Option<bool> {
     let path = match scope {
         Scope::User => crate::hosts::SetupPaths::from_env()
             .claude_dir?
             .join("settings.json"),
         Scope::Project => std::env::current_dir().ok()?.join(".claude/settings.json"),
-        Scope::Local => std::env::current_dir()
-            .ok()?
-            .join(".claude/settings.local.json"),
+        Scope::Local => {
+            let cwd = std::env::current_dir().ok()?;
+            secondo_core::git::repo_root(&cwd)
+                .unwrap_or(cwd)
+                .join(".claude/settings.local.json")
+        }
     };
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,

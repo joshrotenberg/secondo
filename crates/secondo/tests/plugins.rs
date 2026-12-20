@@ -498,7 +498,80 @@ fn plugin_uninstall_all_hosts_and_scope() {
         stdout.contains("Kept the secondo marketplace in Claude Code's user settings"),
         "{stdout}"
     );
+    // Without a user declaration the project one is the last, and removing
+    // it would drop the user install with it: it stays.
+    std::fs::write(&user_settings, "{}").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+        .args([
+            "plugin",
+            "uninstall",
+            "--host",
+            "claude",
+            "--scope",
+            "project",
+            "--dry-run",
+        ])
+        .current_dir(&proj)
+        .env("CLAUDE_CONFIG_DIR", dir.path().join("claude-home"))
+        .env_remove("SECONDO_CLAUDE_BIN")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(!stdout.contains("marketplace remove"), "{stdout}");
+    assert!(
+        stdout.contains("Kept the secondo marketplace in claude's project scope"),
+        "{stdout}"
+    );
+    std::fs::write(&user_settings, declared).unwrap();
     std::fs::remove_dir_all(proj.join(".claude")).unwrap();
+
+    // Claude Code keeps the local settings at the repository root, also when
+    // run from a subdirectory. The last install goes, so the local and user
+    // declarations go.
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("sub")).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::create_dir_all(repo.join(".claude")).unwrap();
+    std::fs::write(repo.join(".claude").join("settings.local.json"), declared).unwrap();
+    std::fs::write(
+        plugins.join("installed_plugins.json"),
+        serde_json::json!({"version": 2, "plugins": {"secondo@secondo": [
+            {"scope": "local", "projectPath": repo}
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+        .args([
+            "plugin",
+            "uninstall",
+            "--host",
+            "claude",
+            "--scope",
+            "local",
+            "--dry-run",
+        ])
+        .current_dir(repo.join("sub"))
+        .env("CLAUDE_CONFIG_DIR", dir.path().join("claude-home"))
+        .env_remove("SECONDO_CLAUDE_BIN")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("$ claude plugin marketplace remove secondo --scope local\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("$ claude plugin marketplace remove secondo --scope user\n"),
+        "{stdout}"
+    );
 
     // A project install applies in the project's subdirectories. It is the
     // last install, so the marketplace goes from the user scope too. The
