@@ -210,14 +210,10 @@ fn codex_script() -> String {
     format!("#version codex-cli 0.177.4\n{CODEX_FIXTURE}")
 }
 
+/// An exited child that nothing has reaped does not count (#303).
 #[cfg(unix)]
 fn alive(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    secondo_core::running(pid)
 }
 
 /// On Windows, `start_time` opens the process and checks it has not
@@ -1486,7 +1482,7 @@ async fn a_killed_servers_jobs_are_stopped_by_the_next_server() {
     first.child.wait().await.unwrap();
     // SIGKILL gives the server no chance to clean up: the backend survives.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(secondo_core::alive(pid), "backend died with the server");
+    assert!(alive(pid), "backend died with the server");
 
     // Its own fakes: on Linux the running fake binary cannot be overwritten.
     let other = dir.path().join("second");

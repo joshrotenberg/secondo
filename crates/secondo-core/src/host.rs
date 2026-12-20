@@ -61,6 +61,31 @@ pub fn alive(_pid: u32) -> bool {
     true
 }
 
+/// Whether a process with this PID can still run: [`alive`], and on Linux
+/// not an exited child waiting to be reaped (state `Z` in
+/// `/proc/<pid>/stat`). Where nothing reaps orphans, as under some
+/// container inits, an exited process stays a zombie that signal 0 still
+/// finds. For checks that a process was stopped.
+pub fn running(pid: u32) -> bool {
+    if !alive(pid) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) {
+        // The fields follow the command name, which is in parentheses and
+        // may hold spaces, parentheses or bytes that are not UTF-8. A
+        // zombie main thread with other threads left is still working, so
+        // only a zombie with one thread counts as stopped.
+        if let Some(i) = stat.iter().rposition(|&b| b == b')') {
+            let rest = String::from_utf8_lossy(&stat[i + 1..]);
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            // Field 3 is the state and field 20 the thread count.
+            return !(fields.first() == Some(&"Z") && fields.get(17) == Some(&"1"));
+        }
+    }
+    true
+}
+
 /// A process's start time as the OS reports it, to tell a process from a
 /// later one that reused its PID. Only compared for equality.
 #[cfg(target_os = "linux")]
@@ -267,6 +292,25 @@ pub fn parent_pid() -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    /// An exited child that is not reaped yet is a zombie: alive to signal
+    /// 0, but not running (#303).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_zombie_is_alive_but_not_running() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        for _ in 0..100 {
+            if !super::running(pid) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(super::alive(pid), "not reaped yet");
+        assert!(!super::running(pid));
+        child.wait().unwrap();
+        assert!(super::running(std::process::id()));
+    }
+
     #[cfg(unix)]
     #[test]
     fn start_time_is_stable_and_alive_works() {
