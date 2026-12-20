@@ -2569,6 +2569,14 @@ async fn a_finished_review_from_a_tool_call_is_shown_to_the_user() {
     later["tool_name"] = json!("mcp__secondo__secondo_job_result");
     let (out, _) = hook(dir.path(), "claude", &later, &[]);
     assert!(out.contains("j-1 review on codex"), "{out}");
+    // Claude Code sends the result as a JSON string (#399).
+    let mut string_form = event.clone();
+    string_form["tool_response"] = json!(envelope.to_string());
+    let (out, _) = hook(dir.path(), "claude", &string_form, &[]);
+    assert!(
+        out.contains("j-1 review on codex (cross) completed"),
+        "{out}"
+    );
     server.close().await;
 }
 
