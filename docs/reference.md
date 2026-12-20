@@ -87,7 +87,8 @@ passes `workspace` on each call, or runs one `secondo serve` per
 repository. A job's result reports the workspace it used as
 `job.workspace`.
 
-A call holds for up to `wait_seconds` (default 120, at most 600). If the job
+A call holds for up to `wait_seconds` (default 120, at most 600; a larger
+value in a call is capped at 600, while a config file refuses one). If the job
 is still running then, the result names it, and `secondo_job_result`
 collects it later. Every job runs in its own process group (a Job Object on
 Windows), and cancel, timeout, an inactivity watchdog and server exit kill

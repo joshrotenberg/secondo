@@ -23,7 +23,8 @@
 # session's context.
 # default_backend = "claude"
 
-# How long a call holds before returning a running job (0 to 600).
+# How long a call holds before returning a running job (0 to 600; a larger
+# value here is refused, while a larger value in a call is capped at 600).
 wait_seconds = 120
 
 # Hard limit on a job, in seconds.
