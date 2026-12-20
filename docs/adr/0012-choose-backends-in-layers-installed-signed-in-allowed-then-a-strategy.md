@@ -82,20 +82,20 @@ default picks, with the reason.
   out, out of usage). No backend is skipped silently.
 - A per-command list (`[review] backends`, `[delegate] backends`) overrides
   the global `backends` list for that command.
-- Options that belong to one backend go under `[backends.<name>]`. They are
-  checked when the config loads, and an unknown key is an error.
+- Options that belong to one backend go in that backend's table, `[claude]`
+  or `[codex]` (and `[<tool>.claude]`, `[<tool>.codex]`). They are checked
+  when the config loads, and an unknown key is an error. A `[backends.<name>]`
+  table was considered, but TOML cannot hold both it and the `backends` list
+  in one file. A new backend gets its own table by name.
 
 ### What is built
 
-Issue 361 (PR 380) built layers 1 to 3, the default order, and reporting in
-`secondo_backends` and `secondo doctor`. A configured `default_backend` or
-per-tool `backend` still comes before the default order. Two differences
-from this decision remain for issue 379:
-
-- `backends` limits the candidates, but its order is not yet the preference:
-  the host-relative order still applies.
-- `mode`, the `cross` or `fresh` record, the skipped-backend report,
-  per-command lists, `[backends.<name>]` tables and fan-out are not built.
+Issue 361 (PR 380) built layers 1 to 3 and the reporting in
+`secondo_backends` and `secondo doctor`. PR 391 built list order as the
+preference, per-command lists, `mode`, and the `cross`/`fresh` and
+skipped-backend record. A configured `default_backend` or per-tool `backend`
+comes before the list order, and gives way to `mode`. Fan-out is not built
+(issue 379).
 
 ## Consequences
 
