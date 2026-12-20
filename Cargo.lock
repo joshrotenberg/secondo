@@ -749,6 +749,7 @@ dependencies = [
  "toml",
  "toml_edit",
  "tower-mcp",
+ "which",
 ]
 
 [[package]]

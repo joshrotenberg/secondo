@@ -29,9 +29,15 @@ fn help_lists_the_commands() {
     let out = secondo(&["plugin", "install", "--help"]);
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(
-        text.contains("--dry-run") && text.contains("other"),
+        text.contains("--dry-run")
+            && text.contains("other")
+            && text.contains("all")
+            && text.contains("--scope"),
         "{text}"
     );
+    let out = secondo(&["plugin", "--help"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("uninstall"), "{text}");
 }
 
 #[test]

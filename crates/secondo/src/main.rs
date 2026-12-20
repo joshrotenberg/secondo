@@ -37,7 +37,7 @@ enum Cmd {
         #[arg(long, value_enum, default_value = "claude")]
         host: HookHost,
     },
-    /// Install the host plugin
+    /// Install or remove the host plugin (`secondo doctor` shows its status)
     Plugin {
         #[command(subcommand)]
         command: PluginCmd,
@@ -53,11 +53,26 @@ enum Cmd {
 
 #[derive(Debug, Subcommand)]
 enum PluginCmd {
-    /// Install secondo's plugin into a host
+    /// Install secondo's plugin into a host. Safe to run again.
     Install {
         /// The host to install into
         #[arg(long, value_enum)]
         host: plugin::PluginHost,
+        /// Claude Code settings scope (Claude Code only)
+        #[arg(long, value_enum)]
+        scope: Option<plugin::Scope>,
+        /// Print the commands without running them
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove secondo's plugin and its marketplace from a host
+    Uninstall {
+        /// The host to remove it from
+        #[arg(long, value_enum)]
+        host: plugin::UninstallHost,
+        /// Claude Code settings scope (Claude Code only)
+        #[arg(long, value_enum)]
+        scope: Option<plugin::Scope>,
         /// Print the commands without running them
         #[arg(long)]
         dry_run: bool,
@@ -108,8 +123,21 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Cmd::Plugin {
-            command: PluginCmd::Install { host, dry_run },
-        } => return plugin::install(host, dry_run),
+            command:
+                PluginCmd::Install {
+                    host,
+                    scope,
+                    dry_run,
+                },
+        } => return plugin::install(host, scope, dry_run),
+        Cmd::Plugin {
+            command:
+                PluginCmd::Uninstall {
+                    host,
+                    scope,
+                    dry_run,
+                },
+        } => return plugin::uninstall(host, scope, dry_run),
         Cmd::Version => {
             println!("secondo {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
