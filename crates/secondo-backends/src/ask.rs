@@ -246,8 +246,9 @@ const CLAUDE_READ_ONLY_TOOLS: (&str, &str) = ("--tools", "Read,Grep,Glob");
 /// Put before a read-only Claude Code prompt, so the model does not spend a
 /// turn on a shell it does not have and report the denial as a result.
 const CLAUDE_READ_ONLY_NOTE: &str = "You have the Read, Grep and Glob tools only: there is no \
-     shell, so do not try to run commands (git included); read files instead. Do not mention \
-     the missing shell in your answer.\n\n";
+     shell, so do not try to run commands (git included); read files instead. If you are asked \
+     to run something, say that you did not run it and that any result comes from reading the \
+     files, never present it as command output. Otherwise do not mention the missing shell.\n\n";
 
 /// An ask job to build.
 #[derive(Debug, Clone)]
@@ -1941,6 +1942,10 @@ command = 'C:\tools\secondo.exe'
         let read_only = stdin(base.clone());
         assert!(read_only.starts_with("You have the Read, Grep and Glob tools only"));
         assert!(read_only.ends_with("the task"));
+        assert!(
+            read_only.contains("say that you did not run it"),
+            "a request to run something is answered honestly: {read_only}"
+        );
         for other in [
             AskRequest {
                 backend: BackendKind::Codex,
