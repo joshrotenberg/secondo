@@ -23,11 +23,14 @@
 # process without the session's context.
 # default_backend = "claude"
 
-# The backends secondo may use. Set it to one provider to use only that one,
-# for example ["claude"] in a repository's .secondo.toml when Codex usage runs
-# low. A call or continuation that names another backend is refused, and a
-# configured default_backend, per-tool backend or [review] native = true that
-# needs another is skipped. Default: every backend.
+# The backends secondo may use, in order of preference. A call that names
+# no backend takes the first in this order that is installed and signed in.
+# Set one provider to use only that one, for example ["claude"] in a
+# repository's .secondo.toml when Codex usage runs low. A call or
+# continuation that names another backend is refused, and a configured
+# default_backend, per-tool backend or [review] native = true that needs
+# another is skipped. A tool's table can set its own list. Default: every
+# backend, the provider that is not the host first.
 # backends = ["claude"]
 
 # How long a call holds before returning a running job (0 to 600; a larger
@@ -68,6 +71,7 @@ allow_full_access = false
 # review, challenge, delegate); each falls back to the top-level settings.
 [ask]
 # backend = "codex"
+# backends = ["claude", "codex"]
 # wait_seconds = 60
 # timeout_seconds = 600
 # [ask.claude]         # overrides [claude] for this tool
@@ -77,6 +81,7 @@ allow_full_access = false
 
 [review]
 # backend = "claude"
+# backends = ["claude", "codex"]
 # wait_seconds = 300
 # timeout_seconds = 1800
 # max_findings = 20    # review and challenge: keep at most this many findings; default no limit
@@ -91,6 +96,7 @@ native = false         # review only: Codex's built-in reviewer (codex exec revi
 
 [challenge]
 # backend = "claude"
+# backends = ["claude", "codex"]
 # wait_seconds = 300
 # timeout_seconds = 1800
 # max_findings = 10
@@ -114,6 +120,7 @@ worktree_copy = []
 # warning.
 worktree_include = true
 # backend = "codex"
+# backends = ["claude", "codex"]
 # wait_seconds = 600
 # timeout_seconds = 3600
 # [delegate.claude]

@@ -61,9 +61,16 @@ pub struct ReviewInput {
 /// Arguments every read-only verb shares.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct Common {
-    /// `claude` or `codex`. Defaults to the provider that is not the host.
+    /// `claude` or `codex`. Defaults to the first allowed backend that can
+    /// run: the provider that is not the host, then the host's own, or the
+    /// order of the `backends` setting.
     #[serde(default)]
     pub backend: Option<BackendKind>,
+    /// `cross` (a provider other than the host's), `fresh` (the host's own
+    /// provider in a new process) or `any` (the first allowed backend, the
+    /// default).
+    #[serde(default)]
+    pub mode: Option<crate::serve::Mode>,
     /// Model, passed to the CLI as given.
     #[serde(default)]
     pub model: Option<String>,
@@ -262,6 +269,8 @@ async fn prepare(
 
 struct Run {
     kind: &'static str,
+    /// How the backend was chosen, recorded in `resolved`.
+    chosen: crate::serve::Chosen,
     backend: BackendKind,
     program: PathBuf,
     /// Where the job is recorded as running: the caller's workspace.
@@ -317,6 +326,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
     let sup = app.supervisor()?;
     let Run {
         kind,
+        chosen,
         backend,
         program,
         workspace,
@@ -471,7 +481,11 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
                 kind: kind.to_string(),
                 backend: backend.program().to_string(),
                 workspace,
-                resolved: job.resolved,
+                resolved: {
+                    let mut resolved = job.resolved;
+                    chosen.record(&mut resolved);
+                    resolved
+                },
                 spec: job.spec,
                 timeout,
                 parser: job.parser,
@@ -559,13 +573,27 @@ async fn start_review(
     // The backend that would run without `native`: the call's, the
     // config's, or the one the host default picks among those installed
     // (the provider that is not the host, else the host's own).
-    let configured = input.common.backend.or(config.backend(Verb::Review));
+    // A configured backend that does not fit `mode` gives way to it, so it
+    // neither runs nor turns on `native` from config.
+    let mode = input.common.mode.unwrap_or_default();
+    let configured = input.common.backend.or(config
+        .backend(Verb::Review)
+        .filter(|b| crate::serve::fits(mode, host.as_deref(), *b)));
     // When nothing allowed can run, report that, not a native refusal;
     // an explicit `native: true` is checked on its own below.
     let would_run = match configured {
         Some(b) => b,
-        None => match choose_backend(None, host.as_deref(), &app.probe, &config).await {
-            Ok((kind, _)) => kind,
+        None => match choose_backend(
+            None,
+            input.common.mode.unwrap_or_default(),
+            Verb::Review,
+            host.as_deref(),
+            &app.probe,
+            &config,
+        )
+        .await
+        {
+            Ok(c) => c.kind,
             Err(e) if input.native != Some(true) => return Err(e),
             Err(_) => NATIVE_DEFAULT,
         },
@@ -620,7 +648,16 @@ async fn start_review(
     } else {
         requested(None, input.common.backend, config.backend(Verb::Review))
     };
-    let (backend, program) = choose_backend(wanted, host.as_deref(), &app.probe, &config).await?;
+    let chosen = choose_backend(
+        wanted,
+        input.common.mode.unwrap_or_default(),
+        Verb::Review,
+        host.as_deref(),
+        &app.probe,
+        &config,
+    )
+    .await?;
+    let (backend, program) = (chosen.kind, chosen.path.clone());
     input.common.apply(&config, Verb::Review, backend)?;
     let target = target_from(input.target, input.base, input.commit)?;
     let slot = slot(&sup)?;
@@ -660,6 +697,7 @@ async fn start_review(
     );
     let mut run = Run {
         kind: "review",
+        chosen,
         backend,
         program,
         workspace,
@@ -783,17 +821,20 @@ async fn start_challenge(
     }
     let config = app.config(&workspace)?;
     let host = ctx.client_info().map(|i| i.name);
-    let (backend, program) = choose_backend(
+    let chosen = choose_backend(
         requested(
             resume.as_ref().map(|r| r.backend),
             input.common.backend,
             config.backend(Verb::Challenge),
         ),
+        input.common.mode.unwrap_or_default(),
+        Verb::Challenge,
         host.as_deref(),
         &app.probe,
         &config,
     )
     .await?;
+    let (backend, program) = (chosen.kind, chosen.path.clone());
     input.common.apply(&config, Verb::Challenge, backend)?;
     let packed = crate::context::pack(
         &sup,
@@ -808,6 +849,7 @@ async fn start_challenge(
 
     let mut run = Run {
         kind: "challenge",
+        chosen,
         backend,
         program,
         workspace: workspace.clone(),

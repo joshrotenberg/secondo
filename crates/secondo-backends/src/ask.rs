@@ -925,6 +925,7 @@ pub(crate) fn codex_native_review(req: NativeReviewRequest) -> AskJob {
         profile: req.profile.clone(),
         sandbox: sandbox_name(req.inherit_sandbox),
         cli_version: None,
+        ..Resolved::default()
     };
     // Codex may print the worktree path as given or resolved (on macOS,
     // /var is /private/var), so both are stripped.
@@ -1054,6 +1055,7 @@ fn common(req: &AskRequest) -> (Resolved, Shape, Vec<String>) {
             .map(str::to_string)
             .unwrap_or_else(|| sandbox_name(req.inherit_sandbox)),
         cli_version: req.cli_version.clone(),
+        ..Resolved::default()
     };
     (
         resolved,

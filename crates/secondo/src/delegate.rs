@@ -28,9 +28,16 @@ use crate::serve::{
 pub struct DelegateInput {
     /// The task, such as "add a test for the empty input case".
     pub task: String,
-    /// `claude` or `codex`. Defaults to the provider that is not the host.
+    /// `claude` or `codex`. Defaults to the first allowed backend that can
+    /// run: the provider that is not the host, then the host's own, or the
+    /// order of the `backends` setting.
     #[serde(default)]
     pub backend: Option<BackendKind>,
+    /// `cross` (a provider other than the host's), `fresh` (the host's own
+    /// provider in a new process) or `any` (the first allowed backend, the
+    /// default).
+    #[serde(default)]
+    pub mode: Option<crate::serve::Mode>,
     /// Model, passed to the CLI as given.
     #[serde(default)]
     pub model: Option<String>,
@@ -382,17 +389,20 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     let extra_args = check_extra_args(&config, input.extra_args)?;
     let (write, inherit_sandbox) = write_mode(&config, input.sandbox)?;
     let host = ctx.client_info().map(|i| i.name);
-    let (backend, program) = choose_backend(
+    let chosen = choose_backend(
         requested(
             cont.as_ref().map(|c| c.backend),
             input.backend,
             config.backend(Verb::Delegate),
         ),
+        input.mode.unwrap_or_default(),
+        Verb::Delegate,
         host.as_deref(),
         &app.probe,
         &config,
     )
     .await?;
+    let (backend, program) = (chosen.kind, chosen.path.clone());
     if write == Write::Workspace && !inherit_sandbox {
         check_sandbox_version(backend, &program).await?;
     }
@@ -789,7 +799,11 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                 kind: "delegate".to_string(),
                 backend: backend.program().to_string(),
                 workspace: std::fs::canonicalize(&workspace).unwrap_or(workspace),
-                resolved: job.resolved,
+                resolved: {
+                    let mut resolved = job.resolved;
+                    chosen.record(&mut resolved);
+                    resolved
+                },
                 spec: job.spec,
                 timeout,
                 parser: job.parser,

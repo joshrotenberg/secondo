@@ -72,6 +72,9 @@ pub async fn render_selection(
         None => out.push_str("  allowed: every backend\n"),
     }
     let s = crate::serve::selection_for(config, probe, Some("claude-code")).await;
+    for (verb, list) in &s.lists {
+        let _ = writeln!(out, "  {verb}: allowed {} ({verb}.backends)", names(list));
+    }
     for (verb, b) in &s.configured {
         let _ = writeln!(out, "  {verb}: {} (configured)", b.program());
     }
@@ -80,7 +83,7 @@ pub async fn render_selection(
         ("from Codex", "codex-mcp-client"),
     ] {
         let s = crate::serve::selection_for(config, probe, Some(host)).await;
-        let _ = writeln!(out, "  default {label}: {}", s.default.reason);
+        let _ = writeln!(out, "  review default {label}: {}", s.default.reason);
     }
     out
 }
@@ -146,7 +149,25 @@ pub fn render_config(user: Option<&std::path::Path>, cwd: &std::path::Path) -> (
 /// not be read is not held against it), no installed backend is below its minimum, the setup checks
 /// pass, and no `SECONDO_*_BIN` named in `overridden` points at a missing
 /// executable.
-/// `allowed` is the `backends` setting; `None` allows every backend.
+/// Every backend some tool's `backends` list allows, in no order; `None`
+/// when a tool allows every backend.
+pub fn allowed_by_any_tool(
+    config: &crate::config::Config,
+) -> Option<Vec<secondo_backends::BackendKind>> {
+    use crate::config::Verb;
+    let mut all = Vec::new();
+    for verb in [Verb::Ask, Verb::Review, Verb::Challenge, Verb::Delegate] {
+        for k in config.backends_for(verb)? {
+            if !all.contains(&k) {
+                all.push(k);
+            }
+        }
+    }
+    Some(all)
+}
+
+/// `allowed` is what the `backends` settings allow; `None` allows every
+/// backend.
 pub fn passes(
     probes: &[Probe],
     setup_ok: bool,
@@ -238,6 +259,16 @@ mod tests {
             true,
             &[],
             Some(&[Codex])
+        ));
+        // A tool's own list counts toward what is allowed.
+        let file: crate::config::File =
+            toml::from_str("backends = [\"claude\"]\n[review]\nbackends = [\"codex\"]\n").unwrap();
+        let allowed = allowed_by_any_tool(&crate::config::Config::from_file(file)).unwrap();
+        assert!(passes(
+            &[probe(Codex, true, SignedIn)],
+            true,
+            &[],
+            Some(&allowed)
         ));
         // Found, but it never answered --version: it cannot run a job.
         let mut broken = probe(Codex, true, Configured);

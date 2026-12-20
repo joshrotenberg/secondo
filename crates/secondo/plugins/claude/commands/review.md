@@ -14,8 +14,10 @@ Arguments: $ARGUMENTS
 When the result comes back, check each finding against the code before you
 report it, starting with any marked `verified: false`, which the reviewer
 could not confirm. Tell the user the verdict, the findings you confirmed, and the
-ones you rejected and why. End with one line giving the model
-(`job.resolved.model`, or "the CLI's default model" when it is absent) and
+ones you rejected and why. End with one line giving the backend and
+whether it was a different model or a fresh context (`job.backend` and
+`job.resolved.mode`, plus any `job.resolved.skipped` with its reason), the
+model (`job.resolved.model`, or "the CLI's default model" when it is absent) and
 the tokens (`usage.input_tokens` and `usage.output_tokens`, or "not
 reported" when both are zero).
 

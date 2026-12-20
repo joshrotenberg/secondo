@@ -135,7 +135,7 @@ pub struct BackendsOutput {
 /// `backends`; this adds what config allows and what the default picks.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Selection {
-    /// The backends `backends` allows; `null` allows every one.
+    /// The top-level `backends` list, in order; `null` allows every one.
     pub allowed: Option<Vec<BackendKind>>,
     /// The file that sets `backends`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -143,11 +143,15 @@ pub struct Selection {
     /// A configured `default_backend` or per-tool backend that wins over
     /// the strategy, by tool (`ask`, `review`, `challenge`, `delegate`).
     pub configured: std::collections::BTreeMap<String, BackendKind>,
-    /// The strategy: `cross_provider` (the provider that is not the host,
-    /// then the host's own).
+    /// A tool's own `backends` list, which wins over `allowed` for it, by
+    /// tool.
+    pub lists: std::collections::BTreeMap<String, Vec<BackendKind>>,
+    /// For a review: `list_order` (the `backends` order) or
+    /// `cross_provider` (the provider that is not the host, then the
+    /// host's own).
     pub strategy: String,
-    /// What the strategy picks for a call that names no backend and has
-    /// none configured.
+    /// What a review that names no backend, with none configured, would
+    /// use.
     pub default: DefaultChoice,
 }
 
@@ -275,9 +279,16 @@ pub(crate) fn refuse_unknown_names(names: Vec<String>, hint: &str) -> Result<(),
 pub struct AskInput {
     /// The question or request for a second opinion.
     pub question: String,
-    /// `claude` or `codex`. Defaults to the provider that is not the host.
+    /// `claude` or `codex`. Defaults to the first allowed backend that can
+    /// run: the provider that is not the host, then the host's own, or the
+    /// order of the `backends` setting.
     #[serde(default)]
     pub backend: Option<BackendKind>,
+    /// `cross` (a provider other than the host's), `fresh` (the host's own
+    /// provider in a new process) or `any` (the first allowed backend, the
+    /// default).
+    #[serde(default)]
+    pub mode: Option<crate::serve::Mode>,
     /// Model, passed to the CLI as given.
     #[serde(default)]
     pub model: Option<String>,
@@ -892,17 +903,20 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
     let extra_args = check_extra_args(&config, input.extra_args)?;
     let inherit_sandbox = check_sandbox(&config, input.sandbox, false)?;
     let host = ctx.client_info().map(|i| i.name);
-    let (backend, program) = choose_backend(
+    let chosen = choose_backend(
         requested(
             resume.as_ref().map(|r| r.backend),
             input.backend,
             config.backend(Verb::Ask),
         ),
+        input.mode.unwrap_or_default(),
+        Verb::Ask,
         host.as_deref(),
         &app.probe,
         &config,
     )
     .await?;
+    let (backend, program) = (chosen.kind, chosen.path.clone());
     let defaults = config.backend_defaults(Verb::Ask, backend);
     let packed = crate::context::pack(
         sup,
@@ -953,7 +967,11 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
                 kind: "ask".to_string(),
                 backend: backend.program().to_string(),
                 workspace,
-                resolved: job.resolved,
+                resolved: {
+                    let mut resolved = job.resolved;
+                    chosen.record(&mut resolved);
+                    resolved
+                },
                 spec: job.spec,
                 timeout,
                 parser: job.parser,
@@ -1114,12 +1132,26 @@ pub(crate) async fn selection_for(
     .into_iter()
     .filter_map(|(name, verb)| config.backend(verb).map(|b| (name.to_string(), b)))
     .collect();
-    let (default, _, _) = default_choice(host, probe, config).await;
+    let lists = [Verb::Ask, Verb::Review, Verb::Challenge, Verb::Delegate]
+        .into_iter()
+        .filter_map(|verb| {
+            let own = config.backends_for(verb);
+            (own != config.backends()).then(|| own.map(|l| (verb.name().to_string(), l)))?
+        })
+        .collect();
+    let default = match default_choice(host, probe, config, Verb::Review, Mode::Any).await {
+        Ok((d, _)) | Err((d, _)) => d,
+    };
     Selection {
         allowed: config.backends(),
         allowed_by: config.backends().map(|_| config.backends_source()),
         configured,
-        strategy: "cross_provider".into(),
+        lists,
+        strategy: if config.backends_for(Verb::Review).is_some() {
+            "list_order".into()
+        } else {
+            "cross_provider".into()
+        },
         default,
     }
 }
@@ -1179,72 +1211,229 @@ async fn signed_out(kind: BackendKind, path: &Path, probe: &ProbeConfig) -> bool
     out
 }
 
-/// The backends in the order a call with none tries them: the provider
-/// that is not the host first, then the host's own, keeping only those
-/// `backends` allows.
-fn default_order(host: Option<&str>, config: &crate::config::Config) -> Vec<BackendKind> {
-    let host = host.unwrap_or_default().to_ascii_lowercase();
-    let order = if host.contains("codex") {
-        [BackendKind::Claude, BackendKind::Codex]
-    } else {
-        [BackendKind::Codex, BackendKind::Claude]
-    };
-    order.into_iter().filter(|k| config.allows(*k)).collect()
+/// The per-call `mode`: which kind of second opinion to get.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// A provider other than the host's: a different model.
+    Cross,
+    /// The host's own provider in a new process: the same model with a
+    /// fresh context.
+    Fresh,
+    /// The first candidate in order (the default).
+    #[default]
+    Any,
 }
 
-/// The backend a call with no backend and no configured one would use:
-/// the first in [`default_order`] that is installed and not signed out,
-/// else the first installed.
+/// The provider the host is, from its client name.
+pub(crate) fn host_provider(host: Option<&str>) -> Option<BackendKind> {
+    let host = host?.to_ascii_lowercase();
+    if host.contains("codex") {
+        Some(BackendKind::Codex)
+    } else if host.contains("claude") {
+        Some(BackendKind::Claude)
+    } else {
+        None
+    }
+}
+
+/// `cross` or `fresh` for a backend under this host; `None` when the host
+/// is not known.
+pub(crate) fn relation(host: Option<&str>, kind: BackendKind) -> Option<&'static str> {
+    host_provider(host).map(|h| if h == kind { "fresh" } else { "cross" })
+}
+
+pub(crate) fn fits(mode: Mode, host: Option<&str>, kind: BackendKind) -> bool {
+    match mode {
+        Mode::Any => true,
+        Mode::Cross => relation(host, kind) == Some("cross"),
+        Mode::Fresh => relation(host, kind) == Some("fresh"),
+    }
+}
+
+/// A chosen backend, with what was passed over.
+#[derive(Debug, Clone)]
+pub(crate) struct Chosen {
+    pub kind: BackendKind,
+    pub path: PathBuf,
+    pub mode: Option<&'static str>,
+    pub skipped: Vec<secondo_core::Skipped>,
+}
+
+impl Chosen {
+    /// Record the mode and the skipped backends in a job's `resolved`.
+    pub(crate) fn record(&self, resolved: &mut secondo_core::Resolved) {
+        resolved.mode = self.mode.map(str::to_string);
+        resolved.skipped = self.skipped.clone();
+    }
+}
+
+const ALL: [BackendKind; 2] = [BackendKind::Claude, BackendKind::Codex];
+
+/// The order a call with no backend tries: the verb's `backends` list as
+/// written, else the provider that is not the host, then the host's own.
+fn default_order(
+    host: Option<&str>,
+    config: &crate::config::Config,
+    verb: Verb,
+) -> Vec<BackendKind> {
+    if let Some(list) = config.backends_for(verb) {
+        let mut seen = Vec::new();
+        for k in list {
+            if !seen.contains(&k) {
+                seen.push(k);
+            }
+        }
+        return seen;
+    }
+    match host_provider(host) {
+        Some(BackendKind::Codex) => vec![BackendKind::Claude, BackendKind::Codex],
+        _ => vec![BackendKind::Codex, BackendKind::Claude],
+    }
+}
+
+fn skip(kind: BackendKind, reason: &str) -> secondo_core::Skipped {
+    secondo_core::Skipped {
+        backend: kind.program().to_string(),
+        reason: reason.to_string(),
+    }
+}
+
+fn mode_unknown_host() -> ErrorInfo {
+    ErrorInfo::new(
+        ErrorCode::InvalidArgument,
+        "`mode` cross or fresh needs to know the host's provider, and this client did not say; leave out `mode` or name `backend`",
+    )
+}
+
+/// The backend a call with no backend and no configured one would use,
+/// with why, the path, the skipped backends, and the error when none fits.
 pub(crate) async fn default_choice(
     host: Option<&str>,
     probe: &ProbeConfig,
     config: &crate::config::Config,
-) -> (DefaultChoice, Option<PathBuf>, Option<ErrorInfo>) {
-    let missing = |kind: BackendKind, message: String| {
-        ErrorInfo::new(ErrorCode::BackendMissing, message)
-            .next_step(NextStep::tool("secondo_backends", serde_json::json!({})))
-            .with_backend(kind)
+    verb: Verb,
+    mode: Mode,
+) -> Result<(DefaultChoice, Chosen), (DefaultChoice, ErrorInfo)> {
+    let none = |reason: String, err: ErrorInfo| {
+        Err((
+            DefaultChoice {
+                backend: None,
+                reason,
+            },
+            err,
+        ))
     };
-    let order = default_order(host, config);
-    let pinned = config.backends().map(|b| {
+    if mode != Mode::Any && host_provider(host).is_none() {
+        return none(
+            "none: the host's provider is not known".into(),
+            mode_unknown_host(),
+        );
+    }
+    let order = default_order(host, config, verb);
+    let mut skipped: Vec<secondo_core::Skipped> = ALL
+        .iter()
+        .filter(|k| !order.contains(k))
+        .map(|k| skip(*k, "not_allowed"))
+        .collect();
+    let pinned = config.backends_for(verb).map(|b| {
         let names: Vec<_> = b.iter().map(|k| k.program()).collect();
         format!("`backends` allows only {}", names.join(", "))
     });
-    let mut last = None;
+    let mut missing = None;
     let mut fallback: Option<(BackendKind, PathBuf)> = None;
-    let mut skipped = Vec::new();
-    for (i, kind) in order.iter().copied().enumerate() {
+    let mut notes = Vec::new();
+    for kind in order.iter().copied() {
+        if !fits(mode, host, kind) {
+            skipped.push(skip(kind, "mode"));
+            continue;
+        }
         match executable(kind, probe) {
             Ok(path) => {
                 if signed_out(kind, &path, probe).await {
-                    skipped.push(format!("{} is signed out", kind.program()));
+                    skipped.push(skip(kind, "signed_out"));
+                    notes.push(format!("{} is signed out", kind.program()));
                     fallback.get_or_insert((kind, path));
                     continue;
                 }
                 let mut why = Vec::new();
                 if let Some(p) = &pinned {
-                    why.push(p.clone());
-                }
-                if i == 0 && pinned.is_none() {
+                    why.push(format!("{p}, in that order"));
+                } else if relation(host, kind) == Some("cross") {
                     why.push("it is the provider that is not the host".into());
+                } else if relation(host, kind) == Some("fresh") {
+                    why.push("the host's own provider, in a fresh context".into());
                 }
-                for k in &order[..i] {
-                    if !skipped.iter().any(|s| s.starts_with(k.program())) {
-                        why.push(format!("{} is not installed", k.program()));
-                    }
+                if mode != Mode::Any {
+                    why.push(format!(
+                        "mode {}",
+                        if mode == Mode::Cross {
+                            "cross"
+                        } else {
+                            "fresh"
+                        }
+                    ));
                 }
-                why.extend(skipped.iter().cloned());
+                why.extend(notes);
+                why.extend(
+                    skipped
+                        .iter()
+                        .filter(|s| s.reason == "not_installed")
+                        .map(|s| format!("{} is not installed", s.backend)),
+                );
                 let reason = format!("{}: {}", kind.program(), why.join("; "));
-                return (
+                return Ok((
                     DefaultChoice {
                         backend: Some(kind),
                         reason,
                     },
-                    Some(path),
-                    None,
+                    Chosen {
+                        kind,
+                        path,
+                        mode: relation(host, kind),
+                        skipped,
+                    },
+                ));
+            }
+            Err(m) => {
+                skipped.push(skip(kind, "not_installed"));
+                missing = Some(
+                    ErrorInfo::new(ErrorCode::BackendMissing, m)
+                        .next_step(NextStep::tool("secondo_backends", serde_json::json!({})))
+                        .with_backend(kind),
                 );
             }
-            Err(m) => last = Some(missing(kind, m)),
+        }
+    }
+    // A signed-out backend runs only when nothing usable is left at all: a
+    // usable backend that `mode` excluded means the mode is the problem.
+    if fallback.is_some() && mode != Mode::Any {
+        for s in skipped.iter().filter(|s| s.reason == "mode") {
+            let Some(kind) = ALL.iter().copied().find(|k| k.program() == s.backend) else {
+                continue;
+            };
+            if let Ok(path) = executable(kind, probe)
+                && !signed_out(kind, &path, probe).await
+            {
+                let which = if mode == Mode::Cross {
+                    "cross"
+                } else {
+                    "fresh"
+                };
+                return none(
+                    format!("none: the {which} backend is signed out"),
+                    ErrorInfo::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "`mode` {which}: {} is signed out, and {} can run but is not {which}; sign in, or change `mode`",
+                            fallback
+                                .as_ref()
+                                .map_or("the backend", |(k, _)| k.program()),
+                            kind.program()
+                        ),
+                    ),
+                );
+            }
         }
     }
     if let Some((kind, path)) = fallback {
@@ -1255,32 +1444,48 @@ pub(crate) async fn default_choice(
         if let Some(p) = &pinned {
             reason.push_str(&format!(" ({p})"));
         }
-        return (
+        // The fallback was recorded as skipped; it runs after all.
+        skipped.retain(|s| s.backend != kind.program());
+        return Ok((
             DefaultChoice {
                 backend: Some(kind),
                 reason,
             },
-            Some(path),
-            None,
+            Chosen {
+                kind,
+                path,
+                mode: relation(host, kind),
+                skipped,
+            },
+        ));
+    }
+    if mode != Mode::Any && !skipped.iter().any(|s| s.reason == "not_installed") {
+        let which = if mode == Mode::Cross {
+            "cross"
+        } else {
+            "fresh"
+        };
+        return none(
+            format!("none: no allowed backend is {which}"),
+            ErrorInfo::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "`mode` {which}: no allowed backend fits ({}); change `mode` or `backends`",
+                    config.backends_source_for(verb)
+                ),
+            ),
         );
     }
     let reason = match &pinned {
-        Some(p) => format!("none: {p}, and it is not installed"),
+        Some(p) => format!("none: {p}, and none of them can run"),
         None => "none: no backend is installed".into(),
     };
-    let err = last.unwrap_or_else(|| ErrorInfo::new(ErrorCode::BackendMissing, "no backend found"));
-    (
-        DefaultChoice {
-            backend: None,
-            reason,
-        },
-        None,
-        Some(err),
+    none(
+        reason,
+        missing.unwrap_or_else(|| ErrorInfo::new(ErrorCode::BackendMissing, "no backend found")),
     )
 }
 
-/// The requested backend, or [`default_choice`]. A requested backend that
-/// `backends` does not allow is refused.
 /// Where a requested backend came from, for the message when `backends`
 /// refuses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1291,6 +1496,9 @@ pub(crate) enum Source {
     Continued,
     /// `native`, which runs on Codex.
     Native,
+    /// `default_backend` or a per-tool `backend` in the config: a
+    /// preference that gives way to `mode`.
+    Configured,
 }
 
 /// The backend to request: the continued job's, else the call's, else the
@@ -1304,66 +1512,96 @@ pub(crate) fn requested(
     continued
         .map(|k| (k, Source::Continued))
         .or(call.map(|k| (k, Source::Call)))
-        .or(config.map(|k| (k, Source::Call)))
+        .or(config.map(|k| (k, Source::Configured)))
 }
 
+/// The requested backend, or [`default_choice`]. A requested backend that
+/// the verb's `backends` list does not allow, or that does not fit `mode`,
+/// is refused.
 pub(crate) async fn choose_backend(
     requested: Option<(BackendKind, Source)>,
+    mode: Mode,
+    verb: Verb,
     host: Option<&str>,
     probe: &ProbeConfig,
     config: &crate::config::Config,
-) -> Result<(BackendKind, PathBuf), ErrorInfo> {
-    if let Some((kind, source)) = requested {
-        if !config.allows(kind) {
-            let names: Vec<_> = config
-                .backends()
-                .unwrap_or_default()
-                .iter()
-                .map(|k| k.program())
-                .collect();
-            let (allowed, kind_name) = (names.join(", "), kind.program());
-            let where_ = config.backends_source();
-            let message = match source {
-                Source::Call => format!(
-                    "`backends` in {where_} allows only {allowed}, so {kind_name} is not used; \
-                     leave out `backend`, or change `backends` with secondo_config"
-                ),
-                Source::Continued => format!(
-                    "`continue_from` continues a {kind_name} session, which `backends` in \
-                     {where_} does not allow (only {allowed}); change `backends` with \
-                     secondo_config to continue it, or start a new job without \
-                     `continue_from` and without a `backend` it does not allow"
-                ),
-                Source::Native => format!(
-                    "`native` runs on {kind_name}, but `backends` in {where_} allows only \
-                     {allowed}; leave out `native` and any `backend` it does not allow, or \
-                     change `backends` with secondo_config"
-                ),
-            };
-            return Err(ErrorInfo::new(ErrorCode::InvalidArgument, message));
-        }
-        return executable(kind, probe)
-            .map(|path| (kind, path))
-            .map_err(|m| {
-                ErrorInfo::new(ErrorCode::BackendMissing, m)
-                    .next_step(NextStep::tool("secondo_backends", serde_json::json!({})))
-                    .with_backend(kind)
-            });
+) -> Result<Chosen, ErrorInfo> {
+    // A configured backend that does not fit `mode` gives way to it.
+    let requested = requested.filter(|(kind, source)| {
+        !(*source == Source::Configured && mode != Mode::Any && !fits(mode, host, *kind))
+    });
+    let Some((kind, source)) = requested else {
+        return default_choice(host, probe, config, verb, mode)
+            .await
+            .map(|(_, c)| c)
+            .map_err(|(_, e)| e);
+    };
+    if source == Source::Continued && mode != Mode::Any {
+        return Err(ErrorInfo::new(
+            ErrorCode::InvalidArgument,
+            "`mode` does not apply with `continue_from`, which resumes an existing session; leave out one of them",
+        ));
     }
-    match default_choice(host, probe, config).await {
-        (
-            DefaultChoice {
-                backend: Some(kind),
-                ..
-            },
-            Some(path),
-            _,
-        ) => Ok((kind, path)),
-        (_, _, err) => {
-            Err(err
-                .unwrap_or_else(|| ErrorInfo::new(ErrorCode::BackendMissing, "no backend found")))
+    if !config.allows_for(verb, kind) {
+        let names: Vec<_> = config
+            .backends_for(verb)
+            .unwrap_or_default()
+            .iter()
+            .map(|k| k.program())
+            .collect();
+        let (allowed, kind_name) = (names.join(", "), kind.program());
+        let where_ = config.backends_source_for(verb);
+        let message = match source {
+            Source::Call | Source::Configured => format!(
+                "{where_} allows only {allowed}, so {kind_name} is not used; \
+                 leave out `backend`, or change the list with secondo_config"
+            ),
+            Source::Continued => format!(
+                "`continue_from` continues a {kind_name} session, which {where_} does not \
+                 allow (only {allowed}); change the list with secondo_config to continue it, \
+                 or start a new job without `continue_from` and without a `backend` it does \
+                 not allow"
+            ),
+            Source::Native => format!(
+                "`native` runs on {kind_name}, but {where_} allows only {allowed}; leave out \
+                 `native` and any `backend` it does not allow, or change the list with \
+                 secondo_config"
+            ),
+        };
+        return Err(ErrorInfo::new(ErrorCode::InvalidArgument, message));
+    }
+    if mode != Mode::Any {
+        if host_provider(host).is_none() {
+            return Err(mode_unknown_host());
+        }
+        if !fits(mode, host, kind) {
+            return Err(ErrorInfo::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "{} is {} here, which contradicts `mode`; leave out one of them",
+                    kind.program(),
+                    relation(host, kind).unwrap_or("unknown")
+                ),
+            ));
         }
     }
+    let path = executable(kind, probe).map_err(|m| {
+        ErrorInfo::new(ErrorCode::BackendMissing, m)
+            .next_step(NextStep::tool("secondo_backends", serde_json::json!({})))
+            .with_backend(kind)
+    })?;
+    // A resumed session keeps its context: not `fresh`, whatever the
+    // provider.
+    let mode = match source {
+        Source::Continued => relation(host, kind).filter(|m| *m == "cross"),
+        _ => relation(host, kind),
+    };
+    Ok(Chosen {
+        kind,
+        path,
+        mode,
+        skipped: Vec::new(),
+    })
 }
 
 trait WithBackend {
@@ -2233,13 +2471,16 @@ mod tests {
             anthropic_api_key_set: false,
         };
         for host in ["codex-mcp-client", "claude-code"] {
-            let (kind, _) = choose_backend(None, Some(host), &only_codex, &all)
-                .await
-                .unwrap();
-            assert_eq!(kind, BackendKind::Codex);
+            let chosen =
+                choose_backend(None, Mode::Any, Verb::Review, Some(host), &only_codex, &all)
+                    .await
+                    .unwrap();
+            assert_eq!(chosen.kind, BackendKind::Codex);
         }
         let err = choose_backend(
             Some((BackendKind::Claude, Source::Call)),
+            Mode::Any,
+            Verb::Review,
             None,
             &only_codex,
             &all,
@@ -2258,8 +2499,14 @@ mod tests {
             claude_bin: Some(claude),
             ..only_codex
         };
-        let (choice, _, _) = default_choice(Some("claude-code"), &both, &all).await;
+        let (choice, chosen) =
+            default_choice(Some("claude-code"), &both, &all, Verb::Review, Mode::Any)
+                .await
+                .unwrap();
         assert_eq!(choice.backend, Some(BackendKind::Claude));
+        assert_eq!(chosen.mode, Some("fresh"));
+        assert_eq!(chosen.skipped[0].backend, "codex");
+        assert_eq!(chosen.skipped[0].reason, "signed_out");
         assert!(
             choice.reason.contains("codex is signed out"),
             "{}",
@@ -2269,7 +2516,17 @@ mod tests {
         // `backends` allows only Codex: a call naming Claude is refused.
         let pinned: crate::config::File = toml::from_str("backends = [\"codex\"]").unwrap();
         let pinned = crate::config::Config::from_file(pinned);
-        let (choice, _, _) = default_choice(Some("codex-mcp-client"), &both, &pinned).await;
+        let (choice, chosen) = default_choice(
+            Some("codex-mcp-client"),
+            &both,
+            &pinned,
+            Verb::Review,
+            Mode::Any,
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen.mode, Some("fresh"));
+        assert_eq!(chosen.skipped[0].reason, "not_allowed");
         assert_eq!(choice.backend, Some(BackendKind::Codex));
         assert!(
             choice.reason.contains("allows only codex"),
@@ -2278,6 +2535,8 @@ mod tests {
         );
         let err = choose_backend(
             Some((BackendKind::Claude, Source::Call)),
+            Mode::Any,
+            Verb::Review,
             None,
             &both,
             &pinned,
@@ -2294,6 +2553,8 @@ mod tests {
         // A continued job names no `backend` to leave out (#382).
         let err = choose_backend(
             requested(Some(BackendKind::Claude), None, None),
+            Mode::Any,
+            Verb::Review,
             None,
             &both,
             &pinned,
@@ -2309,6 +2570,170 @@ mod tests {
             "{}",
             err.message
         );
+
+        // The list order is the preference, per verb over the global list.
+        let ordered: crate::config::File =
+            toml::from_str("backends = [\"claude\", \"codex\"]\n[ask]\nbackends = [\"codex\"]\n")
+                .unwrap();
+        let ordered = crate::config::Config::from_file(ordered);
+        // Make Codex signed in for this part.
+        std::fs::write(
+            home.join("auth.json"),
+            r#"{"auth_mode":"chatgpt","tokens":{"id_token":"x"}}"#,
+        )
+        .unwrap();
+        let signed_in = ProbeConfig {
+            codex_bin: Some(dir.path().join("codex2")),
+            ..both.clone()
+        };
+        std::fs::copy(&codex, dir.path().join("codex2")).unwrap();
+        let review = choose_backend(
+            None,
+            Mode::Any,
+            Verb::Review,
+            Some("claude-code"),
+            &signed_in,
+            &ordered,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            review.kind,
+            BackendKind::Claude,
+            "list order, not host order"
+        );
+        let ask = choose_backend(
+            None,
+            Mode::Any,
+            Verb::Ask,
+            Some("claude-code"),
+            &signed_in,
+            &ordered,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ask.kind, BackendKind::Codex);
+        let err = choose_backend(
+            Some((BackendKind::Claude, Source::Call)),
+            Mode::Any,
+            Verb::Ask,
+            None,
+            &signed_in,
+            &ordered,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("`ask.backends`"), "{}", err.message);
+
+        // `mode` narrows the choice; a contradiction or an unknown host is
+        // refused.
+        let cross = choose_backend(
+            None,
+            Mode::Cross,
+            Verb::Review,
+            Some("claude-code"),
+            &signed_in,
+            &ordered,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (cross.kind, cross.mode),
+            (BackendKind::Codex, Some("cross"))
+        );
+        assert_eq!(cross.skipped[0].reason, "mode");
+        let fresh = choose_backend(
+            None,
+            Mode::Fresh,
+            Verb::Review,
+            Some("codex-mcp-client"),
+            &signed_in,
+            &all,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fresh.kind, BackendKind::Codex);
+        for (requested, host) in [
+            (
+                Some((BackendKind::Claude, Source::Call)),
+                Some("claude-code"),
+            ),
+            (None, None),
+        ] {
+            let err = choose_backend(requested, Mode::Cross, Verb::Review, host, &signed_in, &all)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument, "{}", err.message);
+        }
+        let err = choose_backend(
+            None,
+            Mode::Cross,
+            Verb::Ask,
+            Some("codex-mcp-client"),
+            &signed_in,
+            &ordered,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.message.contains("no allowed backend fits"),
+            "{}",
+            err.message
+        );
+
+        // A configured backend gives way to `mode`; a continuation does not
+        // take one.
+        let configured: crate::config::File =
+            toml::from_str("default_backend = \"claude\"").unwrap();
+        let configured = crate::config::Config::from_file(configured);
+        let chosen = choose_backend(
+            requested(None, None, configured.backend(Verb::Review)),
+            Mode::Cross,
+            Verb::Review,
+            Some("claude-code"),
+            &signed_in,
+            &configured,
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen.kind, BackendKind::Codex);
+        let err = choose_backend(
+            requested(Some(BackendKind::Claude), None, None),
+            Mode::Fresh,
+            Verb::Ask,
+            Some("claude-code"),
+            &signed_in,
+            &all,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("continue_from"), "{}", err.message);
+        // A same-provider continuation keeps its context: not `fresh`.
+        let continued = choose_backend(
+            requested(Some(BackendKind::Claude), None, None),
+            Mode::Any,
+            Verb::Ask,
+            Some("claude-code"),
+            &signed_in,
+            &all,
+        )
+        .await
+        .unwrap();
+        assert_eq!(continued.mode, None);
+
+        // `mode: cross` with the only cross backend signed out and Claude
+        // usable is refused, not run signed out.
+        let err = choose_backend(
+            None,
+            Mode::Cross,
+            Verb::Review,
+            Some("claude-code"),
+            &both,
+            &all,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("signed out"), "{}", err.message);
     }
 
     #[test]
@@ -2324,7 +2749,7 @@ mod tests {
         );
         assert_eq!(
             requested(None, None, Some(Codex)),
-            Some((Codex, Source::Call))
+            Some((Codex, Source::Configured))
         );
         assert_eq!(requested(None, None, None), None);
     }

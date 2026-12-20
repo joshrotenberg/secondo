@@ -21,7 +21,10 @@ config's `default_backend`, per-tool `backend` and `backends` itself. When
 the user wants one provider only ("Claude only for this project"), set
 `backends` (for example `["claude"]`) with `secondo_config`, in the
 repository file for one project; `secondo_backends` shows the result under
-`selection`.
+`selection`. When the user asks for a different model, pass `mode: "cross"`; for the
+same model with a fresh context, `mode: "fresh"`. Say which ran: the
+result's `job.resolved.mode` is `cross` or `fresh`, and
+`job.resolved.skipped` lists backends passed over and why.
 
 Every call that runs a model costs money and time, so ask when the answer
 can change what you do.
