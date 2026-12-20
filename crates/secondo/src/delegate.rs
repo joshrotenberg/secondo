@@ -548,9 +548,9 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         None => sup.worktree_dir(&id),
     };
     let claimed = cont.as_ref().map(|_| worktree.clone());
-    let release = |claimed: &Option<std::path::PathBuf>| {
+    let release = |claimed: &Option<std::path::PathBuf>, id: &str| {
         if let Some(wt) = claimed {
-            secondo_core::Supervisor::release_worktree(wt);
+            secondo_core::Supervisor::release_worktree(wt, id);
         }
     };
     let start = {
@@ -576,7 +576,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     let (start, copy_warnings) = match start {
         Ok(s) => s,
         Err(e) => {
-            release(&claimed);
+            release(&claimed, &id);
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e);
         }
@@ -676,7 +676,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         .and_then(|text| std::fs::write(dir.join(COLLECT_PLAN), text).map_err(|e| e.to_string()));
     if let Err(e) = written {
         git::remove_worktree(&start.repo_root, &start.worktree);
-        release(&claimed);
+        release(&claimed, &id);
         let _ = std::fs::remove_dir_all(&dir);
         return Err(ErrorInfo::new(
             ErrorCode::Internal,
@@ -714,13 +714,17 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
             return;
         }
         git::remove_worktree(&root, &wt);
-        release(&finish_claim);
+        release(&finish_claim, &finish_id);
     }) as secondo_core::OnFinish;
     // While waiting for a slot, a continuation keeps its claim fresh, so
     // the claim does not expire and let another job take the worktree.
     let keep_waiting = || {
-        if let Some(wt) = &claimed {
-            secondo_core::Supervisor::refresh_claim(wt);
+        // A claim lost while waiting (another job took it over after it
+        // expired) ends the wait.
+        if let Some(wt) = &claimed
+            && !secondo_core::Supervisor::refresh_claim(wt, &id)
+        {
+            return false;
         }
         !ctx.is_cancelled()
     };
@@ -746,7 +750,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     let info = match info {
         Ok(info) => info,
         Err(e) => {
-            release(&claimed);
+            release(&claimed, &id);
             if sup.record(&id).is_err() {
                 let _ = std::fs::remove_dir_all(&dir);
             }

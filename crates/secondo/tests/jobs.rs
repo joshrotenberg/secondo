@@ -1734,11 +1734,22 @@ async fn orphaned_work_from_a_removed_linked_checkout_is_kept() {
         )
         .unwrap();
     let mut third = Server::start(&other, &claude_script(), &codex_script(), &env).await;
-    // Cleanup ran at start: nothing is collected into another checkout,
-    // and the worktree is kept for a person (#318).
-    let (envelope, _, _) = third
-        .call("secondo_job_result", json!({"job_id": id}))
-        .await;
+    // Cleanup runs in the background at start: nothing is collected into
+    // another checkout, and the worktree is kept for a person (#318).
+    let mut envelope = json!({});
+    for _ in 0..100 {
+        envelope = third
+            .call("secondo_job_result", json!({"job_id": id}))
+            .await
+            .0;
+        if envelope["warnings"]
+            .to_string()
+            .contains("no longer a checkout")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert!(
         envelope["warnings"]
             .to_string()

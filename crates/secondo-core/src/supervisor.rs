@@ -179,6 +179,18 @@ fn claim_file(worktree: &Path) -> PathBuf {
 /// lock, so a claimant that dies releases it. The file is never removed:
 /// unlinking it while another process holds or waits on it would split
 /// the lock. One empty file per worktree name is left in `claim-locks/`.
+/// Hold the claim lock for `worktree` until the returned file is dropped.
+fn lock_claim(worktree: &Path) -> Result<std::fs::File, String> {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(claim_lock_file(worktree))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    Ok(lock)
+}
+
 /// In `claim-locks/` beside the worktrees directory, so nothing that
 /// lists worktrees sees it.
 fn claim_lock_file(worktree: &Path) -> PathBuf {
@@ -520,13 +532,7 @@ impl Supervisor {
         // before it is recorded.
         // One claimant at a time decides: without the lock, two could
         // both find a claim stale and one replace the other's new claim.
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(claim_lock_file(path))
-            .map_err(|e| e.to_string())?;
-        lock.lock().map_err(|e| e.to_string())?;
+        let _lock = lock_claim(path)?;
         if self.worktree_claimed(path) {
             return Err("in use".to_string());
         }
@@ -555,17 +561,33 @@ impl Supervisor {
             .is_ok_and(|t| t.lines().next().map(str::trim) == Some(job_id))
     }
 
-    /// Mark a claim made by [`Supervisor::claim_worktree`] as fresh, for a
-    /// claimant that is not recorded yet and is still working.
-    pub fn refresh_claim(path: &Path) {
-        if let Ok(f) = std::fs::File::options().append(true).open(claim_file(path)) {
-            let _ = f.set_modified(std::time::SystemTime::now());
-        }
+    /// Mark `job_id`'s claim made by [`Supervisor::claim_worktree`] as
+    /// fresh, for a claimant that is not recorded yet and is still working.
+    /// False when the claim is no longer its own: another job took it over
+    /// after it expired, and the caller must stop (#318).
+    ///
+    /// No claim lock: this runs while a job slot is being admitted, inside
+    /// the database's write transaction, and a claimant holding the lock
+    /// may be waiting on the database. A failed touch counts as lost.
+    pub fn refresh_claim(path: &Path, job_id: &str) -> bool {
+        Self::holds_claim(path, job_id)
+            && std::fs::File::options()
+                .append(true)
+                .open(claim_file(path))
+                .and_then(|f| f.set_modified(std::time::SystemTime::now()))
+                .is_ok()
     }
 
-    /// Release a claim made by [`Supervisor::claim_worktree`].
-    pub fn release_worktree(path: &Path) {
-        let _ = std::fs::remove_file(claim_file(path));
+    /// Release `job_id`'s claim made by [`Supervisor::claim_worktree`]. A
+    /// claim another job holds now is left alone, so a release that comes
+    /// late or twice cannot drop it (#318).
+    pub fn release_worktree(path: &Path, job_id: &str) {
+        // Without the lock, leave the claim: it expires on its own.
+        if let Ok(_lock) = lock_claim(path)
+            && Self::holds_claim(path, job_id)
+        {
+            let _ = std::fs::remove_file(claim_file(path));
+        }
     }
 
     /// Whether a job's recorded backend process still runs: the same PID
@@ -1478,6 +1500,23 @@ fn pruned_envelope(record: &JobRecord, diff: &Path, deleted: bool) -> Option<Env
 #[cfg(test)]
 mod state_dir_tests {
     use super::*;
+
+    /// Release and refresh act only on the caller's own claim (#318).
+    #[test]
+    fn release_and_refresh_leave_another_jobs_claim_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let sup = Supervisor::open(SupervisorConfig::new(dir.path().join("state"))).unwrap();
+        let wt = dir.path().join("state/worktrees/j-a");
+        std::fs::create_dir_all(&wt).unwrap();
+        sup.claim_worktree(&wt, "j-new").unwrap();
+        // A late or second release by the job it took over from.
+        Supervisor::release_worktree(&wt, "j-old");
+        assert!(Supervisor::holds_claim(&wt, "j-new"));
+        assert!(!Supervisor::refresh_claim(&wt, "j-old"));
+        assert!(Supervisor::refresh_claim(&wt, "j-new"));
+        Supervisor::release_worktree(&wt, "j-new");
+        assert!(!claim_file(&wt).exists());
+    }
 
     /// Many claimants taking over one stale claim at once: exactly one
     /// wins, and its claim still names the job that worked there (#318).
