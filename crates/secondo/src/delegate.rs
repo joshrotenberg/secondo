@@ -120,6 +120,7 @@ fn write_mode(config: &Config, requested: Option<SandboxMode>) -> Result<(Write,
 }
 
 /// The chain a continued job belongs to, for its result.
+#[derive(Clone, serde::Serialize, Deserialize)]
 struct Origin {
     job_id: String,
     chain_root: String,
@@ -606,6 +607,16 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         includes_uncommitted: c.origin_includes_uncommitted,
     });
     let diff_path = dir.join("diff.patch");
+    // What collecting needs, so the work can still be collected if this
+    // server goes away before the job ends.
+    let plan = CollectPlan {
+        start: start.clone(),
+        origin: origin.clone(),
+        worktree_copy: asked.clone(),
+    };
+    if let Ok(text) = serde_json::to_string(&plan) {
+        let _ = std::fs::write(dir.join(COLLECT_PLAN), text);
+    }
     let job_id = id.clone();
     let result_copy = asked.clone();
     let after_run = Box::new(move |envelope: &mut Envelope| {
@@ -659,6 +670,71 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         progress_reporter(ctx),
     )
     .await
+}
+
+/// The job-directory file that holds a delegate job's [`CollectPlan`].
+const COLLECT_PLAN: &str = "collect.json";
+
+/// What collecting a delegate job's worktree needs, written when it starts.
+#[derive(serde::Serialize, Deserialize)]
+struct CollectPlan {
+    start: DelegateStart,
+    origin: Option<Origin>,
+    worktree_copy: Vec<String>,
+}
+
+/// Collect the worktree of a delegate job whose server went away before it
+/// could, as cleanup is about to remove it. Returns the job's new envelope,
+/// or `None` when there is nothing to do: not a delegate job, already
+/// collected, or the plan names another worktree.
+pub(crate) fn collect_orphan(
+    record: &secondo_core::db::JobRecord,
+    job_dir: &Path,
+    worktree: &Path,
+) -> Option<Envelope> {
+    if record.info.kind != "delegate" {
+        return None;
+    }
+    let envelope = record.envelope.clone()?;
+    // Collected already: its result has `branch` (null when nothing
+    // changed), or collecting failed and said so.
+    let result = envelope.result.as_ref();
+    if result.is_some_and(|r| r.get("branch").is_some())
+        || envelope
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("could not collect the changes"))
+    {
+        return None;
+    }
+    let plan: CollectPlan =
+        serde_json::from_str(&std::fs::read_to_string(job_dir.join(COLLECT_PLAN)).ok()?).ok()?;
+    let same = |a: &Path, b: &Path| {
+        std::fs::canonicalize(a)
+            .ok()
+            .zip(std::fs::canonicalize(b).ok())
+            .is_some_and(|(a, b)| a == b)
+    };
+    if !same(&plan.start.worktree, worktree) {
+        return None;
+    }
+    let mut envelope = envelope;
+    let id = &record.info.id;
+    collect(
+        &plan.start,
+        plan.origin.as_ref(),
+        &plan.worktree_copy,
+        &format!("secondo/{id}"),
+        id,
+        &job_dir.join("diff.patch"),
+        &mut envelope,
+    );
+    envelope.warnings.push(
+        "the server that ran this job exited before it finished; what the run left in the \
+         worktree was collected later, when the worktree was cleaned up"
+            .to_string(),
+    );
+    Some(envelope)
 }
 
 /// Commit what the backend left, and put the branch, changed files and how

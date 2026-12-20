@@ -1509,6 +1509,76 @@ async fn a_killed_servers_jobs_are_stopped_by_the_next_server() {
     second.close().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_killed_servers_delegate_work_is_collected_before_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let slow = "#version codex-cli 0.177.4\n#write made.txt=partial work\n#sleep 60000\n";
+    let mut first = Server::start(dir.path(), &claude_script(), slow, &[]).await;
+    let (envelope, _, _) = first
+        .call(
+            "secondo_delegate",
+            json!({"task": "t", "workspace": work, "wait_seconds": 0}),
+        )
+        .await;
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    let worktree = dir.path().join("state/worktrees").join(&id);
+    for _ in 0..100 {
+        if worktree.join("made.txt").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(worktree.join("made.txt").exists());
+    signal(first.child.id().unwrap(), "-KILL");
+    first.child.wait().await.unwrap();
+
+    // The next server fails the job; an hour later, cleanup collects its
+    // worktree into a branch before removing it.
+    let other = dir.path().join("second");
+    std::fs::create_dir_all(&other).unwrap();
+    let state = dir.path().join("state");
+    let env = [("SECONDO_STATE_DIR", state.to_str().unwrap())];
+    let second = Server::start(&other, &claude_script(), &codex_script(), &env).await;
+    second.close().await;
+    let db = secondo_core::db::Db::open(&state.join("state.db")).unwrap();
+    assert_eq!(db.get(&id).unwrap().unwrap().info.state.as_str(), "failed");
+    assert!(worktree.exists(), "removed before the grace period");
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET finished_at = finished_at - 7200000 WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    let mut third = Server::start(&other, &claude_script(), &codex_script(), &env).await;
+    for _ in 0..100 {
+        if !worktree.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!worktree.exists(), "cleanup left the worktree");
+    let branch = format!("secondo/{id}");
+    assert_eq!(
+        git(&work, &["show", &format!("{branch}:made.txt")]),
+        "partial work\n"
+    );
+    let (envelope, _, _) = third
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert_eq!(envelope["job"]["state"], "failed", "{envelope}");
+    assert_eq!(envelope["result"]["branch"], branch, "{envelope}");
+    assert!(
+        envelope["warnings"]
+            .to_string()
+            .contains("collected later, when the worktree was cleaned up"),
+        "{envelope}"
+    );
+    third.close().await;
+}
+
 #[tokio::test]
 async fn findings_citing_lines_past_the_file_lose_their_lines() {
     let dir = tempfile::tempdir().unwrap();

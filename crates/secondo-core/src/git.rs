@@ -770,7 +770,7 @@ fn add_worktree(root: &Path, worktree: &Path, commit: &str) -> Result<(), ErrorI
 
 /// Where a delegate job starts: a detached worktree at `base`, or at a
 /// snapshot of the caller's uncommitted work on top of `HEAD`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DelegateStart {
     /// The repository root.
     pub repo_root: PathBuf,

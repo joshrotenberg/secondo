@@ -738,6 +738,20 @@ impl Db {
 
     /// Record that a job's branch was pruned, or did not need to be, and
     /// store `envelope` in place of its result when given.
+    /// Replace a finished job's stored envelope, keeping its state and
+    /// times: work collected after the job ended.
+    pub fn replace_envelope(&self, id: &str, envelope: &Envelope) -> DbResult<()> {
+        let env_json = serde_json::to_string(envelope).map_err(|e| e.to_string())?;
+        self.with(|c| {
+            c.execute(
+                "UPDATE jobs SET envelope = ?2 WHERE id = ?1",
+                params![id, env_json],
+            )
+            .map(|_| ())
+            .map_err(err)
+        })
+    }
+
     pub fn mark_branch_pruned(&self, id: &str, envelope: Option<&Envelope>) -> DbResult<()> {
         let envelope = envelope
             .map(serde_json::to_string)

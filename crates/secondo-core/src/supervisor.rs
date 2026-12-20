@@ -148,7 +148,7 @@ const UNRECORDED_WORKTREE_GRACE: Duration = Duration::from_secs(600);
 
 /// How long after a job finished cleanup waits before removing a worktree
 /// it left.
-const FINISHED_WORKTREE_GRACE: Duration = Duration::from_secs(60 * 60);
+pub const FINISHED_WORKTREE_GRACE: Duration = Duration::from_secs(60 * 60);
 
 /// The claim file next to a worktree directory.
 fn claim_file(worktree: &Path) -> PathBuf {
@@ -157,11 +157,19 @@ fn claim_file(worktree: &Path) -> PathBuf {
     worktree.with_file_name(name)
 }
 
+/// Collects a leftover worktree before cleanup removes it: given the job
+/// that last worked there, its job directory and the worktree, returns the
+/// job's new envelope when it collected something.
+pub type OrphanCollector<'a> = dyn Fn(&JobRecord, &Path, &Path) -> Option<Envelope> + 'a;
+
 /// What [`Supervisor::cleanup`] did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Cleanup {
     /// Worktree directories removed.
     pub worktrees_removed: usize,
+    /// Worktrees of jobs whose server went away, collected into a branch
+    /// before they were removed.
+    pub worktrees_collected: usize,
     /// `secondo/*` branches deleted.
     pub branches_deleted: usize,
     /// Branches past their TTL kept because they moved or are checked out.
@@ -281,6 +289,27 @@ impl Supervisor {
     /// [`Supervisor::cleanup`], removing the worktree of a job only once it
     /// finished `grace` ago.
     pub fn cleanup_with(&self, branch_ttl: Option<Duration>, grace: Duration) -> Cleanup {
+        self.cleanup_inner(branch_ttl, grace, None)
+    }
+
+    /// [`Supervisor::cleanup`], first handing each leftover worktree of a
+    /// finished job to `collector`, which may collect it (for a job whose
+    /// server went away before it could) and return the job's new envelope.
+    pub fn cleanup_collecting(
+        &self,
+        branch_ttl: Option<Duration>,
+        grace: Duration,
+        collector: &OrphanCollector<'_>,
+    ) -> Cleanup {
+        self.cleanup_inner(branch_ttl, grace, Some(collector))
+    }
+
+    fn cleanup_inner(
+        &self,
+        branch_ttl: Option<Duration>,
+        grace: Duration,
+        collector: Option<&OrphanCollector<'_>>,
+    ) -> Cleanup {
         let grace_ms = i64::try_from(duration_ms(grace)).unwrap_or(i64::MAX);
         let mut report = Cleanup::default();
         let now = now_ms();
@@ -292,7 +321,15 @@ impl Supervisor {
                 if !path.is_dir() || self.worktree_claimed(&path) {
                     continue;
                 }
-                let id = entry.file_name().to_string_lossy().into_owned();
+                // The job that last worked here: a continued job works
+                // under its chain's first job's name, and its claim says
+                // which job it is.
+                let claim = claim_file(&path);
+                let id = std::fs::read_to_string(&claim)
+                    .ok()
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| matches!(self.db.get(c), Ok(Some(_))))
+                    .unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned());
                 let record = self.db.get(&id);
                 let stale = match &record {
                     // Finished a while ago: a job the orphan sweep failed
@@ -323,11 +360,21 @@ impl Supervisor {
                 // Never trust the worktree's own `.git` file to say where its
                 // repository is: the backend could write it.
                 match record {
-                    Ok(Some(record)) => crate::git::remove_worktree(&repository(&record), &path),
+                    Ok(Some(record)) => {
+                        if let Some(collect) = collector
+                            && let Some(envelope) =
+                                collect(&record, &job_dir(&self.state_dir, &id), &path)
+                            && self.db.replace_envelope(&id, &envelope).is_ok()
+                        {
+                            report.worktrees_collected += 1;
+                        }
+                        crate::git::remove_worktree(&repository(&record), &path);
+                    }
                     _ => {
                         let _ = std::fs::remove_dir_all(&path);
                     }
                 }
+                let _ = std::fs::remove_file(&claim);
                 report.worktrees_removed += 1;
             }
         }

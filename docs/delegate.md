@@ -105,7 +105,11 @@ failed command, read from its "Exit code N" message. `status` is
 (still running when the job stopped).
 
 When a server starts, it removes worktree directories that jobs left behind
-(a killed server, say) an hour after the job ended, and deletes the `secondo/<job-id>` branches of
+(a killed server, say) an hour after the job ended. Before it removes the
+worktree of a delegate job whose server exited mid-run, it collects what
+the run left there into `secondo/<job-id>`, as a cancel or timeout would,
+and `secondo_job_result` then shows the branch with a warning that it was
+collected late. It also deletes the `secondo/<job-id>` branches of
 delegate jobs that finished more than `[delegate] branch_ttl_days` ago
 (default 7, user config only, 0 keeps them). A branch that moved past the
 commit secondo made, or that is checked out, rebased or bisected, is kept. A
