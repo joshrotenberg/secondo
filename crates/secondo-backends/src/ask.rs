@@ -646,7 +646,7 @@ pub(crate) fn claude_job(req: AskRequest) -> AskJob {
             program: req.program.clone(),
             args,
             // Claude Code sets its own TMPDIR inside its sandbox, which
-            // allows `/tmp/claude-<uid>`; see the README.
+            // allows `/tmp/claude-<uid>`; see docs/delegate.md.
             env: Vec::new(),
             cwd: req.workspace.clone(),
             stdin: Some(req.prompt),

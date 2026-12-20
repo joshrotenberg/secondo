@@ -40,7 +40,7 @@ cargo test
 | `crates/secondo-backends/` | Backend trait; Claude Code and Codex adapters |
 | `crates/secondo-hooks/` | Host hook event types, delivery rules, gate and plan-review logic |
 | `docs/adr/` | Architecture decision records, managed with `adrs` |
-| `docs/` | Internal notes, not published |
+| `docs/` | User reference (linked from the README), testing and live-run notes |
 
 ## Decisions
 
