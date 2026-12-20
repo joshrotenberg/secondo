@@ -157,10 +157,21 @@ fn claim_file(worktree: &Path) -> PathBuf {
     worktree.with_file_name(name)
 }
 
-/// Collects a leftover worktree before cleanup removes it: given the job
-/// that last worked there, its job directory and the worktree, returns the
-/// job's new envelope when it collected something.
-pub type OrphanCollector<'a> = dyn Fn(&JobRecord, &Path, &Path) -> Option<Envelope> + 'a;
+/// Collects a leftover worktree before cleanup removes it, given the job
+/// that last worked there, its job directory and the worktree.
+pub type OrphanCollector<'a> = dyn Fn(&JobRecord, &Path, &Path) -> Collected + 'a;
+
+/// What an [`OrphanCollector`] did.
+#[derive(Debug)]
+pub enum Collected {
+    /// Nothing to collect: remove the worktree.
+    Nothing,
+    /// Collected: store this envelope for the job, then remove the worktree.
+    Stored(Envelope),
+    /// Collecting failed: store this envelope (which says so) and keep the
+    /// worktree, to try again at the next cleanup.
+    Failed(Envelope),
+}
 
 /// What [`Supervisor::cleanup`] did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +181,8 @@ pub struct Cleanup {
     /// Worktrees of jobs whose server went away, collected into a branch
     /// before they were removed.
     pub worktrees_collected: usize,
+    /// Worktrees kept because collecting them failed.
+    pub worktrees_kept: usize,
     /// `secondo/*` branches deleted.
     pub branches_deleted: usize,
     /// Branches past their TTL kept because they moved or are checked out.
@@ -321,14 +334,9 @@ impl Supervisor {
                 if !path.is_dir() || self.worktree_claimed(&path) {
                     continue;
                 }
-                // The job that last worked here: a continued job works
-                // under its chain's first job's name, and its claim says
-                // which job it is.
                 let claim = claim_file(&path);
-                let id = std::fs::read_to_string(&claim)
-                    .ok()
-                    .map(|c| c.trim().to_string())
-                    .filter(|c| matches!(self.db.get(c), Ok(Some(_))))
+                let id = self
+                    .worktree_owner(&path)
                     .unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned());
                 let record = self.db.get(&id);
                 let stale = match &record {
@@ -361,12 +369,36 @@ impl Supervisor {
                 // repository is: the backend could write it.
                 match record {
                     Ok(Some(record)) => {
-                        if let Some(collect) = collector
-                            && let Some(envelope) =
-                                collect(&record, &job_dir(&self.state_dir, &id), &path)
-                            && self.db.replace_envelope(&id, &envelope).is_ok()
-                        {
-                            report.worktrees_collected += 1;
+                        // A backend still running (its server died before
+                        // stopping it) may still be writing here.
+                        if record.pid.is_some_and(crate::alive) {
+                            continue;
+                        }
+                        // Hold the worktree while collecting, so another
+                        // server's cleanup or a continuation cannot take it.
+                        let lock = format!("cleanup-{}", self.server_id);
+                        if self.claim_worktree(&path, &lock).is_err() {
+                            continue;
+                        }
+                        let keep = |envelope: &Envelope| {
+                            let _ = self.db.replace_envelope(&id, envelope);
+                            // The claim names the job again, for next time.
+                            let _ = std::fs::write(&claim, &id);
+                        };
+                        match collector.map(|c| c(&record, &job_dir(&self.state_dir, &id), &path)) {
+                            Some(Collected::Stored(envelope)) => {
+                                if self.db.replace_envelope(&id, &envelope).is_err() {
+                                    let _ = std::fs::write(&claim, &id);
+                                    continue;
+                                }
+                                report.worktrees_collected += 1;
+                            }
+                            Some(Collected::Failed(envelope)) => {
+                                keep(&envelope);
+                                report.worktrees_kept += 1;
+                                continue;
+                            }
+                            Some(Collected::Nothing) | None => {}
                         }
                         crate::git::remove_worktree(&repository(&record), &path);
                     }
@@ -460,6 +492,22 @@ impl Supervisor {
     /// Release a claim made by [`Supervisor::claim_worktree`].
     pub fn release_worktree(path: &Path) {
         let _ = std::fs::remove_file(claim_file(path));
+    }
+
+    /// The recorded job a worktree's claim names: the job that last worked
+    /// there, since a continued job works under its chain's first job's
+    /// name.
+    pub fn worktree_owner(&self, path: &Path) -> Option<String> {
+        std::fs::read_to_string(claim_file(path))
+            .ok()
+            .map(|c| c.trim().to_string())
+            .filter(|c| matches!(self.db.get(c), Ok(Some(_))))
+    }
+
+    /// Replace a finished job's stored envelope: work collected after the
+    /// job ended.
+    pub fn store_envelope(&self, id: &str, envelope: &Envelope) -> Result<(), String> {
+        self.db.replace_envelope(id, envelope)
     }
 
     /// Whether a live claim holds `path`: its job is running, or has no

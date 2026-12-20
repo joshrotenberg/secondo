@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use secondo_backends::BackendKind;
 use secondo_backends::ask::{AskRequest, Write, ask_job};
 use secondo_core::git::{self, DelegateStart};
-use secondo_core::{Envelope, ErrorCode, ErrorInfo, JobRequest};
+use secondo_core::{Collected, Envelope, ErrorCode, ErrorInfo, JobRequest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tower_mcp::extract::Context;
@@ -472,6 +472,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     let worktree = match &cont {
         Some(c) => {
             let wt = sup.worktree_dir(&c.chain_root);
+            let earlier = sup.worktree_owner(&wt);
             if sup.claim_worktree(&wt, &id).is_err() {
                 let _ = std::fs::remove_dir_all(&dir);
                 return Err(ErrorInfo::new(
@@ -483,7 +484,40 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                 ));
             }
             if wt.exists() {
-                // A leftover of a job that ended without removing it.
+                // A leftover of a job that ended without removing it: its
+                // work is collected first, as cleanup would.
+                let owner = earlier
+                    .as_deref()
+                    .and_then(|e| sup.record(e).ok())
+                    .filter(|r| r.info.state.is_terminal());
+                if let Some(owner) = owner
+                    && let Ok(job_dir) = sup.job_dir(&owner.info.id)
+                {
+                    match collect_orphan(&owner, &job_dir, &wt) {
+                        Collected::Stored(envelope) => {
+                            let _ = sup.store_envelope(&owner.info.id, &envelope);
+                        }
+                        Collected::Failed(envelope) => {
+                            let _ = sup.store_envelope(&owner.info.id, &envelope);
+                            let _ = std::fs::write(
+                                wt.with_file_name(format!("{}.claim", c.chain_root)),
+                                &owner.info.id,
+                            );
+                            let _ = std::fs::remove_dir_all(&dir);
+                            return Err(ErrorInfo::new(
+                                ErrorCode::InvalidArgument,
+                                format!(
+                                    "job {} left work at {} that could not be collected, so \
+                                     it was not continued; see secondo_job_result for {}",
+                                    owner.info.id,
+                                    wt.display(),
+                                    owner.info.id
+                                ),
+                            ));
+                        }
+                        Collected::Nothing => {}
+                    }
+                }
                 git::remove_worktree(&workspace, &wt);
             }
             wt
@@ -623,7 +657,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         if let Some(job_dir) = diff_path.parent() {
             record_commands(backend, job_dir, &job_id, envelope);
         }
-        collect(
+        let _ = collect(
             &collect_start,
             origin.as_ref(),
             &result_copy,
@@ -684,57 +718,92 @@ struct CollectPlan {
 }
 
 /// Collect the worktree of a delegate job whose server went away before it
-/// could, as cleanup is about to remove it. Returns the job's new envelope,
-/// or `None` when there is nothing to do: not a delegate job, already
-/// collected, or the plan names another worktree.
+/// could, as cleanup or a continuation is about to remove it. Nothing to
+/// do when it is not a delegate job, was collected already, or its plan
+/// names another worktree.
 pub(crate) fn collect_orphan(
     record: &secondo_core::db::JobRecord,
     job_dir: &Path,
     worktree: &Path,
-) -> Option<Envelope> {
+) -> Collected {
     if record.info.kind != "delegate" {
-        return None;
+        return Collected::Nothing;
     }
-    let envelope = record.envelope.clone()?;
+    let Some(envelope) = record.envelope.clone() else {
+        return Collected::Nothing;
+    };
     // Collected already: its result has `branch` (null when nothing
-    // changed), or collecting failed and said so.
-    let result = envelope.result.as_ref();
-    if result.is_some_and(|r| r.get("branch").is_some())
+    // changed), or its own server tried and said why it could not.
+    if envelope
+        .result
+        .as_ref()
+        .is_some_and(|r| r.get("branch").is_some())
         || envelope
             .warnings
             .iter()
-            .any(|w| w.starts_with("could not collect the changes"))
+            .any(|w| w.starts_with(COLLECT_FAILED))
     {
-        return None;
+        return Collected::Nothing;
     }
-    let plan: CollectPlan =
-        serde_json::from_str(&std::fs::read_to_string(job_dir.join(COLLECT_PLAN)).ok()?).ok()?;
-    let same = |a: &Path, b: &Path| {
-        std::fs::canonicalize(a)
-            .ok()
-            .zip(std::fs::canonicalize(b).ok())
-            .is_some_and(|(a, b)| a == b)
+    let Some(plan) = std::fs::read_to_string(job_dir.join(COLLECT_PLAN))
+        .ok()
+        .and_then(|t| serde_json::from_str::<CollectPlan>(&t).ok())
+    else {
+        return Collected::Nothing;
     };
-    if !same(&plan.start.worktree, worktree) {
-        return None;
-    }
-    let mut envelope = envelope;
     let id = &record.info.id;
-    collect(
+    let failed = |mut envelope: Envelope, why: String| {
+        let warning = format!(
+            "the server that ran this job exited before it finished, and what the run left at \
+             {} could not be collected ({why}); the worktree is kept and collecting is tried \
+             again at the next cleanup",
+            worktree.display()
+        );
+        if !envelope.warnings.contains(&warning) {
+            envelope.warnings.push(warning);
+        }
+        Collected::Failed(envelope)
+    };
+    // The directory itself, never a link put in its place.
+    if std::fs::symlink_metadata(worktree).is_ok_and(|m| m.file_type().is_symlink()) {
+        return failed(envelope, "the worktree path is a symlink".to_string());
+    }
+    let same = std::fs::canonicalize(&plan.start.worktree)
+        .ok()
+        .zip(std::fs::canonicalize(worktree).ok())
+        .is_some_and(|(a, b)| a == b);
+    if !same {
+        return Collected::Nothing;
+    }
+    let branch = format!("secondo/{id}");
+    // Its server made the branch, then went away before storing the
+    // result: keep the branch as it is, which may have moved since.
+    if git::resolve_commit(&plan.start.repo_root, &format!("refs/heads/{branch}")).is_some() {
+        let mut envelope = envelope;
+        envelope.warnings.push(format!(
+            "the server that ran this job exited after making {branch} but before recording it; \
+             the branch was kept as it is"
+        ));
+        return Collected::Stored(envelope);
+    }
+    let mut collected = envelope.clone();
+    if let Err(why) = collect(
         &plan.start,
         plan.origin.as_ref(),
         &plan.worktree_copy,
-        &format!("secondo/{id}"),
+        &branch,
         id,
         &job_dir.join("diff.patch"),
-        &mut envelope,
-    );
-    envelope.warnings.push(
+        &mut collected,
+    ) {
+        return failed(envelope, why);
+    }
+    collected.warnings.push(
         "the server that ran this job exited before it finished; what the run left in the \
-         worktree was collected later, when the worktree was cleaned up"
+         worktree was collected later"
             .to_string(),
     );
-    Some(envelope)
+    Collected::Stored(collected)
 }
 
 /// Commit what the backend left, and put the branch, changed files and how
@@ -785,6 +854,9 @@ fn record_commands(backend: BackendKind, job_dir: &Path, job_id: &str, envelope:
     }
 }
 
+/// The start of the warning [`collect`] adds when it fails.
+const COLLECT_FAILED: &str = "could not collect the changes";
+
 fn collect(
     start: &DelegateStart,
     origin: Option<&Origin>,
@@ -793,7 +865,7 @@ fn collect(
     job_id: &str,
     diff_path: &Path,
     envelope: &mut Envelope,
-) {
+) -> Result<(), String> {
     let message = format!("secondo delegate {job_id}");
     let fields = match git::collect_delegate(start, branch, &message, diff_path) {
         Ok(changes) => {
@@ -883,8 +955,8 @@ fn collect(
         Err(e) => {
             envelope
                 .warnings
-                .push(format!("could not collect the changes: {}", e.message));
-            return;
+                .push(format!("{COLLECT_FAILED}: {}", e.message));
+            return Err(e.message);
         }
     };
     let result = envelope.result.get_or_insert_with(|| json!({}));
@@ -894,6 +966,7 @@ fn collect(
     if let (Some(obj), Value::Object(add)) = (result.as_object_mut(), fields) {
         obj.extend(add);
     }
+    Ok(())
 }
 
 /// `git apply` from the repository root, wherever it is run: from a
