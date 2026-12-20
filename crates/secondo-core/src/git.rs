@@ -1401,58 +1401,32 @@ pub fn collect_delegate(
     // changed .gitignore. Nothing under them was tracked at the base.
     let mut left_out_under_copies = Vec::new();
     if !start.copied.is_empty() {
-        // Copied names are paths, not patterns (`cache[1].dat` must not
-        // match a `cache1.dat` the run made), and go on stdin: a long list
-        // would pass Windows' command-line limit.
-        let mut pathspecs = Vec::new();
-        for p in &start.copied {
-            pathspecs.extend_from_slice(git_spelling(p).as_bytes());
-            pathspecs.push(0);
+        // Copied names are paths, not patterns: `cache[1].dat` must not
+        // match a `cache1.dat` the run made. They go in batches, so a long
+        // list stays under Windows' command-line limit; as arguments, git
+        // applies its own filename normalization to them.
+        let literal = [("GIT_LITERAL_PATHSPECS", "1")];
+        let paths: Vec<String> = start.copied.iter().map(|p| git_spelling(p)).collect();
+        for batch in paths.chunks(COPIED_PATHS_PER_CALL) {
+            // What the run made there: staged files that are not a plain
+            // copy of the workspace's file.
+            // Against the base, where nothing under them was tracked, so
+            // files the run committed itself count too.
+            let mut args = vec!["diff", "--cached", "--name-only", "-z", &start.base, "--"];
+            args.extend(batch.iter().map(String::as_str));
+            let staged =
+                run_wt(&args, &literal).map_err(|e| fail("git diff --cached failed", e))?;
+            left_out_under_copies.extend(
+                staged
+                    .split('\0')
+                    .filter(|n| !n.is_empty())
+                    .filter(|n| !same_entry(&wt.join(n), &root.join(n)))
+                    .map(str::to_string),
+            );
+            let mut args = vec!["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--"];
+            args.extend(batch.iter().map(String::as_str));
+            run_wt(&args, &literal).map_err(|e| fail("git rm --cached failed", e))?;
         }
-        let literal = in_wt(&[("GIT_LITERAL_PATHSPECS", "1")]);
-        let literal: Vec<(&str, &str)> = literal.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        // What the run made there: staged files that are not a plain copy
-        // of the workspace's file.
-        // Against the base, where nothing under them was tracked, so files
-        // the run committed itself count too.
-        let copied: Vec<String> = start.copied.iter().map(|p| git_spelling(p)).collect();
-        let under_copy = |n: &str| {
-            copied.iter().any(|c| {
-                n == c
-                    || (n.len() > c.len()
-                        && n.starts_with(c.as_str())
-                        && n.as_bytes()[c.len()] == b'/')
-            })
-        };
-        let staged = git_raw(
-            wt,
-            &["diff", "--cached", "--name-only", "-z", &start.base],
-            &literal,
-            None,
-        )
-        .map_err(|e| fail("git diff --cached failed", e))?;
-        left_out_under_copies = String::from_utf8_lossy(&staged)
-            .split('\0')
-            .filter(|n| under_copy(n))
-            .filter(|n| !n.is_empty())
-            .filter(|n| !same_entry(&wt.join(n), &root.join(n)))
-            .map(str::to_string)
-            .collect();
-        git_raw(
-            wt,
-            &[
-                "rm",
-                "-r",
-                "-q",
-                "--cached",
-                "--ignore-unmatch",
-                "--pathspec-from-file=-",
-                "--pathspec-file-nul",
-            ],
-            &literal,
-            Some(&pathspecs),
-        )
-        .map_err(|e| fail("git rm --cached failed", e))?;
     }
     // Leave out links into the caller's .git, home directory and so on, so
     // taking the result cannot create them: a new one is unstaged, a
@@ -1595,6 +1569,10 @@ fn git_spelling(p: &Path) -> String {
         s.into_owned()
     }
 }
+
+/// Copied paths per git call at collection, to stay under Windows'
+/// command-line limit.
+const COPIED_PATHS_PER_CALL: usize = 100;
 
 /// The most `.worktreeinclude` matches a delegate job copies.
 pub const MAX_WORKTREE_INCLUDE: usize = 1000;
@@ -1796,21 +1774,13 @@ pub fn copy_ignored(start: &DelegateStart, paths: &[PathBuf]) -> (Vec<PathBuf>, 
     for rel in paths {
         let shown = git_spelling(rel);
         let src = start.repo_root.join(rel);
-        // Inside a path copied already: that copy brought it. A symlink
-        // asked for by name is copied as what it points to, as it would be
-        // on its own, in place of the link the directory copy made.
+        // Inside a directory copied already (a `.worktreeinclude` match
+        // under a worktree_copy path): that copy brought it.
         if copied
             .iter()
             .any(|c: &PathBuf| rel != c && rel.starts_with(c))
         {
-            let link = std::fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_symlink());
-            let dst = wt.join(rel);
-            if !link
-                || !std::fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink())
-                || std::fs::remove_file(&dst).is_err()
-            {
-                continue;
-            }
+            continue;
         }
         // A directory pattern (`node_modules/`) matches a path that does not
         // exist in the worktree yet only with the trailing slash.

@@ -418,6 +418,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     if config.worktree_include() {
         let ws = workspace.clone();
         let asked_paths = copy_paths.clone();
+        let asked = copy.clone();
         let (found, warnings) = tokio::task::spawn_blocking(move || {
             let (matches, mut warnings) = git::worktree_include(&ws)?;
             let matches: Vec<String> = matches
@@ -427,6 +428,13 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
             let mut found = Vec::new();
             for (p, checked) in git::check_worktree_copy_each(&ws, &matches)? {
                 match checked {
+                    // Holds a path asked for by name, which would take its
+                    // place: the asked-for path wins, as it always has.
+                    Ok(Some(path)) if asked.iter().any(|a| a.starts_with(&path)) => {
+                        warnings.push(format!(
+                            ".worktreeinclude match `{p}` was not copied because worktree_copy names a path inside it; list `{p}` in worktree_copy to copy all of it"
+                        ))
+                    }
                     Ok(Some(path)) => found.push(path),
                     Ok(None) => {}
                     Err(e) => warnings.push(format!(
@@ -445,9 +453,6 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                 copy.push(f);
             }
         }
-        // A directory before what is inside it, so an asked-for file does
-        // not take the place of the included directory that holds it.
-        copy.sort_by_key(|p| p.components().count());
     }
     let packed = crate::context::pack(
         &sup,
