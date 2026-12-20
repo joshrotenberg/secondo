@@ -23,6 +23,10 @@ pub enum Scope {
     Repository,
 }
 
+/// The settings whose value is a list of strings. `SetRequest::value`'s
+/// description names them too; a test keeps the two in step.
+const LIST_KEYS: [&str; 2] = ["backends", "delegate.worktree_copy"];
+
 /// A change to one setting.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(extend("additionalProperties" = false))]
@@ -31,8 +35,8 @@ pub struct SetRequest {
     /// `hooks.stop_review`, `review.codex.effort`.
     pub key: String,
     /// The new value: a string, number or boolean, or a list of strings
-    /// for `delegate.worktree_copy`. `null`, or leaving it out, removes the
-    /// key.
+    /// for `backends` and `delegate.worktree_copy`. `null`, or leaving it
+    /// out, removes the key.
     #[serde(default)]
     pub value: Value,
     /// The file to change. Default `user`. `max_jobs`, `idle_timeout_seconds`,
@@ -265,7 +269,7 @@ fn to_value(value: &Value) -> Result<Option<toml_edit::Value>, ErrorInfo> {
             (None, Some(f)) => f.into(),
             _ => return Err(invalid(format!("value {n} is out of range"))),
         },
-        // Lists of strings, for `delegate.worktree_copy`.
+        // Lists of strings, for the keys in `LIST_KEYS`.
         Value::Array(items) => {
             let mut list = toml_edit::Array::new();
             for item in items {
@@ -326,8 +330,7 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
     let mut doc: toml_edit::DocumentMut = old_text
         .parse()
         .map_err(|e| invalid(format!("{} is not valid TOML: {e}", path.display())))?;
-    // `delegate.worktree_copy` is the one setting that takes a list.
-    if req.value.is_array() && !["delegate.worktree_copy", "backends"].contains(&req.key.as_str()) {
+    if req.value.is_array() && !LIST_KEYS.contains(&req.key.as_str()) {
         return Err(invalid(format!(
             "{} does not take a list; only backends and delegate.worktree_copy do",
             req.key
@@ -566,6 +569,21 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), ErrorInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The schema an agent reads names every setting that takes a list.
+    #[test]
+    fn the_value_description_names_every_list_setting() {
+        let schema = serde_json::to_value(schemars::schema_for!(SetRequest)).unwrap();
+        let description = schema["properties"]["value"]["description"]
+            .as_str()
+            .unwrap();
+        for key in LIST_KEYS {
+            assert!(
+                description.contains(&format!("`{key}`")),
+                "{key}: {description}"
+            );
+        }
+    }
 
     #[test]
     fn set_takes_a_list_of_strings_for_worktree_copy() {
