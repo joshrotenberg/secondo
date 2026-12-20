@@ -23,6 +23,14 @@ commands. Both run the `secondo` on your `PATH`.
 In a Claude Code session: `/plugin marketplace add joshrotenberg/secondo`,
 then `/plugin install secondo@secondo`.
 
+`secondo plugin install --host claude|codex|all` runs the marketplace and
+install commands (`--dry-run` prints them; `all` means every host found on
+`PATH`). Running it again is safe. `--scope user|project|local` picks Claude
+Code's settings scope. `secondo plugin uninstall --host claude|codex|all`
+removes the plugin and its marketplace, and `secondo doctor` shows what is
+installed. Any other MCP client: `secondo plugin install --host other`
+prints the server entry to add.
+
 Codex runs plugin hooks only after you trust them in `/hooks`. The Codex
 plugin's MCP entry sets `default_tools_approval_mode = "approve"` and a tool
 timeout above the longest wait.
@@ -93,9 +101,9 @@ same snapshot and maps its findings into the same schema. It always runs on
 Codex: when the configured or default backend is Claude Code, the review moves
 to Codex and the result warns; an explicit `backend: "claude"` with
 `native: true` is refused. `native = true` in config applies only to reviews
-whose named, configured or default backend is Codex, and in 0.1.0 it needs
-Codex installed: without it the review fails with `backend_missing`
-([#268](https://github.com/joshrotenberg/secondo/issues/268)). Codex's reviewer reports no confidence or
+that would run on Codex anyway: the named or configured backend, or the
+default choice among the installed backends. Without Codex installed, the
+review runs on Claude Code without `native`. Codex's reviewer reports no confidence or
 recommendation field, and it takes no instructions together with a commit or
 base, so `focus`, `context`, `context_paths` and `from_job` are dropped with a
 warning.

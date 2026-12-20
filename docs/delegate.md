@@ -39,8 +39,16 @@ backend starts, up to 200,000 files or 120 seconds. A path that leaves the
 workspace or names `.git` is refused. A path that the job's base commit does
 not ignore, that has tracked files, or whose place in the worktree is taken
 is skipped with a warning. Copies never go in the job's commit, even if the
-run edits `.gitignore`. Inside a copied directory only files, directories
-and, on Unix, symlinks are copied.
+run edits `.gitignore`. Files the run creates or changes under a copied
+path are left out too: those that would otherwise have been committed
+(the run unignored or force-added them) are named in a warning, and those
+that stay ignored are dropped like any ignored file. Inside a copied
+directory only files, directories and, on Unix, symlinks are copied. The
+result lists the paths the call asked for as `worktree_copy`, and a
+`continue_from` job copies them again (plus any it adds, and the config's
+paths as the config reads now), checked against the earlier job's result:
+a path that result no longer ignores, or that no longer passes the checks
+above, is skipped with a warning.
 
 When the job ends, secondo commits what is left in the worktree to the branch
 `secondo/<job-id>`, removes the worktree and keeps the branch. The result adds
@@ -58,12 +66,19 @@ resumes that job's backend session in a fresh worktree at the same path
 result. The new work goes on a new branch on top of the earlier one; the
 result names `continued_from`, and its `take` brings in the whole chain.
 The backend and workspace come from the earlier job, and `base` and
-`include_uncommitted` do not apply. A chain is linear: a job can be
-continued once, so continue the latest job in the chain, one at a time. A
-second `continue_from` on the same job is refused and names the job to
-continue instead, and one started while another is still running is
-refused until that one ends. Delegate jobs keep their backend session for
+`include_uncommitted` do not apply. Delegate jobs keep their backend session for
 this, so they show up in the CLI's own session list.
+
+A chain is linear: each job can be continued once. A second continuation
+while the first is still running is refused; once the first finishes,
+continuing the same job again is refused with the ID of the job that
+continued it, so continue that one instead. (A continuation that ended
+before its backend saved a session does not count.) To try two directions
+from one result, start a fresh delegate job for the second with `base` set
+to the earlier job's branch (`secondo/<job-id>`). It starts a new backend
+session, and its `take` covers only its own changes on top of that branch:
+take the earlier job's result first, or merge the new branch, which
+already contains it.
 
 The result also lists the shell commands the backend ran: `commands` (the
 first 100, each with `command` cut to 300 characters, `exit_code` and

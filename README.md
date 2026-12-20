@@ -78,8 +78,8 @@ codex plugin marketplace add joshrotenberg/secondo
 codex plugin add secondo@secondo
 ```
 
-`secondo plugin install --host claude|codex` runs the same commands
-(`--dry-run` prints them).
+`secondo plugin install --host claude|codex|all` runs the same commands
+(`--dry-run` prints them). See [plugins](docs/reference.md#plugins).
 
 Then ask your agent: "ask Codex whether this retry loop can spin forever"
 calls `secondo_ask`; "ask Codex to review my uncommitted changes" calls
