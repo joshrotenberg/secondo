@@ -3436,9 +3436,22 @@ async fn cleanup_removes_leftover_worktrees_and_expired_branches() {
     let early = sup.cleanup(None);
     assert_eq!(early.worktrees_removed, 0, "{early:?}");
     assert!(leftover.exists());
-    let report = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
-    assert_eq!(report.worktrees_removed, 1, "{report:?}");
+    // A worktree whose claim lock looks held is left for the next cleanup.
+    // Here the lock can look held for a moment after the cleanup above
+    // released it: a child another test forks in that moment holds a copy
+    // of the lock's file descriptor until it execs (#397). So retry.
+    let mut removed = 0;
+    for _ in 0..50 {
+        removed += sup.cleanup_with(None, Duration::ZERO).worktrees_removed;
+        if removed > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(removed, 1, "the leftover worktree is removed");
     assert!(!leftover.exists());
+    let report = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
+    assert_eq!(report.worktrees_removed, 0, "{report:?}");
     assert!(starting.exists());
     assert_eq!(report.branches_deleted, 1, "{report:?}");
     assert_eq!(report.branches_kept, 1, "{report:?}");
