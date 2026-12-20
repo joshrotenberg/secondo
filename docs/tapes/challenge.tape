@@ -30,6 +30,9 @@ Show
 Type 'secondo_challenge backend=claude model=haiku max_findings=2 subject={"text":"Cache every page() result in memory for an hour, keyed by page number"}'
 Sleep 500ms
 Enter
-Sleep 35s
+# Wait for the job line, not a fixed time. If the shell exited at the
+# PATH check above, this times out and vhs fails.
+Wait+Screen@120s /job j-[0-9a-f]+ on claude: completed/
+Sleep 2s
 Screenshot docs/media/challenge.png
 Sleep 500ms

@@ -4,6 +4,10 @@
 set -euo pipefail
 
 dir=${1:-/tmp/secondo-demo}
+case $dir in
+/tmp/secondo-demo*) ;;
+*) echo "demo-repo.sh: refusing $dir; use a path under /tmp/secondo-demo" >&2; exit 1 ;;
+esac
 rm -rf "$dir"
 mkdir -p "$dir"
 cd "$dir"

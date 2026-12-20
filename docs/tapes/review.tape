@@ -34,7 +34,10 @@ Sleep 2s
 Type "secondo_review backend=claude model=haiku"
 Sleep 600ms
 Enter
-Sleep 28s
+# Wait for the job line, not a fixed time. If the shell exited at the
+# PATH check above, this times out and vhs fails.
+Wait+Screen@120s /job j-[0-9a-f]+ on claude: completed/
+Sleep 2s
 
 Type "quit"
 Enter
