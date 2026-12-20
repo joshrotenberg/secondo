@@ -14,15 +14,14 @@ already have installed and signed in to, in either direction: Codex can review
 Claude's work, Claude can review Codex's, or either can review itself in a
 fresh context.
 
-- **Same tools everywhere.** The tools are MCP, so they work the same in
-  Claude Code, in Codex and in any other MCP client.
-- **One result shape.** Every review returns the same findings schema, from
-  every backend, with a note of what was read and what was skipped.
-- **Your tree stays yours.** Write-enabled work runs in a temporary git
-  worktree and comes back as a diff and a branch. Nothing is applied.
-- **No leftover processes.** Every agent process belongs to a job and dies
-  with it.
-- **No runtime.** One binary for macOS, Linux and Windows. No Node or Python.
+- The tools are MCP, so they work the same in Claude Code, Codex and any
+  other MCP client.
+- Every review returns the same findings schema from every backend, with a
+  list of what was read and what was skipped.
+- Write-enabled work runs in a temporary git worktree and comes back as a
+  diff and a branch. Nothing is applied to your tree.
+- Every agent process belongs to a job and is killed with it.
+- One binary for macOS, Linux and Windows. No Node or Python.
 
 `secondo_delegate` is experimental in 0.1: its arguments and result may
 change in a 0.1.x release.
