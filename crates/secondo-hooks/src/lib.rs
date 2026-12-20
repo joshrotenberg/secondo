@@ -228,13 +228,9 @@ pub fn more_line(n: usize) -> String {
     )
 }
 
-/// The JSON a hook prints to add `lines` to the agent's context, or `None`
-/// when there is nothing to say. The text is cut to fit
-/// [`MAX_OUTPUT_BYTES`].
-/// What the stop gate asks the agent to do.
-pub const STOP_REVIEW_REASON: &str = "secondo stop review: this turn left uncommitted changes. \
-Call secondo_review (target working_tree) and wait for it, then fix the findings that hold up \
-and say why you leave any others.";
+/// Why the stop gate blocks; the request that follows depends on the
+/// report level.
+pub const STOP_REVIEW_REASON: &str = "secondo stop review: this turn left uncommitted changes.";
 
 /// The line note mode adds to the next prompt's context.
 pub const STOP_REVIEW_NOTE: &str = "secondo: the last turn left uncommitted changes that were not \
@@ -379,6 +375,9 @@ pub fn stop_block(reason: &str, system_message: &str) -> String {
     json!({"decision": "block", "reason": reason, "systemMessage": system_message}).to_string()
 }
 
+/// The JSON a hook prints to add `lines` to the agent's context, or `None`
+/// when there is nothing to say. The text is cut to fit
+/// [`MAX_OUTPUT_BYTES`].
 pub fn output(event_name: &str, lines: &[String]) -> Option<String> {
     output_with(event_name, lines, &[])
 }
