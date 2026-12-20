@@ -1134,7 +1134,12 @@ fn pruned_envelope(record: &JobRecord, diff: &Path, deleted: bool) -> Option<Env
     let mut envelope = record.envelope.clone()?;
     let result = envelope.result.as_mut()?;
     let branch = result["branch"].as_str()?.to_string();
-    let mut take = vec![format!("git apply '{}'", diff.display())];
+    // From the repository root: from a subdirectory, plain `git apply`
+    // skips every path outside it and exits 0.
+    let mut take = vec![format!(
+        "git -C \"$(git rev-parse --show-toplevel)\" apply '{}'",
+        diff.display()
+    )];
     if result["includes_uncommitted"].as_bool() == Some(true) {
         take.push(
             "The diff starts from a snapshot of your uncommitted changes, so apply it to a \
