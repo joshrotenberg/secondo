@@ -1568,6 +1568,49 @@ async fn stop_gate_sees_edits_in_new_directories_and_from_subdirectories() {
 }
 
 #[tokio::test]
+async fn stop_gate_ignores_changes_made_before_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\n",
+    )
+    .unwrap();
+    let event = |name: &str| {
+        json!({"session_id": "s-1", "cwd": work, "hook_event_name": name,
+            "source": "startup", "stop_hook_active": false})
+    };
+    let gates = || {
+        hook(dir.path(), "claude", &event("Stop"), &[])
+            .0
+            .contains("block")
+    };
+    // work_repo leaves uncommitted changes: the user's, from before.
+    hook(dir.path(), "claude", &event("SessionStart"), &[]);
+    assert!(!gates(), "a turn that changed nothing");
+    // A resume or compaction does not move the baseline.
+    std::fs::write(work.join("notes.txt"), "the session's edit\n").unwrap();
+    let mut resume = event("SessionStart");
+    resume["source"] = json!("compact");
+    hook(dir.path(), "claude", &resume, &[]);
+    assert!(gates(), "the session changed the tree");
+    assert!(!gates(), "same changes again");
+
+    // A session that starts clean gates its first change.
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-q", "-m", "clean"]);
+    let start = json!({"session_id": "s-2", "cwd": work, "hook_event_name": "SessionStart",
+        "source": "startup"});
+    hook(dir.path(), "claude", &start, &[]);
+    std::fs::write(work.join("notes.txt"), "new\n").unwrap();
+    let stop = json!({"session_id": "s-2", "cwd": work, "hook_event_name": "Stop",
+        "stop_hook_active": false});
+    assert!(hook(dir.path(), "claude", &stop, &[]).0.contains("block"));
+    server.close().await;
+}
+
+#[tokio::test]
 async fn stop_gate_asks_for_a_review_once_and_only_when_on() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());

@@ -74,7 +74,9 @@ fn handle(host: Host) -> Option<String> {
     // Note mode delivers through UserPromptSubmit even with the inbox off.
     let noting = stop_mode == StopReview::Note && host == Host::Claude;
     let wanted = match kind {
-        Kind::SessionStart => session_on || inbox_on,
+        Kind::SessionStart => {
+            session_on || inbox_on || (stop_mode != StopReview::Off && host == Host::Claude)
+        }
         Kind::SessionEnd => session_on,
         Kind::Inbox => inbox_on || noting,
         // Codex's block-stop output is unverified, and its plugin registers
@@ -106,6 +108,15 @@ fn handle(host: Host) -> Option<String> {
     let mut lines = Vec::new();
     match kind {
         Kind::SessionStart => {
+            // The stop gate compares with the tree the session started
+            // with, so changes made before it never ask for a review.
+            if stop_mode != StopReview::Off
+                && host == Host::Claude
+                && let Some(id) = &event.session_id
+            {
+                let tree = tree_fingerprint(&cwd).unwrap_or_default();
+                let _ = db.record_stop_baseline(host.as_str(), id, &tree);
+            }
             if session_on && let Some(id) = &event.session_id {
                 let _ = db.record_session(
                     &SessionRecord {

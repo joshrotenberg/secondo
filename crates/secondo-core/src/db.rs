@@ -454,6 +454,22 @@ impl Db {
         })
     }
 
+    /// Record the working tree a session started with, so the stop gate
+    /// fires only on changes the session made. Kept from the first start
+    /// only: a resume or compaction does not move it. `tree` is `""` for a
+    /// clean tree. The gate's interval does not apply to the first stop.
+    pub fn record_stop_baseline(&self, host: &str, session_id: &str, tree: &str) -> DbResult<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO stop_gates (host, session_id, at, tree) VALUES (?1, ?2, 0, ?3)
+                 ON CONFLICT (host, session_id) DO NOTHING",
+                params![host, session_id, tree],
+            )
+            .map(|_| ())
+            .map_err(err)
+        })
+    }
+
     /// Take the stop gate for a host session: true, and the time and tree
     /// recorded, when it has not fired within `interval_ms` and the working
     /// tree `tree` differs from the last gated one. One statement, so two
