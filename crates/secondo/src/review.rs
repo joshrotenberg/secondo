@@ -461,20 +461,46 @@ async fn start_review(
     )?;
     let extra_context = packed.with_context(input.common.context.as_deref());
     let config = app.config(&workspace)?;
+    let host = ctx.client_info().map(|i| i.name);
+    // The backend that would run without `native`: the call's, the
+    // config's, or the provider that is not the host.
+    let configured = input.common.backend.or(config.backend(Verb::Review));
+    let would_run = configured.unwrap_or_else(|| {
+        if host
+            .as_deref()
+            .is_some_and(|h| h.to_ascii_lowercase().contains("codex"))
+        {
+            BackendKind::Claude
+        } else {
+            BackendKind::Codex
+        }
+    });
+    let has_native = |b: BackendKind| secondo_backends::backend(b).capabilities().native_review;
     // `native` from config applies only where a backend with a built-in
     // reviewer would run anyway.
-    let native = input.native.unwrap_or_else(|| {
-        config.native()
-            && input
-                .common
-                .backend
-                .or(config.backend(Verb::Review))
-                .is_none_or(|b| secondo_backends::backend(b).capabilities().native_review)
-    });
-    let host = ctx.client_info().map(|i| i.name);
+    let native = input
+        .native
+        .unwrap_or_else(|| config.native() && has_native(would_run));
+    // A backend with no built-in reviewer gives way to Codex when the call
+    // asks for `native`; say so.
+    let mut switched = None;
     let requested = if native {
         match input.common.backend {
-            None => Some(NATIVE_DEFAULT),
+            None => {
+                if !has_native(would_run) {
+                    let which = if configured.is_some() {
+                        "configured"
+                    } else {
+                        "default"
+                    };
+                    switched = Some(format!(
+                        "native review runs on {}; the {which} backend {} was not used",
+                        NATIVE_DEFAULT.program(),
+                        would_run.program()
+                    ));
+                }
+                Some(NATIVE_DEFAULT)
+            }
             Some(b) if secondo_backends::backend(b).capabilities().native_review => Some(b),
             Some(other) => {
                 return Err(ErrorInfo::new(
@@ -536,6 +562,7 @@ async fn start_review(
         run.extra
             .insert("reviewer".into(), json!("codex exec review"));
     }
+    run.warnings.extend(switched);
     if native && extra_context.is_some() {
         run.warnings.push(
             "`context`, `context_paths` and `from_job` were not passed: codex exec review takes no instructions together with a commit or base"
