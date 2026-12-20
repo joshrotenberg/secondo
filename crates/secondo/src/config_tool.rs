@@ -575,6 +575,8 @@ mod tests {
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(ws.join(".git")).unwrap();
         std::fs::write(ws.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(ws.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(ws.join(".git").join("refs")).unwrap();
         let list = serde_json::json!([".env", "secrets/dev.json"]);
         let out = run(
             Some(&user),
@@ -640,6 +642,8 @@ mod tests {
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(ws.join(".git")).unwrap();
         std::fs::write(ws.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(ws.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(ws.join(".git").join("refs")).unwrap();
         std::fs::write(
             ws.join(".secondo.toml"),
             "default_backend = \"claude\"\n[codex]\nmodel = \"b\"\n",
@@ -669,6 +673,8 @@ mod tests {
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(ws.join(".git")).unwrap();
         std::fs::write(ws.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(ws.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(ws.join(".git").join("refs")).unwrap();
         std::fs::write(ws.join(".secondo.toml"), "wait_seconds = 30\n").unwrap();
 
         let out = run(

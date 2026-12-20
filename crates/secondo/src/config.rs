@@ -532,19 +532,26 @@ pub fn user_path() -> Option<PathBuf> {
 /// The repository config file for a workspace: `.secondo.toml` at the
 /// repository root, or in the workspace when it is not in a repository.
 /// A root is a directory whose `.git` is a file (a linked worktree or
-/// submodule) or a directory with a `HEAD`, as git requires; an empty
-/// `.git` directory, which git does not take for a repository, is passed
-/// over.
+/// submodule) or a git directory: `HEAD` (a file or a link, which may point
+/// at an unborn branch), `objects` and `refs`, as git checks. An empty or
+/// partial `.git` directory, which git does not take for a repository, is
+/// passed over.
 pub fn repo_path(workspace: &Path) -> PathBuf {
     let mut dir = Some(workspace);
     while let Some(d) = dir {
         let git = d.join(".git");
-        if git.is_file() || git.join("HEAD").is_file() {
+        if git.is_file() || is_git_dir(&git) {
             return d.join(REPO_FILE);
         }
         dir = d.parent();
     }
     workspace.join(REPO_FILE)
+}
+
+fn is_git_dir(dir: &Path) -> bool {
+    dir.join("HEAD").symlink_metadata().is_ok()
+        && dir.join("objects").is_dir()
+        && dir.join("refs").is_dir()
 }
 
 fn config_error(message: String) -> ErrorInfo {
@@ -739,9 +746,20 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         // #302: the empty marker is passed over.
         assert_eq!(repo_path(&ws), ws.join(REPO_FILE));
-        // A real repository root, or a linked worktree's `.git` file, counts.
+        // A partial one (HEAD only) is passed over too.
         std::fs::write(outer.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(repo_path(&ws), ws.join(REPO_FILE));
+        // A real repository root, with HEAD a link to an unborn branch, or a
+        // linked worktree's `.git` file, counts.
+        std::fs::create_dir_all(outer.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(outer.join(".git").join("refs")).unwrap();
         assert_eq!(repo_path(&ws), outer.join(REPO_FILE));
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(outer.join(".git").join("HEAD")).unwrap();
+            std::os::unix::fs::symlink("refs/heads/main", outer.join(".git").join("HEAD")).unwrap();
+            assert_eq!(repo_path(&ws), outer.join(REPO_FILE));
+        }
         std::fs::write(ws.join(".git"), "gitdir: /elsewhere\n").unwrap();
         assert_eq!(repo_path(&ws), ws.join(REPO_FILE));
     }
@@ -966,6 +984,8 @@ effort = "xhigh"
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(repo.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(repo.join(".git").join("refs")).unwrap();
         std::fs::create_dir_all(repo.join("sub")).unwrap();
         write(
             &repo,
@@ -1014,6 +1034,8 @@ effort = "low"
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(repo.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(repo.join(".git").join("refs")).unwrap();
         write(
             &repo,
             REPO_FILE,
