@@ -30,12 +30,17 @@ plus a hash of the plugin files, such as `0.2.1+3f9c0a1b2d4e`.
 - Run it again after upgrading secondo to refresh the plugin; `secondo
   doctor` says when the installed plugin differs from the binary.
 - `--dry-run` prints the commands and writes nothing. `all` means every host
-  found on `PATH`. `--scope user|project|local` picks Claude Code's
-  settings scope.
+  found on `PATH`. `--scope user|local` picks Claude Code's settings scope.
+  `--scope project` is refused: it would put a path on this machine in the
+  project's shared settings. A project that wants the plugin for everyone
+  adds the GitHub marketplace instead.
 - A `secondo` marketplace added from GitHub is replaced: Claude Code repoints
   it, and Codex has it removed first.
+- If Codex cannot add the local marketplace after the GitHub one was
+  removed, the GitHub one is added back.
 - `secondo plugin uninstall --host claude|codex|all` removes the plugin and
-  its marketplace, then the plugin files once no host registers them.
+  its marketplace, then the plugin files once no host registers them and
+  Claude Code has no install of secondo left in any project.
 - Any other MCP client: `secondo plugin install --host other` prints the
   server entry to add.
 

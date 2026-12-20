@@ -315,7 +315,7 @@ fn act_on(
     root: &std::path::Path,
     dry_run: bool,
 ) -> Result<Vec<String>, String> {
-    let mut all = steps(host, action, scope, &root.display().to_string());
+    let all = steps(host, action, scope, &root.display().to_string());
     let run = |steps: &[Step]| {
         run_steps(program, steps, dry_run, |args| {
             // The child's stdout is passed on through secondo, so a closed
@@ -343,14 +343,25 @@ fn act_on(
             && !same_dir(std::path::Path::new(&source), root)
         {
             outln!("Replacing the {MARKETPLACE_NAME} marketplace codex has from {source}.");
-            all.insert(
-                0,
-                step(
-                    &["plugin", "marketplace", "remove", MARKETPLACE_NAME],
-                    None,
-                    false,
-                ),
+            let remove = step(
+                &["plugin", "marketplace", "remove", MARKETPLACE_NAME],
+                None,
+                false,
             );
+            run(std::slice::from_ref(&remove))?;
+            return match run(&all) {
+                Ok(w) => Ok(w),
+                // Put the old source back rather than leave none.
+                Err(e) => {
+                    let restore = step(&["plugin", "marketplace", "add", &source], None, false);
+                    match run(std::slice::from_ref(&restore)) {
+                        Ok(_) => Err(format!("{e}; added the {source} marketplace back")),
+                        Err(_) => Err(format!(
+                            "{e}; could not add the {source} marketplace back: run `codex plugin marketplace add {source}`"
+                        )),
+                    }
+                }
+            };
         }
         return run(&all);
     }
@@ -588,6 +599,14 @@ fn root_registered(root: &std::path::Path) -> Option<bool> {
             }
         }
     }
+    // A Claude Code install left in another project may load from `root`
+    // through that project's settings, which are not visible from here.
+    match crate::hosts::claude_installs(crate::hosts::SetupPaths::from_env().claude_dir.as_deref())
+    {
+        Some(v) if !v.is_empty() => return Some(true),
+        Some(_) => {}
+        None => unknown = true,
+    }
     match codex_marketplace_source() {
         Some(Some(s)) if same_dir(std::path::Path::new(&s), root) => return Some(true),
         Some(_) => {}
@@ -625,30 +644,36 @@ fn act(action: Action, hosts: &[Host], scope: Option<Scope>, dry_run: bool) -> E
         }
     };
     let version = crate::plugin_files::plugin_version();
-    // Held until the hosts are done, so two installs do not interleave.
-    let _lock = match action {
-        Action::Install if dry_run => {
-            outln!(
-                "Would write secondo's plugin files ({version}) to {}.",
-                root.display()
-            );
-            None
-        }
-        Action::Install => match crate::plugin_files::install(&root) {
-            Ok(lock) => {
-                outln!(
-                    "Wrote secondo's plugin files ({version}) to {}.",
-                    root.display()
-                );
-                Some(lock)
+    // Held until the hosts are done and the files are written or removed,
+    // so an install and an uninstall do not interleave.
+    let _lock = if dry_run {
+        None
+    } else {
+        match crate::plugin_files::lock(&root) {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                errln!("{cmd}: {e}");
+                return ExitCode::FAILURE;
             }
+        }
+    };
+    match action {
+        Action::Install if dry_run => outln!(
+            "Would write secondo's plugin files ({version}) to {}.",
+            root.display()
+        ),
+        Action::Install => match crate::plugin_files::install(&root) {
+            Ok(()) => outln!(
+                "Wrote secondo's plugin files ({version}) to {}.",
+                root.display()
+            ),
             Err(e) => {
                 errln!("{cmd}: {e}");
                 return ExitCode::FAILURE;
             }
         },
-        Action::Uninstall => None,
-    };
+        Action::Uninstall => {}
+    }
     let mut failed = false;
     for &host in hosts {
         let program = if dry_run {
@@ -765,6 +790,16 @@ pub fn install(host: PluginHost, scope: Option<Scope>, dry_run: bool) -> ExitCod
         PluginHost::Codex => Some(Host::Codex),
         PluginHost::All => None,
     };
+    // The project settings are shared, and the marketplace directory is a
+    // path on this machine.
+    if scope == Some(Scope::Project) && one != Some(Host::Codex) {
+        errln!(
+            "secondo plugin install: --scope project would put a path on this machine in the \
+             project's shared .claude/settings.json; use --scope local for this checkout, or \
+             have the project add the GitHub marketplace (see docs/reference.md#plugins)"
+        );
+        return ExitCode::from(2);
+    }
     run(Action::Install, one, scope, dry_run)
 }
 

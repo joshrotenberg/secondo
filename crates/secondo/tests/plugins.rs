@@ -284,9 +284,18 @@ fn plugin_install_runs_the_host_cli() {
         "{stdout}"
     );
 
-    // With a project scope, nothing is left to act on: a failure.
+    // A project scope would put this machine's path in shared settings.
     let out = bin()
         .args(["plugin", "install", "--host", "all", "--scope", "project"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--scope local"));
+
+    // With a local scope, nothing is left to act on: a failure.
+    let out = bin()
+        .args(["plugin", "install", "--host", "all", "--scope", "local"])
         .env("SECONDO_CODEX_BIN", &fake)
         .env_remove("SECONDO_CLAUDE_BIN")
         .env("PATH", dir.path())
@@ -872,14 +881,14 @@ fn plugin_uninstall_all_hosts_and_scope() {
             "--host",
             "all",
             "--scope",
-            "project",
+            "local",
             "--dry-run",
         ],
         &[],
     );
     assert_eq!(code, Some(0));
     assert!(
-        stdout.contains("$ claude plugin install secondo@secondo --scope project"),
+        stdout.contains("$ claude plugin install secondo@secondo --scope local"),
         "{stdout}"
     );
     assert!(stdout.contains("Skipping codex"), "{stdout}");

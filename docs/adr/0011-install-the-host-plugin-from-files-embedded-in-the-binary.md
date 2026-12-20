@@ -28,17 +28,18 @@ Testing Claude Code 2.1 and Codex 0.179 with isolated config showed that both ac
 We will compile the plugin files into the binary and have `secondo plugin install` install them from a local marketplace directory.
 
 - The plugin files move from `plugins/` to `crates/secondo/plugins/`, so `cargo package` includes them. The repository's marketplace files point there.
-- `secondo plugin install` writes the files to `<state dir>/plugin`. An ownership marker lists the files it wrote, and a file lock serializes concurrent installs. It refuses a non-empty directory without the marker. A later install removes the files the marker lists that the new payload no longer has.
-- It registers that directory as the `secondo` marketplace with each host's own CLI and installs `secondo@secondo` from it. It never edits host config files. An existing `secondo` marketplace from GitHub is replaced: Claude Code repoints it, and for Codex it is removed first.
+- `secondo plugin install` writes the files to `<state dir>/plugin`. An ownership marker lists the files it wrote; it is written first, naming every file the run may leave, so an interrupted install can be retried or removed. A lock file beside the directory serializes installs and uninstalls, from the first write to the last host command. Writes and deletions do not follow a symlink inside the directory. It refuses a non-empty directory without the marker. A later install removes the files the marker lists that the new payload no longer has.
+- It registers that directory as the `secondo` marketplace with each host's own CLI and installs `secondo@secondo` from it. It never edits host config files. An existing `secondo` marketplace from GitHub is replaced: Claude Code repoints it, and for Codex it is removed first and added back if the local one cannot be added. Claude Code's project scope is refused, since it would write this machine's path into the project's shared settings.
 - The plugin version is the crate version with the first 12 hex digits of a SHA-256 of the payload as semver build metadata, for example `0.2.1+3f9c0a1b2d4e`. A host that caches by version then never serves an older copy of changed files.
 - The plugin still runs `secondo` from PATH. ADR 6 stands.
-- `secondo plugin uninstall` removes the registrations, then the managed files once neither host registers the directory.
+- `secondo plugin uninstall` removes the registrations, then the managed files once neither host registers the directory and Claude Code records no install of secondo in any project.
 - The GitHub marketplace stays for people who install the plugin before the binary. The docs list it second.
 
 ## Consequences
 
 - Install works offline, and the plugin always matches the binary that installed it. After upgrading secondo, running `secondo plugin install` again refreshes the plugin; `secondo doctor` says so when they differ.
 - A change to the plugin files changes the version, so Codex asks for hook approval again, as it already does on each release.
-- A Claude Code project-scope registration made in another directory is not visible to uninstall, and may point at a removed directory afterwards. Running install again fixes it.
+- A project that wants the plugin for everyone uses the GitHub marketplace in its shared settings.
+- Uninstall keeps the files while Claude Code records any install of secondo, even one from GitHub, since a local-scope declaration in another checkout is not visible from here.
 - Contributors edit the plugin under `crates/secondo/plugins/`.
 - A plugin launcher (ADR 6, v0.3) is still open; this decision does not need one.
