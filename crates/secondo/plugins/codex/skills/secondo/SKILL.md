@@ -15,9 +15,13 @@ model; a different provider adds a second model's view.
 
 With no `backend` argument or setting, secondo picks the provider that is
 not the host (Codex when you are Claude Code, Claude Code when you are
-Codex), and the host's own when the other is not installed. Pass `backend`
-only when the user names one: secondo applies the config's
-`default_backend` and per-tool `backend` itself.
+Codex), and the host's own when the other is not installed or is signed
+out. Pass `backend` only when the user names one: secondo applies the
+config's `default_backend`, per-tool `backend` and `backends` itself. When
+the user wants one provider only ("Claude only for this project"), set
+`backends` (for example `["claude"]`) with `secondo_config`, in the
+repository file for one project; `secondo_backends` shows the result under
+`selection`.
 
 Every call that runs a model costs money and time, so ask when the answer
 can change what you do.

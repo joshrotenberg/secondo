@@ -91,7 +91,10 @@ calls `secondo_ask`; "ask Codex to review my uncommitted changes" calls
 
 Without a `backend` argument or a `default_backend` setting, secondo uses the
 provider that is not the host (Codex from Claude Code, Claude Code from
-Codex), or the host's own if the other is not installed. The same provider
+Codex), or the host's own if the other is not installed or is signed out.
+To use one provider only, for example Claude while Codex usage is low, set
+`backends = ["claude"]` in the user config or a repository's `.secondo.toml`.
+The same provider
 works as a reviewer too: the backend is a new process without the session's
 context, so "ask Claude to review my changes" from Claude Code gets an
 independent read. See

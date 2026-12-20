@@ -560,21 +560,16 @@ async fn start_review(
     // config's, or the one the host default picks among those installed
     // (the provider that is not the host, else the host's own).
     let configured = input.common.backend.or(config.backend(Verb::Review));
-    let would_run = configured.unwrap_or_else(|| {
-        choose_backend(None, host.as_deref(), &app.probe).map_or_else(
-            |_| {
-                if host
-                    .as_deref()
-                    .is_some_and(|h| h.to_ascii_lowercase().contains("codex"))
-                {
-                    BackendKind::Claude
-                } else {
-                    BackendKind::Codex
-                }
-            },
-            |(kind, _)| kind,
-        )
-    });
+    // When nothing allowed can run, report that, not a native refusal;
+    // an explicit `native: true` is checked on its own below.
+    let would_run = match configured {
+        Some(b) => b,
+        None => match choose_backend(None, host.as_deref(), &app.probe, &config).await {
+            Ok((kind, _)) => kind,
+            Err(e) if input.native != Some(true) => return Err(e),
+            Err(_) => NATIVE_DEFAULT,
+        },
+    };
     let has_native = |b: BackendKind| secondo_backends::backend(b).capabilities().native_review;
     // `native` from config applies only where a backend with a built-in
     // reviewer would run anyway.
@@ -615,7 +610,8 @@ async fn start_review(
     } else {
         input.common.backend.or(config.backend(Verb::Review))
     };
-    let (backend, program) = choose_backend(requested, host.as_deref(), &app.probe)?;
+    let (backend, program) =
+        choose_backend(requested, host.as_deref(), &app.probe, &config).await?;
     input.common.apply(&config, Verb::Review, backend)?;
     let target = target_from(input.target, input.base, input.commit)?;
     let slot = slot(&sup)?;
@@ -786,7 +782,9 @@ async fn start_challenge(
             .or(config.backend(Verb::Challenge)),
         host.as_deref(),
         &app.probe,
-    )?;
+        &config,
+    )
+    .await?;
     input.common.apply(&config, Verb::Challenge, backend)?;
     let packed = crate::context::pack(
         &sup,

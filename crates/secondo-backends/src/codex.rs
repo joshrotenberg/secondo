@@ -20,7 +20,12 @@ pub(crate) async fn auth(path: &Path, config: &ProbeConfig) -> (Auth, Option<Str
         Some(home) => auth::detect_in(home),
         None => auth::detect(),
     };
-    let needs_status = matches!(detected.strategy, AuthStrategy::Stored { .. });
+    // With no file or variable found, Codex may still hold a login in the
+    // OS keyring: only `codex login status` can tell.
+    let needs_status = matches!(
+        detected.strategy,
+        AuthStrategy::Stored { .. } | AuthStrategy::None
+    );
     let status = if needs_status {
         let envs: Vec<(&str, OsString)> = config
             .codex_home
@@ -40,10 +45,14 @@ pub(crate) fn from_strategy(
     status: Option<Result<Output, String>>,
 ) -> (Auth, Option<String>) {
     match strategy {
-        AuthStrategy::None => (
-            Auth::new(AuthState::SignedOut).detail("no Codex credentials were found"),
-            None,
-        ),
+        AuthStrategy::None => match status {
+            // A keyring login reports itself; anything else is signed out.
+            Some(Ok(out)) if out.success => parse_login_status(&out, None),
+            _ => (
+                Auth::new(AuthState::SignedOut).detail("no Codex credentials were found"),
+                None,
+            ),
+        },
         AuthStrategy::Environment { vars } => (
             Auth::new(AuthState::Configured).method(vars.join(", ")),
             None,
@@ -119,6 +128,19 @@ mod tests {
             stdout: stdout.into(),
             stderr: String::new(),
         }
+    }
+
+    #[test]
+    fn a_keyring_login_is_signed_in_with_no_file_or_variable() {
+        let (auth, _) = from_strategy(
+            &AuthStrategy::None,
+            Some(Ok(out(true, "Logged in using ChatGPT\n"))),
+        );
+        assert_eq!(auth.state, AuthState::SignedIn);
+        let (auth, _) = from_strategy(&AuthStrategy::None, Some(Ok(out(false, "Not logged in\n"))));
+        assert_eq!(auth.state, AuthState::SignedOut);
+        let (auth, _) = from_strategy(&AuthStrategy::None, Some(Err("timed out".into())));
+        assert_eq!(auth.state, AuthState::SignedOut);
     }
 
     fn stored() -> AuthStrategy {

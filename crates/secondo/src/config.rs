@@ -164,6 +164,8 @@ pub const DEFAULT_STOP_REVIEW_INTERVAL_SECONDS: u64 = 600;
 pub struct File {
     /// Backend when a call names none.
     pub default_backend: Option<BackendKind>,
+    /// The backends secondo may use; unset allows every one.
+    pub backends: Option<Vec<BackendKind>>,
     /// Default `wait_seconds` for every verb.
     pub wait_seconds: Option<u64>,
     /// Default `timeout_seconds` for every verb.
@@ -231,6 +233,9 @@ impl File {
                 &format!("{name}.wait_seconds"),
                 v.as_ref().and_then(|v| v.wait_seconds),
             );
+        }
+        if self.backends.as_ref().is_some_and(Vec::is_empty) {
+            out.push("backends: must list at least one backend".into());
         }
         let mut at_least_one = |key: String, v: Option<u64>| {
             if v == Some(0) {
@@ -301,6 +306,7 @@ impl File {
     fn over(self, base: File) -> File {
         File {
             default_backend: self.default_backend.or(base.default_backend),
+            backends: self.backends.or(base.backends),
             wait_seconds: self.wait_seconds.or(base.wait_seconds),
             timeout_seconds: self.timeout_seconds.or(base.timeout_seconds),
             max_jobs: self.max_jobs.or(base.max_jobs),
@@ -373,6 +379,15 @@ fn verb_of(file: &File, verb: Verb) -> VerbDefaults {
 }
 
 impl Config {
+    /// A config of one file, with no source path.
+    #[cfg(test)]
+    pub fn from_file(file: File) -> Config {
+        Config {
+            file,
+            ..Config::default()
+        }
+    }
+
     fn verb(&self, verb: Verb) -> VerbDefaults {
         verb_of(&self.file, verb)
     }
@@ -393,8 +408,34 @@ impl Config {
 
     /// The backend for a call that names none: in each file, the verb's,
     /// then `default_backend`.
+    /// A configured backend that `backends` does not allow is skipped.
     pub fn backend(&self, verb: Verb) -> Option<BackendKind> {
         self.first(|f| verb_of(f, verb).backend.or(f.default_backend))
+            .filter(|b| self.allows(*b))
+    }
+
+    /// The backends secondo may use, from the first file that sets
+    /// `backends`; `None` allows every one.
+    pub fn backends(&self) -> Option<Vec<BackendKind>> {
+        self.file.backends.clone().filter(|b| !b.is_empty())
+    }
+
+    /// Whether `backends` allows `kind`.
+    pub fn allows(&self, kind: BackendKind) -> bool {
+        self.backends().is_none_or(|b| b.contains(&kind))
+    }
+
+    /// The file that sets `backends`, for messages.
+    pub fn backends_source(&self) -> String {
+        // Layers are repository first, sources user first.
+        self.layers
+            .iter()
+            .zip(self.sources.iter().rev())
+            .find(|(f, _)| f.backends.is_some())
+            .map_or_else(
+                || "the secondo config".into(),
+                |(_, p)| p.display().to_string(),
+            )
     }
 
     /// Model, effort and profile for a backend: in each file,
@@ -816,6 +857,7 @@ mod tests {
         let full: File = toml::from_str(&sample_with_everything()).unwrap();
         let File {
             default_backend,
+            backends,
             wait_seconds,
             timeout_seconds,
             max_jobs,
@@ -831,6 +873,7 @@ mod tests {
             hooks,
         } = full;
         assert!(default_backend.is_some() && wait_seconds.is_some() && timeout_seconds.is_some());
+        assert!(backends.is_some());
         assert!(max_jobs.is_some() && idle_timeout_seconds.is_some());
         assert!(allow_extra_args.is_some() && allow_full_access.is_some());
         backend_full(&claude, "claude");

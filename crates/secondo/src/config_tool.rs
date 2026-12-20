@@ -327,9 +327,9 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
         .parse()
         .map_err(|e| invalid(format!("{} is not valid TOML: {e}", path.display())))?;
     // `delegate.worktree_copy` is the one setting that takes a list.
-    if req.value.is_array() && req.key != "delegate.worktree_copy" {
+    if req.value.is_array() && !["delegate.worktree_copy", "backends"].contains(&req.key.as_str()) {
         return Err(invalid(format!(
-            "{} does not take a list; only delegate.worktree_copy does",
+            "{} does not take a list; only backends and delegate.worktree_copy do",
             req.key
         )));
     }
@@ -589,6 +589,32 @@ mod tests {
         let c = crate::config::load(Some(&user), None).unwrap();
         assert_eq!(c.worktree_copy(), vec![".env", "secrets/dev.json"]);
         assert_eq!(out.changed.unwrap().after, list);
+
+        // `backends` takes a list too, in the repository file.
+        let out = run(
+            Some(&user),
+            &ws,
+            Some(&set(
+                "backends",
+                serde_json::json!(["claude"]),
+                Scope::Repository,
+            )),
+        );
+        assert!(out.ok, "{:?}", out.error);
+        let c = crate::config::load(Some(&user), Some(&ws)).unwrap();
+        assert_eq!(
+            c.backends(),
+            Some(vec![secondo_backends::BackendKind::Claude])
+        );
+        assert!(!c.allows(secondo_backends::BackendKind::Codex));
+        assert!(c.backends_source().ends_with(".secondo.toml"));
+        // An empty list is a config error, so it is refused.
+        let out = run(
+            Some(&user),
+            &ws,
+            Some(&set("backends", serde_json::json!([]), Scope::Repository)),
+        );
+        assert!(!out.ok);
 
         // A list for any other key, or a list of other things, is refused.
         for key in ["wait_seconds", "review.claude", "codex"] {

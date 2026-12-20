@@ -51,6 +51,40 @@ pub fn render(probes: &[Probe]) -> String {
     out
 }
 
+/// How a call that names no backend picks one, from each host.
+pub async fn render_selection(
+    config: &crate::config::Config,
+    probe: &secondo_backends::ProbeConfig,
+) -> String {
+    let mut out = String::from("selection:\n");
+    let names = |b: &[secondo_backends::BackendKind]| {
+        b.iter().map(|k| k.program()).collect::<Vec<_>>().join(", ")
+    };
+    match config.backends() {
+        Some(b) => {
+            let _ = writeln!(
+                out,
+                "  allowed: {} (backends in {})",
+                names(&b),
+                config.backends_source()
+            );
+        }
+        None => out.push_str("  allowed: every backend\n"),
+    }
+    let s = crate::serve::selection_for(config, probe, Some("claude-code")).await;
+    for (verb, b) in &s.configured {
+        let _ = writeln!(out, "  {verb}: {} (configured)", b.program());
+    }
+    for (label, host) in [
+        ("from Claude Code", "claude-code"),
+        ("from Codex", "codex-mcp-client"),
+    ] {
+        let s = crate::serve::selection_for(config, probe, Some(host)).await;
+        let _ = writeln!(out, "  default {label}: {}", s.default.reason);
+    }
+    out
+}
+
 /// The config files for `cwd` and whether they load. Returns the report
 /// and `false` when a file has an error.
 pub fn render_config(user: Option<&std::path::Path>, cwd: &std::path::Path) -> (String, bool) {
@@ -112,13 +146,16 @@ pub fn render_config(user: Option<&std::path::Path>, cwd: &std::path::Path) -> (
 /// not be read is not held against it), no installed backend is below its minimum, the setup checks
 /// pass, and no `SECONDO_*_BIN` named in `overridden` points at a missing
 /// executable.
+/// `allowed` is the `backends` setting; `None` allows every backend.
 pub fn passes(
     probes: &[Probe],
     setup_ok: bool,
     overridden: &[secondo_backends::BackendKind],
+    allowed: Option<&[secondo_backends::BackendKind]>,
 ) -> bool {
     let runnable = probes
         .iter()
+        .filter(|p| allowed.is_none_or(|a| a.contains(&p.backend)))
         .any(|p| p.installed && p.version.is_some() && p.auth.state != AuthState::SignedOut);
     let too_old = probes.iter().any(Probe::blocks_sandboxed_delegate);
     let broken_override = probes
@@ -154,7 +191,7 @@ mod tests {
     fn doctor_passes_only_with_a_backend_that_can_run() {
         use AuthState::*;
         use BackendKind::*;
-        let ok = |probes: &[Probe], over: &[BackendKind]| passes(probes, true, over);
+        let ok = |probes: &[Probe], over: &[BackendKind]| passes(probes, true, over, None);
         assert!(ok(
             &[probe(Claude, true, SignedIn), probe(Codex, false, Unknown)],
             &[]
@@ -188,7 +225,20 @@ mod tests {
             &[probe(Claude, false, Unknown), probe(Codex, true, SignedIn)],
             &[Claude]
         ));
-        assert!(!passes(&[probe(Codex, true, SignedIn)], false, &[]));
+        assert!(!passes(&[probe(Codex, true, SignedIn)], false, &[], None));
+        // The only ready backend is not allowed.
+        assert!(!passes(
+            &[probe(Codex, true, SignedIn)],
+            true,
+            &[],
+            Some(&[Claude])
+        ));
+        assert!(passes(
+            &[probe(Codex, true, SignedIn)],
+            true,
+            &[],
+            Some(&[Codex])
+        ));
         // Found, but it never answered --version: it cannot run a job.
         let mut broken = probe(Codex, true, Configured);
         broken.version = None;
