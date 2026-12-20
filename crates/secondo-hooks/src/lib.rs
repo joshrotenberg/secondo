@@ -351,10 +351,16 @@ fn heredoc_delimiters(words: &[String]) -> Vec<(String, bool)> {
         let delimiter = if rest.is_empty() {
             let Some(next) = words.get(i) else { continue };
             i += 1;
-            next.clone()
+            next.as_str()
         } else {
-            rest.to_string()
+            rest
         };
+        // A redirection right after it is not part of it: `<<EOF>out`.
+        let delimiter = delimiter
+            .split(['<', '>'])
+            .next()
+            .unwrap_or_default()
+            .to_string();
         found.push((delimiter, tabs));
     }
     found
@@ -787,6 +793,10 @@ mod tests {
             commit
         );
         assert_eq!(bash("cat <<A > a; cat <<B > b\nA\nB\necho done"), vec![]);
+        assert_eq!(
+            bash("cat <<EOF>/dev/null\nbody\nEOF\ngit commit -qm x"),
+            commit
+        );
         // A here-string is not a heredoc.
         assert_eq!(bash("grep x <<< \"$v\"\ngit commit -qm x"), commit);
         // No terminator: everything after is body.
