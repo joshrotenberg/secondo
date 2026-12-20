@@ -868,8 +868,9 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
 pub enum SandboxMode {
     /// Read-only (the default for ask, review and challenge).
     ReadOnly,
-    /// The CLI's own config decides. Only for jobs that run in a temporary
-    /// snapshot: review, and challenge of git changes.
+    /// The CLI's own config decides. Only for jobs that run outside your
+    /// working tree: review, challenge of git changes, and delegate (in its
+    /// temporary worktree).
     Inherit,
     /// Writes in the workspace: for `secondo_delegate`, not these verbs.
     WorkspaceWrite,
