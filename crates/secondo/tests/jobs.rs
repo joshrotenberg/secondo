@@ -592,7 +592,20 @@ async fn a_waiting_continuation_that_loses_its_worktree_says_so() {
         .await;
     assert_eq!(held["job"]["state"], "running");
 
-    let mut waiting = Server::start(dir.path(), &claude_script(), &quick, &limit).await;
+    // Its own fixtures: rewriting the busy server's would touch its
+    // running backend.
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let mut waiting = Server::start(&other, &claude_script(), &quick, &limit).await;
+    // A plain full queue is still `concurrency_limit`.
+    let (full, is_error, _) = waiting
+        .call(
+            "secondo_delegate",
+            json!({"task": "again", "continue_from": job, "wait_seconds": 0}),
+        )
+        .await;
+    assert!(is_error, "{full}");
+    assert_eq!(full["error"]["code"], "concurrency_limit", "{full}");
     let claim = state.join("worktrees").join(format!("{job}.claim"));
     let call = waiting.call(
         "secondo_delegate",
@@ -612,7 +625,10 @@ async fn a_waiting_continuation_that_loses_its_worktree_says_so() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
-        std::fs::write(&claim, "j-other\n").unwrap();
+        // Replaced whole, as a takeover does.
+        let aside = claim.with_extension("claim.new");
+        std::fs::write(&aside, "j-other\n").unwrap();
+        std::fs::rename(&aside, &claim).unwrap();
         std::time::Instant::now()
     };
     let ((refused, is_error, _), changed) = tokio::join!(call, take_over);

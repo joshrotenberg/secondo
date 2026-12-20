@@ -782,12 +782,13 @@ impl Supervisor {
                 Err(Refused::Full(r, f)) => {
                     (req, on_finish) = (*r, f);
                     if last || !keep_waiting() || self.is_closing() {
+                        // The time actually waited, before cleanup: a stop
+                        // asked for by `keep_waiting` comes before the
+                        // deadline (#346).
+                        let waited = Instant::now().saturating_duration_since(started);
                         if let Some(f) = on_finish.take() {
                             f();
                         }
-                        // The time actually waited: a stop asked for by
-                        // `keep_waiting` comes before the deadline (#346).
-                        let waited = wait.min(Instant::now().saturating_duration_since(started));
                         break Err(self.full_error((!wait.is_zero()).then_some(waited)));
                     }
                     let left = deadline.saturating_duration_since(Instant::now());
