@@ -2127,6 +2127,18 @@ async fn delegate_commits_to_a_branch_and_leaves_the_caller_alone() {
     let branch = format!("secondo/{id}");
     assert_eq!(result["branch"], branch.as_str());
     assert_eq!(result["includes_uncommitted"], true);
+    // `take` holds only commands; the note is beside it (#309).
+    let take = result["take"].as_array().unwrap();
+    assert!(
+        !take.is_empty() && take.iter().all(|t| t.as_str().unwrap().starts_with("git ")),
+        "{result}"
+    );
+    assert!(
+        result["take_note"]
+            .as_str()
+            .is_some_and(|n| n.contains("uncommitted changes")),
+        "{result}"
+    );
     assert_eq!(result["changed_files"], json!(["added.txt", "notes.txt"]));
     assert_eq!(result["diff"], format!("secondo://jobs/{id}/diff"));
     assert!(result["answer"].is_string(), "{result}");
@@ -2798,6 +2810,14 @@ async fn cleanup_removes_leftover_worktrees_and_expired_branches() {
         .call("secondo_job_result", json!({"job_id": ids[0]}))
         .await;
     assert!(pruned["result"]["branch"].is_null(), "{pruned}");
+    assert!(
+        pruned["result"]["take"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t.as_str().unwrap().starts_with("git ")),
+        "{pruned}"
+    );
     let take = pruned["result"]["take"].to_string();
     assert!(
         take.contains("rev-parse --show-toplevel")

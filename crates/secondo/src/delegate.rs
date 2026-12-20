@@ -992,6 +992,10 @@ fn collect(
                 "diff_bytes": changes.diff_bytes,
                 "diff": changes.branch.as_ref().map(|_| format!("secondo://jobs/{job_id}/diff")),
                 "take": take,
+                "take_note": take
+                    .as_ref()
+                    .filter(|_| take_from.includes_uncommitted)
+                    .map(|_| TAKE_NOTE_UNCOMMITTED),
                 "continued_from": origin.map(|o| &o.job_id),
                 "chain_root": origin.map(|o| &o.chain_root),
                 "chain_base": origin.map(|o| &o.base),
@@ -1022,13 +1026,17 @@ fn collect(
 pub const APPLY_FROM_ROOT: &str = "git -C \"$(git rev-parse --show-toplevel)\" apply";
 
 /// How to bring the change into the caller's tree.
+/// The note that goes with `take` for a job that includes uncommitted
+/// changes. `take` itself holds only commands.
+pub(crate) const TAKE_NOTE_UNCOMMITTED: &str = "The branch starts from a snapshot of your \
+     uncommitted changes, so apply it to a tree that still has them.";
+
 fn take_steps(start: &DelegateStart, branch: &str) -> Vec<String> {
     let base = &start.base;
     if start.includes_uncommitted {
-        vec![
-            format!("git diff --binary --no-relative {base} {branch} | {APPLY_FROM_ROOT}"),
-            "The branch starts from a snapshot of your uncommitted changes, so apply it to a tree that still has them.".to_string(),
-        ]
+        vec![format!(
+            "git diff --binary --no-relative {base} {branch} | {APPLY_FROM_ROOT}"
+        )]
     } else {
         vec![
             format!("git cherry-pick {base}..{branch}"),
