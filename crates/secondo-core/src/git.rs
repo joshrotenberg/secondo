@@ -2268,9 +2268,20 @@ pub fn copy_ignored(
             Ok(_) => Err("not a regular file or directory".to_string()),
             Err(e) => Err(e.to_string()),
         };
-        copied.push(rel.clone());
+        // Recorded only if something was written: a copy that failed before
+        // that (a FIFO, say) has nothing to keep out of the result (#323).
+        // Left out only when the copy failed and nothing is there for sure.
+        let written = result.is_ok()
+            || !matches!(
+                dst.symlink_metadata(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            );
+        if written {
+            copied.push(rel.clone());
+        }
         if let Err(why) = result {
-            warnings.push(format!("{source} `{shown}` was not fully copied: {why}"));
+            let how = if written { "fully copied" } else { "copied" };
+            warnings.push(format!("{source} `{shown}` was not {how}: {why}"));
         }
     }
     if budget.skipped > 0 {
@@ -2687,7 +2698,7 @@ mod tests {
     #[test]
     fn worktree_copy_never_writes_through_a_symlink_or_opens_a_fifo() {
         let repo = repo();
-        std::fs::write(repo.path().join(".gitignore"), "cache/\nlinked\n").unwrap();
+        std::fs::write(repo.path().join(".gitignore"), "cache/\nlinked\nfifo\n").unwrap();
         run(repo.path(), &["add", ".gitignore"]);
         run(repo.path(), &["commit", "-q", "-m", "ignore"]);
         let cache = repo.path().join("cache");
@@ -2700,6 +2711,13 @@ mod tests {
         assert!(status.success());
         std::fs::create_dir_all(repo.path().join("linked")).unwrap();
         std::fs::write(repo.path().join("linked/f"), "f").unwrap();
+        // Asked for by name: nothing is written, so it is not recorded as
+        // copied, which would squash the result for nothing (#323).
+        let status = std::process::Command::new("mkfifo")
+            .arg(repo.path().join("fifo"))
+            .status()
+            .unwrap();
+        assert!(status.success());
 
         let scratch = tempfile::tempdir().unwrap();
         let wt = scratch.path().join("wt");
@@ -2713,10 +2731,15 @@ mod tests {
         let (copied, warnings) = copy_ignored(
             &start,
             repo.path(),
-            &[PathBuf::from("cache"), PathBuf::from("linked")],
+            &[
+                PathBuf::from("cache"),
+                PathBuf::from("linked"),
+                PathBuf::from("fifo"),
+            ],
             &[],
         );
         assert_eq!(copied, vec![PathBuf::from("cache")]);
+        assert!(!wt.join("fifo").exists());
         assert_eq!(
             std::fs::read_to_string(wt.join("cache/ok.txt")).unwrap(),
             "ok"
@@ -2725,6 +2748,7 @@ mod tests {
         assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
         let all = warnings.join("\n");
         assert!(all.contains("`linked`"), "{all}");
+        assert!(all.contains("`fifo` was not copied"), "{all}");
         // Checked again before copying, whatever git says.
         assert!(safe_destination(&wt, Path::new("linked/x")).is_err());
         assert!(safe_destination(&wt, Path::new("linked")).is_err());
