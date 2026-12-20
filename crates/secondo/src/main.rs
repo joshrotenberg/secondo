@@ -173,8 +173,14 @@ async fn real_main(command: Cmd) -> ExitCode {
                 config::user_path().as_deref(),
             );
             print!("{report}");
-            let too_old = probes.iter().any(|p| p.blocks_sandboxed_delegate());
-            if probes.iter().any(|p| p.installed) && setup_ok && !too_old {
+            let overridden: Vec<_> = [
+                secondo_backends::BackendKind::Claude,
+                secondo_backends::BackendKind::Codex,
+            ]
+            .into_iter()
+            .filter(|k| std::env::var_os(k.override_var()).is_some_and(|v| !v.is_empty()))
+            .collect();
+            if doctor::passes(&probes, setup_ok, &overridden) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE

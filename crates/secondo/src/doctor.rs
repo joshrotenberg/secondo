@@ -107,10 +107,89 @@ pub fn render_config(user: Option<&std::path::Path>, cwd: &std::path::Path) -> (
     }
 }
 
+/// Whether `secondo doctor` passes: some backend is installed and not
+/// reported signed out (a sign-in state that could not be read is not held
+/// against it), no installed backend is below its minimum, the setup checks
+/// pass, and no `SECONDO_*_BIN` named in `overridden` points at a missing
+/// executable.
+pub fn passes(
+    probes: &[Probe],
+    setup_ok: bool,
+    overridden: &[secondo_backends::BackendKind],
+) -> bool {
+    let runnable = probes
+        .iter()
+        .any(|p| p.installed && p.auth.state != AuthState::SignedOut);
+    let too_old = probes.iter().any(Probe::blocks_sandboxed_delegate);
+    let broken_override = probes
+        .iter()
+        .any(|p| overridden.contains(&p.backend) && !p.installed);
+    runnable && setup_ok && !too_old && !broken_override
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use secondo_backends::{Auth, BackendKind};
+
+    fn probe(backend: BackendKind, installed: bool, state: AuthState) -> Probe {
+        Probe {
+            backend,
+            installed,
+            path: None,
+            version: installed.then(|| "9.9.9".into()),
+            version_status: VersionStatus::Untested,
+            tested_version: "9.9.9".into(),
+            auth: Auth {
+                state,
+                method: None,
+                detail: None,
+            },
+            problems: vec![],
+            next_step: None,
+        }
+    }
+
+    #[test]
+    fn doctor_passes_only_with_a_backend_that_can_run() {
+        use AuthState::*;
+        use BackendKind::*;
+        let ok = |probes: &[Probe], over: &[BackendKind]| passes(probes, true, over);
+        assert!(ok(
+            &[probe(Claude, true, SignedIn), probe(Codex, false, Unknown)],
+            &[]
+        ));
+        assert!(ok(
+            &[
+                probe(Claude, true, SignedOut),
+                probe(Codex, true, Configured)
+            ],
+            &[]
+        ));
+        assert!(ok(&[probe(Claude, true, Unknown)], &[]));
+        // Signed out everywhere, or nothing installed.
+        assert!(!ok(
+            &[probe(Claude, true, SignedOut), probe(Codex, false, Unknown)],
+            &[]
+        ));
+        assert!(!ok(
+            &[
+                probe(Claude, true, SignedOut),
+                probe(Codex, true, SignedOut)
+            ],
+            &[]
+        ));
+        assert!(!ok(
+            &[probe(Claude, false, Unknown), probe(Codex, false, Unknown)],
+            &[]
+        ));
+        // A SECONDO_*_BIN that points nowhere.
+        assert!(!ok(
+            &[probe(Claude, false, Unknown), probe(Codex, true, SignedIn)],
+            &[Claude]
+        ));
+        assert!(!passes(&[probe(Codex, true, SignedIn)], false, &[]));
+    }
 
     #[test]
     fn renders_installed_and_missing() {
