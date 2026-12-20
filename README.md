@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/secondo-lockup-reverse.svg">
+    <img src="assets/secondo-lockup-color.svg" width="440" alt="Secondo">
+  </picture>
+</p>
+
 # secondo
 
 [![CI](https://github.com/joshrotenberg/secondo/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/joshrotenberg/secondo/actions/workflows/ci.yml)
