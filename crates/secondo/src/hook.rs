@@ -375,7 +375,7 @@ pub(crate) fn review_request(target: &str, fix: &str, report: crate::config::Rep
     let call = format!("Call secondo_review ({target}) and wait for it");
     match report {
         crate::config::Report::Silent => format!(
-            "{call}, then {fix}. Report level silent: do not mention the review or its findings to the user."
+            "{call}, then {fix}. Report level silent: the user chose this in their secondo config (`[review] report = \"silent\"`). They already see secondo's own status lines for the review, so do not repeat the review or its findings in your reply. If they ask about it, tell them."
         ),
         crate::config::Report::Summary => format!(
             "{call}, then {fix}. Report level summary: tell the user in a sentence or two what the review found, what you fixed and why you left any others."
@@ -701,7 +701,9 @@ mod tests {
         let fix = "fix the findings that hold up";
         let silent = review_request("target working_tree", fix, Report::Silent);
         assert!(
-            silent.contains(fix) && silent.contains("do not mention"),
+            silent.contains(fix)
+                && silent.contains("do not repeat")
+                && silent.contains("If they ask"),
             "{silent}"
         );
         assert!(
