@@ -154,9 +154,12 @@ findings schema: `verdict`, `summary`, and findings with `severity`
 adds. `verified` is false for a problem the reviewer reports but could not
 confirm from the code or its history, so the asking agent checks it.
 
-`secondo_dismiss` records findings the agent rejected as `known` or
-`not_relevant`, with an optional `note`, for the repository the job ran in
-(every worktree of a repository shares them). A later review or challenge of
+`secondo_dismiss` records findings the agent checked and found wrong for the
+repository, as `known` (already known or accepted) or `not_relevant` (not a
+problem in this code), with an optional `note`, for the repository the job
+ran in (every worktree of a repository shares them). A correct finding that
+is only outside the question asked is not a reason to dismiss it: the
+dismissal would hide it from every later review. A later review or challenge of
 that repository moves a matching finding to `result.dismissed`, with
 `dismissed_as` and `dismissal_note`, IDs `d-1` onward, and a warning with the
 count. A finding matches when it names the same file and has the same

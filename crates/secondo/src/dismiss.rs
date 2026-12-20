@@ -18,7 +18,8 @@ use crate::serve::{App, Unknown, refuse_inside_job_to, refuse_unknown};
 pub enum Reason {
     /// A known issue, tracked or accepted.
     Known,
-    /// Not a problem here.
+    /// Not a problem in this repository's code. Not for a correct finding
+    /// that is merely outside the question asked.
     NotRelevant,
 }
 
@@ -246,4 +247,35 @@ fn dismiss(app: &App, input: DismissInput) -> Result<DismissOutput, ErrorInfo> {
         repository: Some(repo),
         changed,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every place that tells a host when to dismiss says a dismissal is
+    /// repository-wide and that an off-topic but correct finding is not a
+    /// reason (#375).
+    #[test]
+    fn the_guidance_says_not_to_dismiss_off_topic_findings() {
+        for (name, text) in [
+            (
+                "claude skill",
+                include_str!("../plugins/claude/skills/secondo/SKILL.md"),
+            ),
+            (
+                "codex skill",
+                include_str!("../plugins/codex/skills/secondo/SKILL.md"),
+            ),
+            (
+                "review command",
+                include_str!("../plugins/claude/commands/review.md"),
+            ),
+        ] {
+            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(flat.contains("every later review"), "{name}");
+            assert!(
+                flat.contains("outside the question") || flat.contains("off-topic"),
+                "{name}"
+            );
+        }
+    }
 }

@@ -19,7 +19,10 @@ ones you rejected and why. End with one line giving the model
 the tokens (`usage.input_tokens` and `usage.output_tokens`, or "not
 reported" when both are zero).
 
-For a finding you rejected as already known or not relevant here, call
-`secondo_dismiss` with the job ID, the finding ID, `reason` and a short
-`note`, and say so, so later reviews do not raise it again. Findings under
+For a finding you checked and found wrong for this repository (already
+known or accepted, or not a problem in this code), call `secondo_dismiss`
+with the job ID, the finding ID, `reason` and a short `note`, and say so,
+so later reviews do not raise it again. A dismissal hides the finding from
+every later review of the repository: never dismiss a correct finding
+because it is off-topic. Findings under
 `result.dismissed` matched an earlier dismissal; mention how many.
