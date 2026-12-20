@@ -494,10 +494,9 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                     && let Ok(job_dir) = sup.job_dir(&owner.info.id)
                 {
                     match collect_orphan(&owner, &job_dir, &wt) {
-                        Collected::Stored(envelope) => {
-                            let _ = sup.store_envelope(&owner.info.id, &envelope);
-                        }
-                        Collected::Failed(envelope) => {
+                        Collected::Stored(envelope)
+                            if sup.store_envelope(&owner.info.id, &envelope).is_ok() => {}
+                        Collected::Stored(envelope) | Collected::Failed(envelope) => {
                             let _ = sup.store_envelope(&owner.info.id, &envelope);
                             let _ = std::fs::write(
                                 wt.with_file_name(format!("{}.claim", c.chain_root)),
@@ -648,8 +647,17 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         origin: origin.clone(),
         worktree_copy: asked.clone(),
     };
-    if let Ok(text) = serde_json::to_string(&plan) {
-        let _ = std::fs::write(dir.join(COLLECT_PLAN), text);
+    let written = serde_json::to_string(&plan)
+        .map_err(|e| e.to_string())
+        .and_then(|text| std::fs::write(dir.join(COLLECT_PLAN), text).map_err(|e| e.to_string()));
+    if let Err(e) = written {
+        git::remove_worktree(&start.repo_root, &start.worktree);
+        release(&claimed);
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(ErrorInfo::new(
+            ErrorCode::Internal,
+            format!("could not write the job's {COLLECT_PLAN}: {e}"),
+        ));
     }
     let job_id = id.clone();
     let result_copy = asked.clone();
@@ -745,12 +753,6 @@ pub(crate) fn collect_orphan(
     {
         return Collected::Nothing;
     }
-    let Some(plan) = std::fs::read_to_string(job_dir.join(COLLECT_PLAN))
-        .ok()
-        .and_then(|t| serde_json::from_str::<CollectPlan>(&t).ok())
-    else {
-        return Collected::Nothing;
-    };
     let id = &record.info.id;
     let failed = |mut envelope: Envelope, why: String| {
         let warning = format!(
@@ -763,6 +765,19 @@ pub(crate) fn collect_orphan(
             envelope.warnings.push(warning);
         }
         Collected::Failed(envelope)
+    };
+    // No plan: a job from before plans were written, with nothing to go
+    // on. A plan that cannot be read keeps the worktree.
+    let plan_path = job_dir.join(COLLECT_PLAN);
+    if !plan_path.exists() {
+        return Collected::Nothing;
+    }
+    let plan = match std::fs::read_to_string(&plan_path)
+        .map_err(|e| e.to_string())
+        .and_then(|t| serde_json::from_str::<CollectPlan>(&t).map_err(|e| e.to_string()))
+    {
+        Ok(plan) => plan,
+        Err(e) => return failed(envelope, format!("{COLLECT_PLAN} could not be read: {e}")),
     };
     // The directory itself, never a link put in its place.
     if std::fs::symlink_metadata(worktree).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -784,6 +799,13 @@ pub(crate) fn collect_orphan(
             "the server that ran this job exited after making {branch} but before recording it; \
              the branch was kept as it is"
         ));
+        let result = envelope.result.get_or_insert_with(|| json!({}));
+        if !result.is_object() {
+            *result = json!({ "answer": result.clone() });
+        }
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("branch".to_string(), json!(branch));
+        }
         return Collected::Stored(envelope);
     }
     let mut collected = envelope.clone();

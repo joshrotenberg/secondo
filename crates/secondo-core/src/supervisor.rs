@@ -371,7 +371,7 @@ impl Supervisor {
                     Ok(Some(record)) => {
                         // A backend still running (its server died before
                         // stopping it) may still be writing here.
-                        if record.pid.is_some_and(crate::alive) {
+                        if self.backend_running(&id) {
                             continue;
                         }
                         // Hold the worktree while collecting, so another
@@ -467,6 +467,13 @@ impl Supervisor {
         if let Some(parent) = claim.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        // The job that worked here before stays named on the next line, so
+        // its uncollected work is not lost if the new claimant goes away
+        // before it is recorded.
+        let text = match self.worktree_owner(path).filter(|o| o != job_id) {
+            Some(previous) => format!("{job_id}\n{previous}"),
+            None => job_id.to_string(),
+        };
         for _ in 0..2 {
             match std::fs::OpenOptions::new()
                 .write(true)
@@ -475,7 +482,7 @@ impl Supervisor {
             {
                 Ok(mut f) => {
                     use std::io::Write as _;
-                    return f.write_all(job_id.as_bytes()).map_err(|e| e.to_string());
+                    return f.write_all(text.as_bytes()).map_err(|e| e.to_string());
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     if self.worktree_claimed(path) {
@@ -494,14 +501,27 @@ impl Supervisor {
         let _ = std::fs::remove_file(claim_file(path));
     }
 
+    /// Whether a job's recorded backend process still runs: the same PID
+    /// with the same start time. Where neither can be checked (Windows),
+    /// the orphan sweep's stop is trusted.
+    fn backend_running(&self, id: &str) -> bool {
+        let Ok(Some((pid, started))) = self.db.pid_identity(id) else {
+            return false;
+        };
+        cfg!(unix)
+            && crate::alive(pid)
+            && started.is_none_or(|s| crate::start_time(pid).as_deref() == Some(s.as_str()))
+    }
+
     /// The recorded job a worktree's claim names: the job that last worked
     /// there, since a continued job works under its chain's first job's
     /// name.
     pub fn worktree_owner(&self, path: &Path) -> Option<String> {
-        std::fs::read_to_string(claim_file(path))
-            .ok()
-            .map(|c| c.trim().to_string())
-            .filter(|c| matches!(self.db.get(c), Ok(Some(_))))
+        let text = std::fs::read_to_string(claim_file(path)).ok()?;
+        text.lines()
+            .map(str::trim)
+            .find(|c| matches!(self.db.get(c), Ok(Some(_))))
+            .map(str::to_string)
     }
 
     /// Replace a finished job's stored envelope: work collected after the
@@ -514,9 +534,10 @@ impl Supervisor {
     /// record yet and claimed it recently.
     pub fn worktree_claimed(&self, path: &Path) -> bool {
         let claim = claim_file(path);
-        let Ok(id) = std::fs::read_to_string(&claim) else {
+        let Ok(text) = std::fs::read_to_string(&claim) else {
             return false;
         };
+        let id = text.lines().next().unwrap_or_default();
         match self.db.get(id.trim()) {
             Ok(Some(record)) => !record.info.state.is_terminal(),
             Ok(None) => std::fs::metadata(&claim)

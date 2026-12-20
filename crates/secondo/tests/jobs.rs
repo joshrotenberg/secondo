@@ -1614,6 +1614,21 @@ async fn continuing_again_collects_an_orphaned_continuation_first() {
     signal(first.child.id().unwrap(), "-KILL");
     first.child.wait().await.unwrap();
 
+    // A claimant that goes away before it is recorded does not hide the
+    // job that worked there before it.
+    let state = dir.path().join("state");
+    {
+        let sup =
+            secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state.clone()))
+                .unwrap();
+        sup.claim_worktree(&worktree, "j-crashed").unwrap();
+        assert_eq!(
+            sup.worktree_owner(&worktree).as_deref(),
+            Some(orphan.as_str())
+        );
+        std::fs::write(worktree.with_file_name(format!("{root}.claim")), &orphan).unwrap();
+    }
+
     // Retrying from the first job takes the worktree back; the orphaned
     // continuation's work goes to its own branch first.
     let other = dir.path().join("second");
