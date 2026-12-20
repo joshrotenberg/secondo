@@ -895,7 +895,7 @@ trusted_hash = "sha256:z"
     }
 
     #[test]
-    fn setup_clamps_wait_seconds_like_the_server() {
+    fn setup_reports_a_wait_above_the_limit_as_a_config_problem() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("codex");
         write(
@@ -914,8 +914,15 @@ trusted_hash = "sha256:z"
             codex_home: Some(home),
         };
         let (out, ok) = render_setup(&paths, dir.path(), Some(&user));
+        // A wait above 600 s is a config problem now, not clamped quietly;
+        // the timeout check falls back to the default wait.
+        assert!(out.contains("wait_seconds: must be 0 to 600"), "{out}");
         assert!(out.contains("tool timeout: 660 s"), "{out}");
         assert!(!out.contains("problem: tool_timeout_sec"), "{out}");
+        assert!(!ok, "{out}");
+
+        std::fs::write(&user, "wait_seconds = 120\n").unwrap();
+        let (out, ok) = render_setup(&paths, dir.path(), Some(&user));
         assert!(ok, "{out}");
 
         // A plugin problem fails the report.

@@ -1,5 +1,6 @@
 //! `secondo serve`: the MCP server over stdio.
 
+use crate::config::MAX_WAIT_SECONDS;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,7 +33,6 @@ resources at secondo://jobs/{id}/result, /log, /diff and /commands, and each ver
 a prompt of the same name. Findings are claims to check, not facts.";
 
 pub(crate) const DEFAULT_WAIT_SECONDS: u64 = 120;
-const MAX_WAIT_SECONDS: u64 = 600;
 pub(crate) const DEFAULT_TIMEOUT_SECONDS: u64 = 1800;
 
 /// Shared server state.
