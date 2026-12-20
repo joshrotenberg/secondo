@@ -346,13 +346,35 @@ fn plugin_uninstall_all_hosts_and_scope() {
     let codex_args = dir.path().join("secondo-fake-codex.args");
     let claude_args = dir.path().join("secondo-fake-claude.args");
 
-    // Not installed in Codex: nothing to remove, the marketplace still goes.
+    // Neither the plugin nor the marketplace in Codex: nothing runs.
     let (code, stdout, stderr) = secondo(
         &["plugin", "uninstall", "--host", "codex"],
         &[("SECONDO_CODEX_BIN", fake.as_os_str())],
     );
     assert_eq!(code, Some(0), "{stderr}");
-    assert!(stdout.contains("not installed in codex"), "{stdout}");
+    assert!(
+        stdout.contains("not installed in codex; nothing to remove"),
+        "{stdout}"
+    );
+    assert!(!codex_args.exists(), "nothing ran: {stdout}");
+
+    // Only the marketplace is left: it goes, and the output says so.
+    let codex_home = dir.path().join("codex-home");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::write(
+        codex_home.join("config.toml"),
+        "[marketplaces.secondo]\nsource = \"joshrotenberg/secondo\"\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = secondo(
+        &["plugin", "uninstall", "--host", "codex"],
+        &[("SECONDO_CODEX_BIN", fake.as_os_str())],
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains("not installed in codex; removing the secondo marketplace it left"),
+        "{stdout}"
+    );
     assert!(
         !stdout.contains("plugin remove secondo@secondo"),
         "{stdout}"
@@ -434,7 +456,13 @@ fn plugin_uninstall_all_hosts_and_scope() {
     assert!(stdout.contains("Kept the secondo marketplace"), "{stdout}");
     assert!(!claude_args.exists(), "nothing ran");
 
-    // A project install applies in the project's subdirectories.
+    // A project install applies in the project's subdirectories. It is the
+    // last install, so the marketplace goes from every scope (no --scope).
+    std::fs::write(
+        plugins.join("known_marketplaces.json"),
+        r#"{"secondo":{"source":{"source":"github","repo":"joshrotenberg/secondo"}}}"#,
+    )
+    .unwrap();
     let proj = dir.path().join("proj");
     std::fs::create_dir_all(proj.join("src")).unwrap();
     std::fs::write(
@@ -465,7 +493,10 @@ fn plugin_uninstall_all_hosts_and_scope() {
         stdout.contains("$ claude plugin uninstall secondo@secondo --scope project"),
         "{stdout}"
     );
-    assert!(stdout.contains("marketplace remove secondo"), "{stdout}");
+    assert!(
+        stdout.contains("$ claude plugin marketplace remove secondo\n"),
+        "{stdout}"
+    );
 
     // Unreadable install list: the marketplace stays, with a warning.
     std::fs::write(plugins.join("installed_plugins.json"), "{not json").unwrap();
@@ -485,7 +516,7 @@ fn plugin_uninstall_all_hosts_and_scope() {
     std::fs::create_dir_all(dir.path().join("codex-home")).unwrap();
     std::fs::write(
         dir.path().join("codex-home").join("config.toml"),
-        "[plugins.\"secondo@secondo\"]\nenabled = true\n",
+        "[plugins.\"secondo@secondo\"]\nenabled = true\n[marketplaces.secondo]\nsource = \"x\"\n",
     )
     .unwrap();
     let (code, stdout, stderr) = secondo(
