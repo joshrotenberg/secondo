@@ -321,7 +321,8 @@ pub fn shipped(tool_name: Option<&str>, tool_input: Option<&Value>) -> Vec<Shipp
         let Some(start) = command_start(&words) else {
             continue;
         };
-        let words = &words[start..];
+        let other_repo = start.other_repo;
+        let words = &words[start.at..];
         let at = |i: usize| words.get(i).map(String::as_str);
         let has = |flags: &[&str]| {
             words.iter().any(|w| {
@@ -357,6 +358,7 @@ pub fn shipped(tool_name: Option<&str>, tool_input: Option<&Value>) -> Vec<Shipp
         if at(0) == Some("gh")
             && at(1) == Some("pr")
             && at(2) == Some("create")
+            && !other_repo
             && !has(&["--web", "-w", "--head", "-H", "--repo", "-R"])
         {
             let base = words
@@ -374,17 +376,33 @@ pub fn shipped(tool_name: Option<&str>, tool_input: Option<&Value>) -> Vec<Shipp
     found
 }
 
-/// Words that run the command after them, possibly with options: an
-/// environment prefix, `env`, `command`, `exec`, `time`, `nice`, and
-/// `rtk`, a tool whose Claude Code hook rewrites `git ...` to
-/// `rtk git ...` before the call runs (#408).
-const PREFIX_COMMANDS: &[&str] = &["env", "command", "exec", "time", "nice", "rtk"];
+/// Words that run the command after them, possibly with options: `env`,
+/// `command`, `exec`, `time`, `nice`, and `rtk`, a tool whose Claude Code
+/// hook rewrites `git ...` to `rtk git ...` before the call runs (#408).
+/// With each, the options that take a separate argument.
+const PREFIX_COMMANDS: &[(&str, &[&str])] = &[
+    ("env", &["-u", "--unset"]),
+    ("command", &[]),
+    ("exec", &["-a"]),
+    ("time", &["-f", "--format", "-o", "--output"]),
+    ("nice", &["-n", "--adjustment"]),
+    ("rtk", &[]),
+];
+
+/// Where the command itself starts in a simple command.
+struct CommandStart {
+    /// The index of its first word.
+    at: usize,
+    /// `GH_REPO` is set: `gh` works on another repository.
+    other_repo: bool,
+}
 
 /// Where the command itself starts in `words`, past leading `NAME=value`
-/// assignments and [`PREFIX_COMMANDS`] with their options. `None` when an
-/// assignment points git at another repository (`GIT_DIR`,
-/// `GIT_WORK_TREE`), whose HEAD is not this checkout's.
-fn command_start(words: &[String]) -> Option<usize> {
+/// assignments and [`PREFIX_COMMANDS`] with their options. `None` when the
+/// prefix sends the command elsewhere or does not run it: a `GIT_DIR` or
+/// `GIT_WORK_TREE` assignment, `env -C` or `env -S`, `command -v`, or an
+/// option missing its argument.
+fn command_start(words: &[String]) -> Option<CommandStart> {
     let assignment = |w: &str| {
         w.split_once('=').is_some_and(|(name, _)| {
             !name.is_empty()
@@ -392,31 +410,48 @@ fn command_start(words: &[String]) -> Option<usize> {
                 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         })
     };
-    let mut i = 0;
-    while let Some(w) = words.get(i) {
+    let mut start = CommandStart {
+        at: 0,
+        other_repo: false,
+    };
+    let i = &mut start.at;
+    while let Some(w) = words.get(*i) {
         if assignment(w) {
             if w.starts_with("GIT_DIR=") || w.starts_with("GIT_WORK_TREE=") {
                 return None;
             }
-            i += 1;
-        } else if PREFIX_COMMANDS.contains(&w.as_str()) {
-            i += 1;
-            // The prefix's own options, such as `env -i` or `nice -n 5`.
-            while let Some(o) = words.get(i).filter(|o| o.starts_with('-')) {
-                // `env -C dir` runs in another directory.
-                if o == "-C" || o.starts_with("--chdir") {
-                    return None;
+            start.other_repo |= w.starts_with("GH_REPO=");
+            *i += 1;
+        } else if let Some((name, takes_value)) =
+            PREFIX_COMMANDS.iter().find(|(name, _)| *name == w.as_str())
+        {
+            *i += 1;
+            while let Some(o) = words.get(*i).filter(|o| o.starts_with('-') && o.len() > 1) {
+                *i += 1;
+                if o == "--" {
+                    break;
                 }
-                i += 1;
-                if matches!(o.as_str(), "-n" | "-u" | "-S") {
-                    i += 1;
+                let short = !o.starts_with("--");
+                // `env -C dir` runs elsewhere; `env -S` splits a string
+                // this parser does not read; `command -v` only looks up.
+                match *name {
+                    "env" if o.starts_with("--chdir") || o.starts_with("--split-string") => {
+                        return None;
+                    }
+                    "env" if short && (o.contains('C') || o.contains('S')) => return None,
+                    "command" if short && (o.contains('v') || o.contains('V')) => return None,
+                    _ => {}
+                }
+                if takes_value.contains(&o.as_str()) {
+                    words.get(*i)?;
+                    *i += 1;
                 }
             }
         } else {
             break;
         }
     }
-    Some(i)
+    (start.at < words.len()).then_some(start)
 }
 
 /// Claude Code's block-stop response, with a line shown to the user.
@@ -662,6 +697,18 @@ mod tests {
         assert_eq!(bash("GIT_WORK_TREE=/x git commit -m x"), vec![]);
         assert_eq!(bash("rtk echo git commit"), vec![]);
         assert_eq!(bash("env -C ../other git commit -m x"), vec![]);
+        assert_eq!(bash("env -C../other gh pr create -t x"), vec![]);
+        assert_eq!(bash("env -iC ../other git commit -m x"), vec![]);
+        assert_eq!(bash("env -S 'git commit' -m x"), vec![]);
+        assert_eq!(bash("GH_REPO=o/other gh pr create -t x"), vec![]);
+        assert_eq!(bash("env --unset GIT_EDITOR git commit -qm x"), commit);
+        assert_eq!(bash("exec -a review git commit -qm x"), commit);
+        assert_eq!(bash("nice -n 5 git commit -qm x"), commit);
+        assert_eq!(bash("command -v gh pr create"), vec![]);
+        // An option missing its argument: no panic, and the next command
+        // is still read.
+        assert_eq!(bash("env -u"), vec![]);
+        assert_eq!(bash("nice -n; git commit -qm x"), commit);
         assert_eq!(bash("gh pr view"), vec![]);
         // A heredoc body is not a command.
         assert_eq!(bash("cat <<'EOF' > notes\ngit commit -m x\nEOF"), vec![]);

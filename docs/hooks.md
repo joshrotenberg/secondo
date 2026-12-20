@@ -59,12 +59,12 @@ config with `[hooks] session = false` or `inbox = false`.
     not blocked. Leading `NAME=value` words and `env`, `command`, `exec`,
     `time`, `nice` or `rtk` in front of `git` are skipped. `git -C <dir>
     commit`, `env -C <dir>` and a `GIT_DIR` or `GIT_WORK_TREE` prefix
-    (another checkout) are not counted.
+    (another checkout) are not counted, nor is `env -S`.
   - **A new pull request.** A `Bash` tool call that runs `gh pr create` and
     prints the pull request's URL asks for a review of the branch against
     `origin/<base>`: `--base`, else the branch's `gh-merge-base` setting
-    (as `gh` uses it), else `origin/HEAD`. `--web`, `--head` and `--repo`
-    are not counted, since the branch may not be this one.
+    (as `gh` uses it), else `origin/HEAD`. `--web`, `--head`, `--repo` and a
+    `GH_REPO` prefix are not counted, since the branch may not be this one.
 
   A command that commits and opens a pull request is weighed for each. Words
   inside quotes (a commit message, a pull request body) and heredoc bodies
