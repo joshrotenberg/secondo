@@ -287,16 +287,41 @@ pub fn fingerprint(finding: &Map<String, Value>) -> String {
     format!("{hash:016x}")
 }
 
+/// The summary and the comments of a native review. Codex heads the
+/// comments `Full review comments:`, or `Review comment:` when there is one
+/// (codex-cli 0.179, #367); any `Review comment(s):` spelling is taken.
+/// With no header, comment lines found anyway start the comments, so a
+/// comment is never left in the summary under an `approve`.
+fn split_native_review<'a, S: AsRef<str>>(
+    text: &'a str,
+    roots: &[S],
+) -> (&'a str, Option<&'a str>) {
+    let mut offset = 0;
+    let mut first_entry = None;
+    for line in text.split_inclusive('\n') {
+        let t = line.trim().trim_end_matches(':').to_ascii_lowercase();
+        let t = t.strip_prefix("full ").unwrap_or(&t);
+        if line.trim().ends_with(':') && matches!(t, "review comment" | "review comments") {
+            return (text[..offset].trim(), Some(&text[offset + line.len()..]));
+        }
+        if first_entry.is_none() && native_entry(line.trim_end(), roots).is_some() {
+            first_entry = Some(offset);
+        }
+        offset += line.len();
+    }
+    match first_entry {
+        Some(at) => (text[..at].trim(), Some(&text[at..])),
+        None => (text.trim(), None),
+    }
+}
+
 /// Parse the final message of `codex exec review`: a summary, then
-/// `Full review comments:` and one `- [P<n>] Title — <path>:<start>-<end>`
+/// a comments header (`Full review comments:` or `Review comment:`) and one `- [P<n>] Title — <path>:<start>-<end>`
 /// entry per finding, its body indented below. Paths under one of `roots`
 /// are made relative to it. `None` when the comments section has no entry that
 /// parses.
 pub fn parse_native_review<S: AsRef<str>>(text: &str, roots: &[S]) -> Option<Value> {
-    let (summary, comments) = match text.split_once("Full review comments:") {
-        Some((summary, comments)) => (summary.trim(), Some(comments)),
-        None => (text.trim(), None),
-    };
+    let (summary, comments) = split_native_review(text, roots);
     let mut findings = Vec::new();
     if let Some(comments) = comments {
         let mut current: Option<(Map<String, Value>, Vec<String>)> = None;
@@ -823,6 +848,38 @@ mod tests {
         assert!(f[0]["body"].as_str().unwrap().contains("range(1, len(xs))"));
         assert_eq!(f[1]["severity"], "medium");
         assert!(f[0]["confidence"].is_null());
+    }
+
+    /// One comment comes under `Review comment:` (codex-cli 0.179); it is
+    /// a finding, not part of the summary under an `approve` (#367).
+    #[test]
+    fn a_single_native_comment_is_a_finding() {
+        let text = "The new `avg` function returns an incorrect result.\n\nReview comment:\n\n\
+                    - [P1] Remove the extra increment from `avg` — /r/m.py:6-6\n  \
+                    `avg` adds 1 after computing the mean.";
+        let v = parse_native_review(text, &["/r"]).unwrap();
+        assert_eq!(v["verdict"], "needs_attention", "{v}");
+        assert_eq!(
+            v["summary"],
+            "The new `avg` function returns an incorrect result."
+        );
+        let f = v["findings"].as_array().unwrap();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0]["file"], "m.py");
+        assert_eq!(f[0]["line_start"], 6);
+        assert!(f[0]["body"].as_str().unwrap().contains("adds 1"));
+        // Other spellings, and comment lines with no header at all.
+        for header in ["Review comments:", "Full review comment:", ""] {
+            let text = format!("Summary.\n\n{header}\n\n- [P2] Off by one — /r/m.py:3-4\n  Body.");
+            let v = parse_native_review(&text, &["/r"]).unwrap();
+            assert_eq!(
+                v["findings"].as_array().unwrap().len(),
+                1,
+                "{header:?}: {v}"
+            );
+            assert_eq!(v["summary"], "Summary.", "{header:?}");
+            assert_eq!(v["verdict"], "needs_attention");
+        }
     }
 
     #[test]
