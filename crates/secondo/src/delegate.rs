@@ -430,7 +430,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         let asked_paths = copy_paths.clone();
         let asked = copy.clone();
         let (found, warnings) = tokio::task::spawn_blocking(move || {
-            let (matches, mut warnings) = git::worktree_include(&ws)?;
+            let (matches, mut warnings) = git::worktree_include(&ws, &asked_paths)?;
             let matches: Vec<String> = matches
                 .into_iter()
                 .filter(|p| !asked_paths.contains(p))

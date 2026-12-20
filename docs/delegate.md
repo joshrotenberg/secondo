@@ -61,6 +61,9 @@ If the repository root has a `.worktreeinclude` file (`.gitignore` syntax,
 the file Claude Code reads for its own worktrees), the untracked files and
 directories it matches inside the workspace are copied too, at most 1,000
 entries. A wholly matched directory, such as `node_modules/`, is one entry.
+Paths `worktree_copy` already names do not count. Past the cap the
+shallowest matches are kept, and a warning says how many were left out and
+names up to 20 of them, so they can be listed in `worktree_copy`.
 Each match goes through the checks above, and one that fails is skipped
 with a warning rather than refusing the job. A match that holds a path
 `worktree_copy` names is skipped with a warning, since the named path
