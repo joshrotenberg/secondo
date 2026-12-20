@@ -173,8 +173,9 @@ fn claim_file(worktree: &Path) -> PathBuf {
 }
 
 /// The lock that serializes taking over a worktree's claim. An OS file
-/// lock, so a claimant that dies releases it. The file is kept: removing
-/// it while another process waits on it would split the lock.
+/// lock, so a claimant that dies releases it. The file is never removed:
+/// unlinking it while another process holds or waits on it would split
+/// the lock. One empty file per worktree name is left in `claim-locks/`.
 /// In `claim-locks/` beside the worktrees directory, so nothing that
 /// lists worktrees sees it.
 fn claim_lock_file(worktree: &Path) -> PathBuf {
@@ -448,8 +449,9 @@ impl Supervisor {
                         let _ = std::fs::remove_dir_all(&path);
                     }
                 }
+                // The claim lock stays: unlinking it while a claimant holds
+                // it would let another lock a new file at the same path.
                 let _ = std::fs::remove_file(&claim);
-                let _ = std::fs::remove_file(claim_lock_file(&path));
                 report.worktrees_removed += 1;
             }
         }
