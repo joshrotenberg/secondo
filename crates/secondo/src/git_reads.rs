@@ -540,7 +540,12 @@ fn read_file(root: &Path, files: &Allowed, a: &ReadArgs) -> CallToolResult {
         Ok(f) => f,
         Err(e) => return CallToolResult::error(e),
     };
-    // The file is opened once, and checked and read through that handle.
+    // Checked before opening, so a named pipe is never opened (the open
+    // would wait for a writer); then opened once, and checked and read
+    // through that handle.
+    if !std::fs::metadata(&file).is_ok_and(|m| m.is_file()) {
+        return CallToolResult::error(format!("`{}` is not a file", a.path));
+    }
     let opened = std::fs::File::open(&file).and_then(|f| f.metadata().map(|m| (f, m)));
     let handle = match opened {
         Ok((_, m)) if !m.is_file() => {
@@ -723,7 +728,7 @@ const MAX_WALK: usize = 500_000;
 /// followed (`start` is already resolved) and `.git` is skipped. The flag
 /// says the walk stopped early: past `cap` bytes, `MAX_WALK` entries, or
 /// `TIME_LIMIT`.
-fn walk_files(base: &Path, start: &Path, cap: usize) -> (Vec<u8>, bool) {
+fn walk_files(base: &Path, start: &Path, cap: usize) -> Result<(Vec<u8>, bool), String> {
     let deadline = std::time::Instant::now() + TIME_LIMIT;
     let mut out = Vec::new();
     let push = |p: &Path, out: &mut Vec<u8>| {
@@ -738,18 +743,32 @@ fn walk_files(base: &Path, start: &Path, cap: usize) -> (Vec<u8>, bool) {
     };
     if start.is_file() {
         push(start, &mut out);
-        return (out, false);
+        return Ok((out, false));
     }
+    // The scope itself must be listable; a directory below it that cannot
+    // be makes the list partial.
     let mut queue = vec![start.to_path_buf()];
     let mut seen = 0;
+    let mut partial = false;
+    let mut top = true;
     while let Some(dir) = queue.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if top => return Err(e.to_string()),
+            Err(_) => {
+                partial = true;
+                continue;
+            }
         };
-        for entry in entries.flatten() {
+        top = false;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                partial = true;
+                continue;
+            };
             seen += 1;
             if seen > MAX_WALK || out.len() > cap || std::time::Instant::now() > deadline {
-                return (out, true);
+                return Ok((out, true));
             }
             let Ok(kind) = entry.file_type() else {
                 continue;
@@ -763,7 +782,7 @@ fn walk_files(base: &Path, start: &Path, cap: usize) -> (Vec<u8>, bool) {
             }
         }
     }
-    (out, false)
+    Ok((out, partial))
 }
 
 /// The most paths `glob` lists.
@@ -796,46 +815,27 @@ async fn glob(root: PathBuf, allowed: Allowed, a: GlobArgs) -> CallToolResult {
     args.push("--".into());
     // A path in the root is listed relative to it; a directory a challenge
     // names outside it is walked and listed by its full path.
-    let inside = a.path.as_deref().is_none_or(|p| path(p).is_ok());
-    let (walk_from, prefix) = match &a.path {
-        Some(p) if inside => (p.clone(), String::new()),
+    // With no path, git lists the root's files (ignored ones left out).
+    // A path, in the root or a directory a challenge names outside it, is
+    // walked on disk, confined like `read`, so a named directory git
+    // ignores is still listed. Outside the root, results are full paths.
+    let scope = match &a.path {
+        None => None,
         Some(p) => match confine(&root, &allowed, p) {
-            Ok(real) if !real.starts_with(&root) => {
-                let shown = format!("{}/", real.display());
-                (real.display().to_string(), shown)
-            }
-            Ok(_) => {
-                return CallToolResult::error(format!(
-                    "`{p}`: give a path in the repository relative to its root"
-                ));
-            }
+            Ok(real) => Some(real),
             Err(e) => return CallToolResult::error(e),
         },
-        None => (String::new(), String::new()),
     };
-    let listed = if inside && in_git_tree(&root).await {
-        if let Some(p) = &a.path {
-            args.push(p.clone());
-        }
+    let outside = scope.as_ref().filter(|s| !s.starts_with(&root)).cloned();
+    let listed = if scope.is_none() && in_git_tree(&root).await {
         git_capped(&root, &args, MAX_LIST).await.map(|o| (o, false))
     } else {
-        // Not in git, or outside the root: walk the files, confined like
-        // `read`.
-        let start = if walk_from.is_empty() {
-            Ok(root.clone())
-        } else if inside {
-            confine(&root, &Allowed::default(), &walk_from)
-        } else {
-            Ok(PathBuf::from(&walk_from))
-        };
-        let start = match start {
-            Ok(s) => s,
-            Err(e) => return CallToolResult::error(e),
-        };
-        let base = if inside { root.clone() } else { start.clone() };
-        tokio::task::spawn_blocking(move || Ok(walk_files(&base, &start, MAX_LIST)))
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()))
+        let start = scope.clone().unwrap_or_else(|| root.clone());
+        let base = outside.clone().unwrap_or_else(|| root.clone());
+        match tokio::task::spawn_blocking(move || walk_files(&base, &start, MAX_LIST)).await {
+            Ok(r) => r,
+            Err(e) => Err(e.to_string()),
+        }
     };
     let (mut out, walk_cut) = match listed {
         Ok(o) => o,
@@ -864,7 +864,12 @@ async fn glob(root: PathBuf, allowed: Allowed, a: GlobArgs) -> CallToolResult {
             entry
         };
         if glob_match(pat, name) {
-            seen.insert(format!("{prefix}{}", String::from_utf8_lossy(entry)));
+            let rel = String::from_utf8_lossy(entry);
+            seen.insert(match &outside {
+                // Joined natively, so `read` can open it on any platform.
+                Some(dir) => dir.join(rel.as_ref()).display().to_string(),
+                None => rel.into_owned(),
+            });
         }
     }
     let total = seen.len();
@@ -1289,6 +1294,21 @@ mod tests {
         };
         let rs = text(&glob("*.rs").await);
         assert_eq!(rs, "src/a.rs\n");
+        // A directory git ignores is listed when named.
+        std::fs::write(root.join(".gitignore"), "build/\n").unwrap();
+        std::fs::create_dir(root.join("build")).unwrap();
+        std::fs::write(root.join("build/out.rs"), "x\n").unwrap();
+        assert_eq!(text(&glob("*.rs").await), "src/a.rs\n");
+        let named = super::glob(
+            root.clone(),
+            Allowed::default(),
+            GlobArgs {
+                pattern: "*.rs".into(),
+                path: Some("build".into()),
+            },
+        )
+        .await;
+        assert_eq!(text(&named), "build/out.rs\n", "{named:?}");
         let txt = text(&glob("**/*.txt").await);
         assert!(txt.contains("new.txt") && !txt.contains("canary"), "{txt}");
     }
@@ -1378,6 +1398,17 @@ mod tests {
             assert!(via.is_error && !text(&via).contains("canary"), "{via:?}");
             let all = text(&glob("*.txt", None).await);
             assert!(!all.contains("canary"), "{all}");
+            // A named pipe is refused without being opened (which would
+            // wait for a writer).
+            let fifo = root.join("pipe");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(read("pipe").is_error);
         }
     }
 

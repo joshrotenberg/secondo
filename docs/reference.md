@@ -195,7 +195,9 @@ A Claude Code challenge reads the same way: a challenge of git changes reads
 its snapshot and diff, and a challenge of text or `paths` reads the
 workspace and the paths it names (`glob` lists a named directory outside the
 workspace by full path). Outside git, `grep` and `glob` search the
-directory's files directly, without following symlinks. With
+directory's files directly, without following symlinks. The history
+tools read the committed history of the repository the workspace is in,
+which for a challenge of a subdirectory is wider than the workspace. With
 `sandbox: inherit` none of this applies: Claude Code's own settings decide.
 Codex runs git in its read-only sandbox and is told to run only those
 commands. That sandbox can read the whole disk, so a Codex review is not
