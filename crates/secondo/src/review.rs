@@ -472,9 +472,25 @@ async fn start_review(
                 .is_none_or(|b| secondo_backends::backend(b).capabilities().native_review)
     });
     let host = ctx.client_info().map(|i| i.name);
+    // A configured backend with no built-in reviewer gives way to Codex
+    // when the call asks for `native`; say so.
+    let mut switched = None;
     let requested = if native {
         match input.common.backend {
-            None => Some(NATIVE_DEFAULT),
+            None => {
+                if let Some(configured) = config.backend(Verb::Review)
+                    && !secondo_backends::backend(configured)
+                        .capabilities()
+                        .native_review
+                {
+                    switched = Some(format!(
+                        "native review runs on {}; the configured backend {} was not used",
+                        NATIVE_DEFAULT.program(),
+                        configured.program()
+                    ));
+                }
+                Some(NATIVE_DEFAULT)
+            }
             Some(b) if secondo_backends::backend(b).capabilities().native_review => Some(b),
             Some(other) => {
                 return Err(ErrorInfo::new(
@@ -535,6 +551,7 @@ async fn start_review(
         run.extra
             .insert("reviewer".into(), json!("codex exec review"));
     }
+    run.warnings.extend(switched);
     if native && extra_context.is_some() {
         run.warnings.push(
             "`context`, `context_paths` and `from_job` were not passed: codex exec review takes no instructions together with a commit or base"

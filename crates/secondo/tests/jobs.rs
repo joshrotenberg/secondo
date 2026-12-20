@@ -714,6 +714,7 @@ async fn native_review_runs_codex_exec_review_on_the_snapshot() {
     assert_eq!(result["coverage"]["files_reviewed"], json!(["notes.txt"]));
     let warnings = envelope["warnings"].to_string();
     assert!(warnings.contains("`focus` was not passed"), "{warnings}");
+    assert!(!warnings.contains("was not used"), "{warnings}");
 
     let args = server.file("secondo-fake-codex.args").unwrap();
     assert!(args.contains("review"), "{args}");
@@ -725,6 +726,23 @@ async fn native_review_runs_codex_exec_review_on_the_snapshot() {
     assert!(!args.contains("--output-schema"), "{args}");
     assert_eq!(worktrees_left(dir.path()), 0);
     assert_eq!(git(&work, &["status", "--porcelain"]).trim(), "M notes.txt");
+
+    // A configured backend without a native reviewer gives way, with a
+    // warning that names it.
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "default_backend = \"claude\"\n",
+    )
+    .unwrap();
+    let (envelope, is_error, _) = server.call("secondo_review", json!({"native": true})).await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["backend"], "codex");
+    let warnings = envelope["warnings"].to_string();
+    assert!(
+        warnings
+            .contains("native review runs on codex; the configured backend claude was not used"),
+        "{warnings}"
+    );
 
     let (envelope, is_error, _) = server
         .call(
