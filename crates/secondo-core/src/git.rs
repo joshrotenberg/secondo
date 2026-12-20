@@ -1541,18 +1541,14 @@ pub fn collect_delegate(
         let ignore_case =
             run_wt(&["config", "--bool", "core.ignoreCase"], &[]).is_ok_and(|v| v.trim() == "true");
         let lower: Vec<String> = paths.iter().map(|p| p.to_lowercase()).collect();
-        // Where git ignores case, the filesystem folds names, perhaps also
-        // Unicode forms that lowercasing cannot compare (a decomposed
-        // `café` staged as `CAFÉ`): the copies as the filesystem finds them
-        // now, by identity.
-        let copy_ids: std::collections::HashSet<(u64, u64)> = if ignore_case {
-            paths
-                .iter()
-                .filter_map(|p| entry_id(wt, Path::new(p)))
-                .collect()
-        } else {
-            Default::default()
-        };
+        // The filesystem can fold names, perhaps also Unicode forms that
+        // lowercasing cannot compare (a decomposed `café` staged as
+        // `CAFÉ`), whatever git's setting says: the copies as the
+        // filesystem finds them now, by identity.
+        let copy_ids: std::collections::HashSet<(u64, u64)> = paths
+            .iter()
+            .filter_map(|p| entry_id(wt, Path::new(p)))
+            .collect();
         let staged = raw(
             &[
                 "diff",
@@ -1618,14 +1614,14 @@ pub fn collect_delegate(
         for (i, (path, old_mode, old_id, new_id, link)) in entries.iter().enumerate() {
             let path: &[u8] = path;
             let shown = String::from_utf8_lossy(path);
-            let by_case = ignore_case && {
+            let by_case = (ignore_case && {
                 let p = shown.to_lowercase();
                 lower.iter().any(|c| {
                     p == *c
                         || p.strip_prefix(c.as_str())
                             .is_some_and(|r| r.starts_with('/'))
-                }) || within_ids(wt, &path_from_bytes(path), &copy_ids)
-            };
+                })
+            }) || within_ids(wt, &path_from_bytes(path), &copy_ids);
             let on_disk = wt.join(path_from_bytes(path));
             // A symlink's blob is its target, so it is checked against the
             // copied files too.
