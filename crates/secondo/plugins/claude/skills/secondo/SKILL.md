@@ -71,11 +71,14 @@ that job's branch.
   against the code before acting on it, and say which ones you checked and
   which you rejected and why. A finding with `verified: false` is one the
   reviewer could not confirm: check it first.
-- For a finding you rejected because it is already known or does not apply
-  here, call `secondo_dismiss` with the job, the finding ID, `reason`
-  (`known` or `not_relevant`) and a one-sentence `note`. Later reviews of
-  the repository then list it under `dismissed`, not `findings`. Tell the
-  user what you dismissed; `undo: true` brings it back.
+- For a finding you checked and found wrong for this repository (already
+  known or accepted, or not a problem in this code), call `secondo_dismiss`
+  with the job, the finding ID, `reason` (`known` or `not_relevant`) and a
+  one-sentence `note`. A dismissal is stored for the whole repository and
+  hides the finding from every later review and challenge, so never dismiss
+  a correct finding because it is outside the question you asked: leave it,
+  and mention it to the user. Tell the user what you dismissed; `undo: true`
+  brings it back.
 - A review sees a snapshot of the changes, including untracked files, and
   never edits your files.
 - Report the verdict and the findings you agree with to the user; do not
