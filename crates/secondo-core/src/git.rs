@@ -1407,7 +1407,19 @@ pub fn collect_delegate(
         // applies its own filename normalization to them.
         let literal = [("GIT_LITERAL_PATHSPECS", "1")];
         let paths: Vec<String> = start.copied.iter().map(|p| git_spelling(p)).collect();
-        for batch in paths.chunks(COPIED_PATHS_PER_CALL) {
+        let mut batches: Vec<&[String]> = Vec::new();
+        let (mut start_at, mut len) = (0, 0);
+        for (i, p) in paths.iter().enumerate() {
+            if i > start_at && len + p.len() + 3 > COPIED_PATH_BYTES_PER_CALL {
+                batches.push(&paths[start_at..i]);
+                (start_at, len) = (i, 0);
+            }
+            len += p.len() + 3;
+        }
+        if start_at < paths.len() {
+            batches.push(&paths[start_at..]);
+        }
+        for batch in batches {
             // What the run made there: staged files that are not a plain
             // copy of the workspace's file.
             // Against the base, where nothing under them was tracked, so
@@ -1570,9 +1582,9 @@ fn git_spelling(p: &Path) -> String {
     }
 }
 
-/// Copied paths per git call at collection, to stay under Windows'
-/// command-line limit.
-const COPIED_PATHS_PER_CALL: usize = 100;
+/// Bytes of copied paths per git call at collection, well under Windows'
+/// 32,767-character command line.
+const COPIED_PATH_BYTES_PER_CALL: usize = 8 * 1024;
 
 /// The most `.worktreeinclude` matches a delegate job copies.
 pub const MAX_WORKTREE_INCLUDE: usize = 1000;
@@ -1775,10 +1787,12 @@ pub fn copy_ignored(start: &DelegateStart, paths: &[PathBuf]) -> (Vec<PathBuf>, 
         let shown = git_spelling(rel);
         let src = start.repo_root.join(rel);
         // Inside a directory copied already (a `.worktreeinclude` match
-        // under a worktree_copy path): that copy brought it.
+        // under a worktree_copy path), and that copy brought it. One the
+        // directory copy left out goes through the checks below.
         if copied
             .iter()
             .any(|c: &PathBuf| rel != c && rel.starts_with(c))
+            && std::fs::symlink_metadata(wt.join(rel)).is_ok()
         {
             continue;
         }

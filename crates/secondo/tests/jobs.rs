@@ -2751,6 +2751,9 @@ async fn delegate_copies_what_worktreeinclude_lists() {
     // ignored even though a `target` rule would be.
     #[cfg(unix)]
     std::fs::write(work.join(":target"), "colon\n").unwrap();
+    // A dangling link the file matches is named, not dropped.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("gone", work.join("sub/stale.log")).unwrap();
     let codex = format!(
         "#version codex-cli 0.177.4\n#copy .env=seen-env.txt\n#copy node_modules/pkg/index.js=seen-pkg.txt\n#copy sub/run.log=seen-log.txt\n#copy node_modules/top.js=seen-top.txt\n#write cache1.dat=made by the run\n{CODEX_FIXTURE}"
     );
@@ -2784,6 +2787,10 @@ async fn delegate_copies_what_worktreeinclude_lists() {
     #[cfg(unix)]
     {
         assert!(warnings.contains("`:target` is not ignored"), "{warnings}");
+        assert!(
+            warnings.contains("`sub/stale.log` was not copied: it does not resolve"),
+            "{warnings}"
+        );
     }
     // worktree_copy names `node_modules/pkg`, inside the `node_modules/`
     // match: the asked-for path wins and the match is skipped, said so.

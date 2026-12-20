@@ -436,7 +436,10 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                         ))
                     }
                     Ok(Some(path)) => found.push(path),
-                    Ok(None) => {}
+                    // Listed by git but not resolvable: a dangling link.
+                    Ok(None) => warnings.push(format!(
+                        ".worktreeinclude match `{p}` was not copied: it does not resolve to a file or directory"
+                    )),
                     Err(e) => warnings.push(format!(
                         ".worktreeinclude match `{p}` was not copied: {}",
                         e.message
