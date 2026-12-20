@@ -3408,6 +3408,17 @@ async fn cleanup_removes_leftover_worktrees_and_expired_branches() {
         ids.push(id);
     }
     server.close().await;
+    // A backend the server waited on leaves no PID behind: the OS can give
+    // it to another process, which cleanup would take for the backend
+    // still running (#397).
+    let db = rusqlite::Connection::open(dir.path().join("state").join("state.db")).unwrap();
+    for id in &ids {
+        let pid: Option<u32> = db
+            .query_row("SELECT pid FROM jobs WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pid, None, "{id}");
+    }
+    drop(db);
 
     // The second branch moved on: the user built on it.
     let second = format!("secondo/{}", ids[1]);

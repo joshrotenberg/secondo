@@ -487,6 +487,20 @@ impl Db {
         })
     }
 
+    /// Forget the backend process ID once the process has been waited on:
+    /// its PID is free for the OS to reuse, so a later check would find
+    /// another process (#397).
+    pub fn clear_pid(&self, id: &str) -> DbResult<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE jobs SET pid = NULL, pid_started = NULL WHERE id = ?1",
+                params![id],
+            )
+            .map_err(err)?;
+            Ok(())
+        })
+    }
+
     /// Record a finished job and its envelope.
     pub fn finish(&self, envelope: &Envelope, now: i64) -> DbResult<()> {
         let Some(job) = &envelope.job else {
