@@ -694,9 +694,17 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     let (root, wt) = (start.repo_root.clone(), start.worktree.clone());
     let finish_claim = claimed.clone();
     let finish_tmp = dir.join("tmp");
+    let finish_id = id.clone();
     let on_finish = Box::new(move || {
-        git::remove_worktree(&root, &wt);
         let _ = std::fs::remove_dir_all(&finish_tmp);
+        // A continuation whose claim another job took over (it expired
+        // while this server was suspended, say) leaves that job's worktree.
+        if let Some(path) = &finish_claim
+            && !secondo_core::Supervisor::holds_claim(path, &finish_id)
+        {
+            return;
+        }
+        git::remove_worktree(&root, &wt);
         release(&finish_claim);
     }) as secondo_core::OnFinish;
     // While waiting for a slot, a continuation keeps its claim fresh, so

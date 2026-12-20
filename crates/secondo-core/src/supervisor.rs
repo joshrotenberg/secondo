@@ -153,8 +153,13 @@ struct Handle {
 
 /// Owns this server's jobs.
 /// How old a worktree directory with no job record must be before cleanup
-/// removes it.
-const UNRECORDED_WORKTREE_GRACE: Duration = Duration::from_secs(600);
+/// removes it: longer than a call can wait for a job slot (600 s) after
+/// preparing it.
+const UNRECORDED_WORKTREE_GRACE: Duration = Duration::from_secs(30 * 60);
+
+/// How long a claim whose job has no record yet holds its worktree. A
+/// continuation waiting for a job slot refreshes it.
+const UNRECORDED_CLAIM_GRACE: Duration = Duration::from_secs(600);
 
 /// How long after a job finished cleanup waits before removing a worktree
 /// it left.
@@ -210,6 +215,8 @@ pub struct Supervisor {
     running: Mutex<HashMap<String, Handle>>,
     /// Set when shutdown begins: no job starts after it.
     closing: std::sync::atomic::AtomicBool,
+    /// Calls waiting for a job slot, which shutdown lets clean up.
+    waiting: std::sync::atomic::AtomicUsize,
 }
 
 impl Supervisor {
@@ -241,6 +248,7 @@ impl Supervisor {
             idle_timeout_ms: std::sync::atomic::AtomicU64::new(duration_ms(config.idle_timeout)),
             running: Mutex::new(HashMap::new()),
             closing: std::sync::atomic::AtomicBool::new(false),
+            waiting: std::sync::atomic::AtomicUsize::new(0),
         }))
     }
 
@@ -509,6 +517,13 @@ impl Supervisor {
         Err("in use".to_string())
     }
 
+    /// Whether `job_id` still holds the claim on `path`: another job may
+    /// have taken it over after it expired.
+    pub fn holds_claim(path: &Path, job_id: &str) -> bool {
+        std::fs::read_to_string(claim_file(path))
+            .is_ok_and(|t| t.lines().next().map(str::trim) == Some(job_id))
+    }
+
     /// Mark a claim made by [`Supervisor::claim_worktree`] as fresh, for a
     /// claimant that is not recorded yet and is still working.
     pub fn refresh_claim(path: &Path) {
@@ -565,7 +580,7 @@ impl Supervisor {
                 .and_then(|m| m.modified())
                 .ok()
                 .and_then(|t| t.elapsed().ok())
-                .is_none_or(|age| age < UNRECORDED_WORKTREE_GRACE),
+                .is_none_or(|age| age < UNRECORDED_CLAIM_GRACE),
             Err(_) => true,
         }
     }
@@ -616,26 +631,30 @@ impl Supervisor {
     ) -> Result<JobInfo, ErrorInfo> {
         let deadline = Instant::now() + wait;
         let mut on_finish = req.on_finish.take();
-        loop {
-            match self.start_inner(req, on_finish, !wait.is_zero()) {
-                Ok(info) => return Ok(info),
-                Err(Refused::Error(e)) => return Err(e),
+        self.waiting
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let result = loop {
+            // One last try at the deadline takes a slot freed before it.
+            let last = Instant::now() >= deadline;
+            match self.start_inner(req, on_finish, true) {
+                Ok(info) => break Ok(info),
+                Err(Refused::Error(e)) => break Err(e),
                 Err(Refused::Full(r, f)) => {
                     (req, on_finish) = (*r, f);
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if !left.is_zero() && keep_waiting() {
-                        tokio::time::sleep(SLOT_POLL.min(left)).await;
-                    }
-                    // Past the deadline, no slot is taken, even a free one.
-                    if Instant::now() >= deadline || !keep_waiting() || self.is_closing() {
+                    if last || !keep_waiting() || self.is_closing() {
                         if let Some(f) = on_finish.take() {
                             f();
                         }
-                        return Err(self.full_error(Some(wait)));
+                        break Err(self.full_error((!wait.is_zero()).then_some(wait)));
                     }
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    tokio::time::sleep(SLOT_POLL.min(left)).await;
                 }
             }
-        }
+        };
+        self.waiting
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        result
     }
 
     fn is_closing(&self) -> bool {
@@ -943,6 +962,12 @@ impl Supervisor {
     pub async fn shutdown(&self) {
         self.closing
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Calls waiting for a slot notice within one poll and clean up
+        // what they prepared (a continuation's claim, say).
+        let until = Instant::now() + SLOT_POLL * 4;
+        while self.waiting.load(std::sync::atomic::Ordering::SeqCst) > 0 && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         // Again, for a job that was starting as shutdown began.
         for _ in 0..3 {
             let ids: Vec<String> = self.lock_running().keys().cloned().collect();
