@@ -49,8 +49,9 @@ pub struct ReviewInput {
     /// cannot be passed to it.
     #[serde(default)]
     pub native: Option<bool>,
-    /// Diff size limit in bytes (default 1 MiB). Past it the diff is cut and
-    /// `coverage.truncated` is set.
+    /// Diff size limit in bytes (default 1 MiB). Past it the diff is cut,
+    /// `coverage.truncated` is set, and files the cut left out are skipped
+    /// with reason `size_limit`.
     #[serde(default)]
     pub max_diff_bytes: Option<u64>,
     #[serde(flatten)]
@@ -505,7 +506,7 @@ async fn start_review(
     let prompt = findings::review_prompt(
         &target.describe(),
         &prepared.diff_path.display().to_string(),
-        &prepared.coverage.files_reviewed,
+        &prepared.coverage.readable_files(),
         prepared.coverage.truncated,
         input.focus.as_deref(),
         extra_context.as_deref(),
@@ -688,7 +689,7 @@ async fn start_challenge(
             &Subject::Diff {
                 target: &target.describe(),
                 diff_path: &diff,
-                files: &p.coverage.files_reviewed,
+                files: &p.coverage.readable_files(),
                 truncated: p.coverage.truncated,
             },
             context,
