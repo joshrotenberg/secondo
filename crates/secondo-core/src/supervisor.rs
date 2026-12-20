@@ -1140,13 +1140,22 @@ fn pruned_envelope(record: &JobRecord, diff: &Path, deleted: bool) -> Option<Env
         "git -C \"$(git rev-parse --show-toplevel)\" apply '{}'",
         diff.display()
     )];
-    // `take` holds only commands; the note goes beside it.
-    if result["includes_uncommitted"].as_bool() == Some(true) {
-        result["take_note"] = serde_json::json!(
+    // `take` holds only commands; the note goes beside it, rewritten with
+    // `take`: the saved diff starts from this job's own base, which for a
+    // continuation is the earlier job's result, not the chain's start.
+    result["take_note"] = if let Some(earlier) = result["continued_from"].as_str() {
+        serde_json::json!(format!(
+            "The diff starts from the result of job {earlier}, so apply it to a tree that \
+             already has that job's changes."
+        ))
+    } else if result["includes_uncommitted"].as_bool() == Some(true) {
+        serde_json::json!(
             "The diff starts from a snapshot of your uncommitted changes, so apply it to a \
              tree that still has them."
-        );
-    }
+        )
+    } else {
+        serde_json::Value::Null
+    };
     result["branch"] = serde_json::Value::Null;
     result["take"] = serde_json::json!(take);
     envelope.warnings.push(if deleted {
