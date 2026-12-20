@@ -437,7 +437,10 @@ pub fn repo_root(workspace: &Path) -> Result<PathBuf, ErrorInfo> {
 
 /// The canonical common git directory of the repository at `root`.
 pub fn common_dir(root: &Path) -> Option<PathBuf> {
-    let dir = git_line(root, &["rev-parse", "--git-common-dir"], &[]).ok()?;
+    // Only git's line end is removed: a path may end in a space.
+    let out = git(root, &["rev-parse", "--git-common-dir"], &[]).ok()?;
+    let dir = out.strip_suffix('\n').unwrap_or(&out);
+    let dir = dir.strip_suffix('\r').unwrap_or(dir);
     std::fs::canonicalize(root.join(dir)).ok()
 }
 

@@ -1685,7 +1685,7 @@ async fn a_killed_servers_delegate_work_is_collected_before_cleanup() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn orphaned_work_from_a_removed_linked_checkout_lands_in_the_main_one() {
+async fn orphaned_work_from_a_removed_linked_checkout_is_kept() {
     let dir = tempfile::tempdir().unwrap();
     let main = work_repo(dir.path());
     // The caller works in a linked checkout, removed before collection.
@@ -1734,29 +1734,20 @@ async fn orphaned_work_from_a_removed_linked_checkout_lands_in_the_main_one() {
         )
         .unwrap();
     let mut third = Server::start(&other, &claude_script(), &codex_script(), &env).await;
-    for _ in 0..100 {
-        if !worktree.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(!worktree.exists(), "cleanup left the worktree");
-    let branch = format!("secondo/{id}");
-    assert_eq!(
-        git(&main, &["show", &format!("{branch}:made.txt")]),
-        "partial work\n"
-    );
+    // Cleanup ran at start: nothing is collected into another checkout,
+    // and the worktree is kept for a person (#318).
     let (envelope, _, _) = third
         .call("secondo_job_result", json!({"job_id": id}))
         .await;
-    assert_eq!(envelope["job"]["state"], "failed", "{envelope}");
-    assert_eq!(envelope["result"]["branch"], branch, "{envelope}");
     assert!(
         envelope["warnings"]
             .to_string()
-            .contains("what the run left in the worktree was collected later"),
+            .contains("is no longer a checkout of the repository the job was made from"),
         "{envelope}"
     );
+    assert!(worktree.exists(), "cleanup removed uncollected work");
+    let branch = format!("secondo/{id}");
+    assert!(git(&main, &["branch", "--list", &branch]).trim().is_empty());
     third.close().await;
 }
 
