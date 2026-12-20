@@ -979,6 +979,14 @@ mod tests {
                 "not a setting",
             ),
             (
+                set("wait_seconds", Value::from(9999), Scope::User),
+                "must be 0 to 600",
+            ),
+            (
+                set("ask.native", Value::Bool(true), Scope::User),
+                "applies only to [review]",
+            ),
+            (
                 set("wait_seconds", serde_json::json!([1]), Scope::User),
                 "string, number",
             ),

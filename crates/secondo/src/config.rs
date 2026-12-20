@@ -202,7 +202,73 @@ pub const USER_ONLY: [&str; 7] = [
     "delegate.branch_ttl_days",
 ];
 
+/// The longest `wait_seconds` a call may hold.
+pub const MAX_WAIT_SECONDS: u64 = 600;
+
 impl File {
+    /// Values that parse but that secondo would change or ignore: numbers
+    /// out of range, and verb keys in a table they do not apply to (every
+    /// verb table shares one struct, so parsing cannot catch those).
+    fn value_problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut wait = |key: &str, v: Option<u64>| {
+            if v.is_some_and(|v| v > MAX_WAIT_SECONDS) {
+                out.push(format!("{key}: must be 0 to {MAX_WAIT_SECONDS}"));
+            }
+        };
+        wait("wait_seconds", self.wait_seconds);
+        let verbs = [
+            ("ask", &self.ask),
+            ("review", &self.review),
+            ("challenge", &self.challenge),
+            ("delegate", &self.delegate),
+        ];
+        for (name, v) in verbs {
+            wait(
+                &format!("{name}.wait_seconds"),
+                v.as_ref().and_then(|v| v.wait_seconds),
+            );
+        }
+        let mut at_least_one = |key: String, v: Option<u64>| {
+            if v == Some(0) {
+                out.push(format!("{key}: must be at least 1"));
+            }
+        };
+        at_least_one("timeout_seconds".into(), self.timeout_seconds);
+        at_least_one("idle_timeout_seconds".into(), self.idle_timeout_seconds);
+        at_least_one("max_jobs".into(), self.max_jobs.map(|n| n as u64));
+        for (name, v) in verbs {
+            at_least_one(
+                format!("{name}.timeout_seconds"),
+                v.as_ref().and_then(|v| v.timeout_seconds),
+            );
+        }
+        for (name, v) in verbs {
+            let Some(v) = v else { continue };
+            let misplaced = [
+                ("native", v.native.is_some(), "[review]"),
+                (
+                    "max_findings",
+                    v.max_findings.is_some(),
+                    "[review] and [challenge]",
+                ),
+                ("branch_ttl_days", v.branch_ttl_days.is_some(), "[delegate]"),
+                ("worktree_copy", v.worktree_copy.is_some(), "[delegate]"),
+            ];
+            for (key, set, applies) in misplaced {
+                let fits = match key {
+                    "native" => name == "review",
+                    "max_findings" => name == "review" || name == "challenge",
+                    _ => name == "delegate",
+                };
+                if set && !fits {
+                    out.push(format!("{name}.{key}: applies only to {applies}"));
+                }
+            }
+        }
+        out
+    }
+
     fn user_only_keys_set(&self) -> Vec<&'static str> {
         let hooks = self.hooks.unwrap_or_default();
         let set = [
@@ -478,7 +544,7 @@ fn read(path: &Path) -> Result<Option<File>, ErrorInfo> {
             )));
         }
     };
-    toml::from_str(&text).map(Some).map_err(|e| {
+    let file: File = toml::from_str(&text).map_err(|e| {
         // Name every bad key, as doctor does, instead of serde's first error.
         let found = problems(path, false);
         let detail = if found.is_empty() {
@@ -487,7 +553,16 @@ fn read(path: &Path) -> Result<Option<File>, ErrorInfo> {
             found.join("; ")
         };
         config_error(format!("config {}: {detail}", path.display()))
-    })
+    })?;
+    let found = file.value_problems();
+    if !found.is_empty() {
+        return Err(config_error(format!(
+            "config {}: {}",
+            path.display(),
+            found.join("; ")
+        )));
+    }
+    Ok(Some(file))
 }
 
 /// Every problem in one config file, for `secondo doctor`. Each top-level
@@ -514,6 +589,11 @@ pub fn problems_in(text: &str, repository: bool) -> Vec<String> {
             .map(|e| e.message().to_string())
     };
     let mut out = Vec::new();
+    // Each key alone, so a bad one does not hide the rest; values that parse
+    // but do not apply are checked on the whole file once it parses.
+    if let Ok(file) = toml::Value::Table(table.clone()).try_into::<File>() {
+        out.extend(file.value_problems());
+    }
     for (key, value) in &table {
         if repository && USER_ONLY.contains(&key.as_str()) {
             out.push(format!("{key} can only be set in the user config file"));
@@ -904,6 +984,41 @@ model = "repo-model"
         let c = load(Some(&user), None).unwrap();
         assert_eq!(c.backend(Verb::Ask), Some(BackendKind::Codex));
         assert_eq!(c.wait_seconds(Verb::Ask), Some(0));
+    }
+
+    #[test]
+    fn out_of_range_values_and_misplaced_verb_keys_are_problems() {
+        let text = "wait_seconds = 9999\ntimeout_seconds = 0\nmax_jobs = 0\nidle_timeout_seconds = 0\n\
+                    [ask]\nnative = true\nmax_findings = 3\nwait_seconds = 601\n\
+                    [review]\nbranch_ttl_days = 3\nworktree_copy = []\nnative = true\nmax_findings = 2\n\
+                    [challenge]\nmax_findings = 1\ntimeout_seconds = 0\n\
+                    [delegate]\nnative = false\nworktree_copy = [\".env\"]\nwait_seconds = 600\n";
+        let found = problems_in(text, false);
+        for expected in [
+            "wait_seconds: must be 0 to 600",
+            "ask.wait_seconds: must be 0 to 600",
+            "timeout_seconds: must be at least 1",
+            "challenge.timeout_seconds: must be at least 1",
+            "max_jobs: must be at least 1",
+            "idle_timeout_seconds: must be at least 1",
+            "ask.native: applies only to [review]",
+            "delegate.native: applies only to [review]",
+            "ask.max_findings: applies only to [review] and [challenge]",
+            "review.branch_ttl_days: applies only to [delegate]",
+            "review.worktree_copy: applies only to [delegate]",
+        ] {
+            assert!(found.iter().any(|p| p == expected), "{expected}: {found:?}");
+        }
+        assert_eq!(found.len(), 11, "{found:?}");
+
+        // A paid call's load refuses the file, naming the keys.
+        let dir = tempfile::tempdir().unwrap();
+        let user = write(dir.path(), "user.toml", "[ask]\nnative = true\n");
+        let err = load(Some(&user), None).unwrap_err().message;
+        assert!(
+            err.contains("ask.native: applies only to [review]"),
+            "{err}"
+        );
     }
 
     #[test]
