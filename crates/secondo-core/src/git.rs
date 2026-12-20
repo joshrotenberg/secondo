@@ -2270,7 +2270,12 @@ pub fn copy_ignored(
         };
         // Recorded only if something was written: a copy that failed before
         // that (a FIFO, say) has nothing to keep out of the result (#323).
-        let written = dst.symlink_metadata().is_ok();
+        // Left out only when the copy failed and nothing is there for sure.
+        let written = result.is_ok()
+            || !matches!(
+                dst.symlink_metadata(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            );
         if written {
             copied.push(rel.clone());
         }
