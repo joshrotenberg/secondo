@@ -288,6 +288,31 @@ struct Run {
     read_paths: Vec<PathBuf>,
 }
 
+/// A prepared snapshot and job directory no job owns yet, removed on drop
+/// unless disarmed.
+struct Unowned {
+    worktree: Option<(PathBuf, PathBuf)>,
+    dir: Option<PathBuf>,
+}
+
+impl Unowned {
+    fn disarm(mut self) {
+        self.worktree = None;
+        self.dir = None;
+    }
+}
+
+impl Drop for Unowned {
+    fn drop(&mut self) {
+        if let Some((root, wt)) = self.worktree.take() {
+            git::remove_worktree(&root, &wt);
+        }
+        if let Some(dir) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Envelope, ErrorInfo> {
     let sup = app.supervisor()?;
     let Run {
@@ -352,17 +377,25 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
             return Err(e);
         }
     };
+    // A Codex job is confined only on a version known to support it.
+    // The snapshot and job directory exist but no job owns them yet: if the
+    // server stops during the probe, the guard removes them.
+    let cli_version = if backend == BackendKind::Codex && !inherit_sandbox {
+        let guard = Unowned {
+            worktree: cleanup.clone(),
+            dir: Some(slot.dir.clone()),
+        };
+        let version = secondo_backends::read_version(backend, &program).await.ok();
+        guard.disarm();
+        version
+    } else {
+        None
+    };
     // Findings dismissed earlier in this repository are not raised again.
     let dismissals = crate::dismiss::lookup(app, &workspace);
     let on_finish = cleanup.map(|(root, wt)| {
         Box::new(move || git::remove_worktree(&root, &wt)) as secondo_core::OnFinish
     });
-    // A Codex job is confined only on a version known to support it.
-    let cli_version = if backend == BackendKind::Codex && !inherit_sandbox {
-        secondo_backends::read_version(backend, &program).await.ok()
-    } else {
-        None
-    };
     let job = if let Some(target) = native {
         let req = NativeReviewRequest {
             program,

@@ -208,22 +208,27 @@ instead of the read-only sandbox, which can read the whole disk. The profile
 allows reads of:
 
 - the working directory (the snapshot, or the workspace for a challenge of
-  text or `paths`);
+  text or `paths`), by its path, so a resumed session does not bring back
+  the roots of an earlier one;
 - the review's diff, the paths a challenge names, and the repository's git
   directory;
 - what commands need: Codex's `:minimal` set, the Command Line Tools,
   `/opt/homebrew`, `/usr/local`, `/nix`, and the directories of the Codex
   binary and the links to it (never your home directory itself or `/`).
 
-Everything else, including the rest of your home directory and `/tmp`, is
-denied, and nothing can be written. git in the job reads no user config or
+Everything else, including the rest of your home directory, `/tmp` and
+`/var/tmp`, is denied, and nothing can be written. git in the job reads no user config or
 global ignore file. A path whose name Codex would read as a pattern (`[`,
 `*` and the like) cannot be granted, and the result warns about it.
 
 The job keeps the read-only sandbox, with a warning, on Windows, with
 `profile` (a config profile can set its own `sandbox_mode`, which turns
-permission profiles off), and with a Codex older than 0.179.0 or whose
-version cannot be read. `sandbox: inherit` keeps Codex's own config, and
+permission profiles off), with a Codex older than 0.179.0 or whose version
+cannot be read, and when Codex requirements are managed in
+`/etc/codex/requirements.toml`, `/etc/codex/managed_config.toml` or macOS
+managed preferences, since those can replace the profile. Requirements
+managed from the cloud cannot be seen, so check them if your organization
+uses them. `sandbox: inherit` keeps Codex's own config, and
 `secondo_ask` keeps the read-only sandbox.
 
 `native: true` runs Codex's built-in reviewer (`codex exec review`) on the

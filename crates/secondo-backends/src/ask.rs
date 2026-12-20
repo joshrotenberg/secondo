@@ -268,7 +268,9 @@ const CODEX_TOOL_DIRS: [&str; 4] = [
 
 /// Shared temporary directories, which hold other sessions' files: denied
 /// unless a more specific entry (the workspace, a job file) allows a path.
-const CODEX_TMP_DIRS: [&str; 2] = ["/tmp", "/private/tmp"];
+/// Codex's macOS sandbox also opens `/private/var/tmp` as scratch space
+/// unless denied.
+const CODEX_TMP_DIRS: [&str; 4] = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"];
 
 /// Whether granting `dir` would open the home directory or the whole disk.
 fn too_broad(dir: &Path, home: Option<&Path>) -> bool {
@@ -324,7 +326,10 @@ fn codex_program_dirs(program: &Path, home: Option<&Path>) -> Vec<PathBuf> {
         }
     }
 
-    dirs.retain(|d| !too_broad(d, home));
+    // A link to the home directory is as broad as the home directory.
+    dirs.retain(|d| {
+        !too_broad(d, home) && !std::fs::canonicalize(d).is_ok_and(|real| too_broad(&real, home))
+    });
     dirs.sort();
     dirs.dedup();
     dirs
@@ -356,17 +361,19 @@ fn codex_read_profile(
             entries.insert(dir.into(), "deny");
         }
     }
-    let named = files.iter().filter(|f| f.exists()).filter(|f| {
-        // The workspace grant covers what is inside it.
-        let real = std::fs::canonicalize(f).unwrap_or(f.to_path_buf());
-        !real.starts_with(&real_workspace) && !f.starts_with(workspace)
-    });
+    // A named path is granted as its real path (`../x` is outside the
+    // workspace), unless the workspace grant covers it.
+    let named = files
+        .iter()
+        .filter_map(|f| std::fs::canonicalize(f).ok())
+        .filter(|real| !real.starts_with(&real_workspace));
     let reads = CODEX_TOOL_DIRS
         .iter()
         .map(PathBuf::from)
         .filter(|d| d.exists())
         .chain(codex_program_dirs(program, home))
-        .chain(named.cloned());
+        .chain(named)
+        .chain(std::iter::once(real_workspace.clone()));
     for path in reads {
         let path = path.display().to_string();
         if has_glob(&path) {
@@ -377,13 +384,30 @@ fn codex_read_profile(
         }
         entries.insert(path, "read");
     }
+    // Linux's sandbox masks a denied directory even under a more specific
+    // read grant, so a shared temp directory holding a granted path is left
+    // to the allowlist there instead of denied.
+    if cfg!(target_os = "linux") {
+        let granted: Vec<String> = entries
+            .iter()
+            .filter(|(_, a)| **a == "read")
+            .map(|(p, _)| p.clone())
+            .collect();
+        entries.retain(|dir, access| {
+            *access != "deny"
+                || !granted
+                    .iter()
+                    .any(|g| Path::new(g).starts_with(dir.as_str()))
+        });
+    }
     let mut table = vec![r#"":minimal"="read""#.to_string()];
     table.extend(
         entries
             .iter()
             .map(|(path, access)| format!("{}={}", toml_string(path), toml_string(access))),
     );
-    table.push(r#"":workspace_roots"={"."="read"}"#.to_string());
+    // The workspace is granted by its path, not as `:workspace_roots`, which
+    // a resumed session restores from the earlier run.
     let name = codex_profile_name();
     let args = vec![
         "-c".into(),
@@ -409,6 +433,14 @@ fn codex_profile_name() -> String {
     )
 }
 
+/// Files that hold managed Codex requirements, which can replace the
+/// generated permission profile.
+const CODEX_MANAGED_FILES: [&str; 3] = [
+    "/etc/codex/requirements.toml",
+    "/etc/codex/managed_config.toml",
+    "/Library/Managed Preferences/com.openai.codex.plist",
+];
+
 /// Why a read-only Codex job cannot run confined, `None` when it can.
 fn codex_not_confinable(profile: Option<&str>, version: Option<&str>) -> Option<String> {
     if cfg!(windows) {
@@ -418,6 +450,11 @@ fn codex_not_confinable(profile: Option<&str>, version: Option<&str>) -> Option<
         // A config profile may set its own `sandbox_mode`, which turns
         // permission profiles off.
         return Some("with `profile`".into());
+    }
+    if let Some(file) = CODEX_MANAGED_FILES.iter().find(|f| Path::new(f).exists()) {
+        // Managed requirements can replace a profile they do not list with
+        // their own default.
+        return Some(format!("with Codex requirements managed in `{file}`"));
     }
     let (a, b, c) = CODEX_PROFILE_MIN;
     match version.and_then(crate::probe::parse_triple) {
@@ -890,6 +927,7 @@ fn toml_string(s: &str) -> String {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
             c => out.push(c),
         }
     }
@@ -2336,6 +2374,8 @@ command = 'C:\tools\secondo.exe'
         std::fs::write(&globby, "g").unwrap();
         let gitdir = dir.path().join("repo.git");
         std::fs::create_dir(&gitdir).unwrap();
+        let spec = dir.path().join("spec.md");
+        std::fs::write(&spec, "s").unwrap();
         let req = AskRequest {
             git_reads: Some(GitReads {
                 program: PathBuf::from("/bin/secondo"),
@@ -2344,6 +2384,8 @@ command = 'C:\tools\secondo.exe'
                     diff.clone(),
                     ws.join("inside.md"),
                     globby.clone(),
+                    // Inside the workspace by name only.
+                    ws.join("../spec.md"),
                 ],
                 git_dir: Some(gitdir.clone()),
             }),
@@ -2394,15 +2436,20 @@ command = 'C:\tools\secondo.exe'
         let parsed: toml::Table = toml::from_str(&format!("t = {table}")).expect(table);
         let t = parsed["t"].as_table().unwrap();
         assert_eq!(t[":minimal"].as_str(), Some("read"));
-        assert_eq!(t[":workspace_roots"]["."].as_str(), Some("read"));
-        let key = |p: &Path| p.display().to_string();
+        // The workspace by path: a resumed session restores its own roots.
+        assert!(!t.contains_key(":workspace_roots"), "{table}");
+        let key = |p: &Path| std::fs::canonicalize(p).unwrap().display().to_string();
+        assert_eq!(t[&key(&ws)].as_str(), Some("read"), "{table}");
+        assert_eq!(t[&key(&spec)].as_str(), Some("read"), "{table}");
         assert_eq!(t[&key(&diff)].as_str(), Some("read"), "{table}");
         assert_eq!(t[&key(&gitdir)].as_str(), Some("read"), "{table}");
         // Covered by the workspace grant, or unsafe as a pattern: left out.
         assert!(!t.contains_key(&key(&ws.join("inside.md"))), "{table}");
         assert!(!t.contains_key(&key(&globby)), "{table}");
-        if Path::new("/tmp").exists() {
-            assert_eq!(t["/tmp"].as_str(), Some("deny"), "{table}");
+        for tmp in ["/tmp", "/var/tmp", "/private/var/tmp"] {
+            if Path::new(tmp).exists() && !cfg!(target_os = "linux") {
+                assert_eq!(t[tmp].as_str(), Some("deny"), "{table}");
+            }
         }
         assert!(
             job.spec
@@ -2455,6 +2502,13 @@ command = 'C:\tools\secondo.exe'
         });
         assert!(ask.spec.args.windows(2).any(|w| w == ["-s", "read-only"]));
         assert!(ask.spec.env.iter().all(|(k, _)| k != "GIT_CONFIG_GLOBAL"));
+    }
+
+    #[test]
+    fn toml_strings_escape_control_characters() {
+        let s = toml_string("a\nb\t\"c\\");
+        let parsed: toml::Table = toml::from_str(&format!("k = {s}")).unwrap();
+        assert_eq!(parsed["k"].as_str(), Some("a\nb\t\"c\\"));
     }
 
     /// A native Codex review is confined the same way, and reads the
@@ -2539,6 +2593,16 @@ command = 'C:\tools\secondo.exe'
         assert!(!dirs.contains(&root.join("pkg")), "{dirs:?}");
         assert!(!dirs.contains(&root), "{dirs:?}");
         assert!(!dirs.iter().any(|d| d.parent().is_none()), "{dirs:?}");
+        // A link to the home directory is the home directory.
+        let home = root.join("h");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("codex"), "").unwrap();
+        std::os::unix::fs::symlink(&home, root.join("alias")).unwrap();
+        let dirs = codex_program_dirs(&root.join("alias/codex"), Some(&home));
+        assert!(
+            !dirs.contains(&root.join("alias")) && !dirs.contains(&home),
+            "{dirs:?}"
+        );
     }
 
     #[test]
