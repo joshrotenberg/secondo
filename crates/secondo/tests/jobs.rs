@@ -625,6 +625,12 @@ async fn a_waiting_continuation_that_loses_its_worktree_says_so() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
+        // The waiting call holds the claim lock, so cleanup cannot find
+        // its claim expired meanwhile (#342).
+        let lock =
+            std::fs::File::open(state.join("claim-locks").join(format!("{job}.lock"))).unwrap();
+        assert!(lock.try_lock().is_err(), "the claim lock is not held");
+        drop(lock);
         // Replaced whole, as a takeover does.
         let aside = claim.with_extension("claim.new");
         std::fs::write(&aside, "j-other\n").unwrap();
@@ -641,6 +647,8 @@ async fn a_waiting_continuation_that_loses_its_worktree_says_so() {
             .contains("was taken over by job j-other"),
         "{refused}"
     );
+    let lock = std::fs::File::open(state.join("claim-locks").join(format!("{job}.lock"))).unwrap();
+    assert!(lock.try_lock().is_ok(), "the claim lock was kept");
     waiting.close().await;
     busy.close().await;
 }

@@ -189,8 +189,11 @@ fn open_claim_lock(worktree: &Path) -> Result<std::fs::File, String> {
         .map_err(|e| e.to_string())
 }
 
+/// The claim lock on a worktree, from [`Supervisor::hold_claim_lock`],
+/// held until dropped.
+pub struct ClaimLock(#[allow(dead_code)] std::fs::File);
+
 /// Hold the claim lock for `worktree` until the returned file is dropped.
-#[cfg(test)]
 fn lock_claim(worktree: &Path) -> Result<std::fs::File, String> {
     let lock = open_claim_lock(worktree)?;
     lock.lock().map_err(|e| e.to_string())?;
@@ -605,22 +608,38 @@ impl Supervisor {
     }
 
     /// Run `remove` and release the claim, both under the claim lock, if
-    /// `job_id` still holds the claim on `path`. False, without running
-    /// `remove`, when another job took the claim over (#318).
+    /// `job_id` still holds the claim on `path`. Nothing is run when
+    /// another job took the claim over (#318).
     ///
-    /// It does not wait for a lock held elsewhere: that is another
-    /// claimant, or cleanup collecting a claim that expired, so the
-    /// worktree is left to them.
-    pub fn remove_claimed(path: &Path, job_id: &str, remove: impl FnOnce()) -> bool {
-        let Ok(_lock) = try_lock_claim_briefly(path) else {
-            return false;
+    /// A lock held elsewhere is waited for on a thread of its own, so the
+    /// caller never blocks and a busy lock is not taken for a lost claim
+    /// (#342).
+    pub fn remove_claimed(path: &Path, job_id: &str, remove: impl FnOnce() + Send + 'static) {
+        let (owned, job_id) = (path.to_path_buf(), job_id.to_string());
+        let run = move |_lock: std::fs::File| {
+            if Self::holds_claim(&owned, &job_id) {
+                remove();
+                let _ = std::fs::remove_file(claim_file(&owned));
+            }
         };
-        if !Self::holds_claim(path, job_id) {
-            return false;
+        match try_lock_claim_briefly(path) {
+            Ok(lock) => run(lock),
+            Err(_) => {
+                let path = path.to_path_buf();
+                let _ = std::thread::Builder::new().spawn(move || {
+                    if let Ok(lock) = lock_claim(&path) {
+                        run(lock);
+                    }
+                });
+            }
         }
-        remove();
-        let _ = std::fs::remove_file(claim_file(path));
-        true
+    }
+
+    /// Hold the claim lock on `path` until the returned value is dropped,
+    /// so that no claimant and no cleanup can act on the worktree in the
+    /// meantime. None if it stays held elsewhere.
+    pub fn hold_claim_lock(path: &Path) -> Option<ClaimLock> {
+        try_lock_claim_briefly(path).ok().map(ClaimLock)
     }
 
     /// The job named first in the claim on `path`: the one holding it.
@@ -658,12 +677,7 @@ impl Supervisor {
     /// claim another job holds now is left alone, so a release that comes
     /// late or twice cannot drop it (#318).
     pub fn release_worktree(path: &Path, job_id: &str) {
-        // Without the lock, leave the claim: it expires on its own.
-        if let Ok(_lock) = try_lock_claim_briefly(path)
-            && Self::holds_claim(path, job_id)
-        {
-            let _ = std::fs::remove_file(claim_file(path));
-        }
+        Self::remove_claimed(path, job_id, || {});
     }
 
     /// Whether a job's recorded backend process still runs: the same PID
@@ -1594,11 +1608,20 @@ mod state_dir_tests {
         let wt = dir.path().join("state/worktrees/j-a");
         std::fs::create_dir_all(&wt).unwrap();
         sup.claim_worktree(&wt, "j-new").unwrap();
-        let mut removed = false;
-        assert!(!Supervisor::remove_claimed(&wt, "j-old", || removed = true));
-        assert!(!removed && Supervisor::holds_claim(&wt, "j-new"));
-        assert!(Supervisor::remove_claimed(&wt, "j-new", || removed = true));
-        assert!(removed && !claim_file(&wt).exists());
+        let removed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r = removed.clone();
+        Supervisor::remove_claimed(&wt, "j-old", move || {
+            r.store(true, std::sync::atomic::Ordering::SeqCst)
+        });
+        assert!(
+            !removed.load(std::sync::atomic::Ordering::SeqCst)
+                && Supervisor::holds_claim(&wt, "j-new")
+        );
+        let r = removed.clone();
+        Supervisor::remove_claimed(&wt, "j-new", move || {
+            r.store(true, std::sync::atomic::Ordering::SeqCst)
+        });
+        assert!(removed.load(std::sync::atomic::Ordering::SeqCst) && !claim_file(&wt).exists());
         let held = lock_claim(&wt).unwrap();
         assert_eq!(sup.claim_worktree(&wt, "j-next"), Err("in use".to_string()));
         drop(held);
