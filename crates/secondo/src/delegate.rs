@@ -279,13 +279,17 @@ fn continue_prompt(
     if !copied.is_empty() {
         let list: Vec<String> = copied.iter().map(|p| p.display().to_string()).collect();
         ignored.push_str(&format!(
-            " These ignored paths were copied in from the workspace: {}.",
+            " These ignored paths, relative to the repository root, were copied in from the \
+             workspace: {}.",
             list.join(", ")
         ));
     }
     // Named as resolved, as the backend reports its working directory:
     // Claude Code's edit permission covers only that spelling, so a path
     // through a symlink (/tmp on macOS) would be refused (#345).
+    // Unix only: on Windows it would give a \\?\ path, spelled unlike the
+    // working directory the backend is given.
+    #[cfg(unix)]
     let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let mut p = format!(
         "This continues your earlier work on this task. You are in a fresh temporary git \
