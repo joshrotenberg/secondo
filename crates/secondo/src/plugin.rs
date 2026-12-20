@@ -270,7 +270,7 @@ fn hosts_for_all(cmd: &str) -> Result<Vec<Host>, String> {
             Ok(_) => found.push(host),
             // A broken override is a mistake to point out, not an absent host.
             Err(e) if host.override_bin().is_some() => {
-                eprintln!("{cmd}: warning: skipping {}: {e}", host.name());
+                errln!("{cmd}: warning: skipping {}: {e}", host.name());
             }
             Err(_) => {}
         }
@@ -298,10 +298,16 @@ fn act_on(
     let all = steps(host, action, scope);
     let run = |steps: &[Step]| {
         run_steps(program, steps, dry_run, |args| {
+            // The child's stdout is passed on through secondo, so a closed
+            // reader (`| head`) cannot stop a step that did its work.
             Command::new(program)
                 .args(args)
-                .status()
-                .map(|s| s.success())
+                .stdout(std::process::Stdio::piped())
+                .output()
+                .map(|o| {
+                    out!("{}", String::from_utf8_lossy(&o.stdout));
+                    o.status.success()
+                })
                 .map_err(|e| e.to_string())
         })
     };
@@ -361,7 +367,7 @@ fn act(action: Action, hosts: &[Host], scope: Option<Scope>, dry_run: bool) -> E
             match host.locate() {
                 Ok(path) => path.display().to_string(),
                 Err(e) => {
-                    eprintln!("{cmd}: {e}");
+                    errln!("{cmd}: {e}");
                     failed = true;
                     continue;
                 }
@@ -370,7 +376,7 @@ fn act(action: Action, hosts: &[Host], scope: Option<Scope>, dry_run: bool) -> E
         match act_on(host, action, &program, scope, dry_run) {
             Ok(warnings) => {
                 for w in warnings {
-                    eprintln!("{cmd}: warning: {w}");
+                    errln!("{cmd}: warning: {w}");
                 }
                 if action == Action::Install && host == Host::Codex {
                     outln!(
@@ -379,7 +385,7 @@ fn act(action: Action, hosts: &[Host], scope: Option<Scope>, dry_run: bool) -> E
                 }
             }
             Err(e) => {
-                eprintln!("{cmd}: {e}");
+                errln!("{cmd}: {e}");
                 failed = true;
             }
         }
@@ -398,7 +404,7 @@ fn act(action: Action, hosts: &[Host], scope: Option<Scope>, dry_run: bool) -> E
 
 fn check_scope(host: Host, scope: Option<Scope>, cmd: &str) -> Result<(), ExitCode> {
     if host == Host::Codex && scope.is_some() {
-        eprintln!("{cmd}: --scope is for Claude Code; Codex plugins have no scope");
+        errln!("{cmd}: --scope is for Claude Code; Codex plugins have no scope");
         return Err(ExitCode::from(2));
     }
     Ok(())
@@ -442,7 +448,7 @@ fn run(action: Action, one: Option<Host>, scope: Option<Scope>, dry_run: bool) -
         None => match hosts_for_all(&cmd) {
             Ok(hosts) => hosts,
             Err(e) => {
-                eprintln!("{cmd}: {e}");
+                errln!("{cmd}: {e}");
                 return ExitCode::FAILURE;
             }
         },

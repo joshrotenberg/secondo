@@ -1,11 +1,12 @@
 //! The `secondo` binary: `serve`, `hook`, `doctor` and the CLI verbs.
 
 /// `print!` that does not panic when stdout is closed, as in
-/// `secondo doctor | head -1`: the rest of the output is dropped.
+/// `secondo doctor | head -1`: the rest of the output is dropped. Any other
+/// write error (a full disk) stops the command with a message.
 macro_rules! out {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
-        let _ = write!(std::io::stdout().lock(), $($arg)*);
+        crate::written(write!(std::io::stdout().lock(), $($arg)*));
     }};
 }
 
@@ -13,8 +14,27 @@ macro_rules! out {
 macro_rules! outln {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
-        let _ = writeln!(std::io::stdout().lock(), $($arg)*);
+        crate::written(writeln!(std::io::stdout().lock(), $($arg)*));
     }};
+}
+
+/// `eprintln!` that does not panic when stderr is closed (`2>&1 | head`).
+macro_rules! errln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
+/// A closed reader drops the rest of the output; another write error
+/// stops the command.
+pub(crate) fn written(result: std::io::Result<()>) {
+    if let Err(e) = result
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        errln!("secondo: could not write the output: {e}");
+        std::process::exit(1);
+    }
 }
 
 mod config;
@@ -167,7 +187,7 @@ fn main() -> ExitCode {
     {
         Ok(runtime) => runtime.block_on(real_main(command)),
         Err(e) => {
-            eprintln!("secondo: could not start the async runtime: {e}");
+            errln!("secondo: could not start the async runtime: {e}");
             ExitCode::FAILURE
         }
     }

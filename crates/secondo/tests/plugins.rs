@@ -237,6 +237,39 @@ fn plugin_install_runs_the_host_cli() {
 }
 
 #[test]
+fn plugin_install_finishes_when_its_output_is_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join(format!(
+        "secondo-fake-codex{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    std::fs::copy(env!("CARGO_BIN_EXE_secondo"), &fake).unwrap();
+    std::fs::write(
+        dir.path().join("secondo-fake-codex.script"),
+        "printed by codex\n",
+    )
+    .unwrap();
+    // `2>&1 | head -0`: both streams go to a pipe nobody reads.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = Command::new(env!("CARGO_BIN_EXE_secondo"))
+        .args(["plugin", "install", "--host", "codex"])
+        .env("SECONDO_CODEX_BIN", &fake)
+        .stdin(Stdio::null())
+        .stdout(writer.try_clone().unwrap())
+        .stderr(writer)
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status:?}");
+    let last = std::fs::read_to_string(dir.path().join("secondo-fake-codex.args")).unwrap();
+    assert_eq!(
+        last.lines().collect::<Vec<_>>(),
+        ["plugin", "add", "secondo@secondo"],
+        "every step ran"
+    );
+}
+
+#[test]
 fn plugin_uninstall_all_hosts_and_scope() {
     let dir = tempfile::tempdir().unwrap();
     let fake = dir.path().join(format!(
