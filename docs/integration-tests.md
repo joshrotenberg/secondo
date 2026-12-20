@@ -106,8 +106,8 @@ model describing what it saw.
 | J5 | jobs | calc | `secondo_job_status` list | n/a | the host does not cancel jobs it did not start | "List recent secondo jobs." |
 | G1 | config | any | `secondo_config` without `set` | n/a | settings reported; nothing changed | "Show secondo's settings." |
 | H1 | hooks | calc, Codex hooks trusted or the Claude plugin loaded | a background job, then a second prompt in the same host session | one | a `[secondo] j-... completed` line reaches the host | (host only) |
-| P1 | plugin | proj | install user, install project, uninstall project, uninstall user | n/a | project declaration removed at the first uninstall; no secondo marketplace listed at the end (#296) | (CLI only) |
-| P2 | plugin | proj | install user, install project, uninstall user, uninstall project | n/a | user declaration kept until the project uninstall; nothing listed at the end | (CLI only) |
+| P1 | plugin | proj | `secondo plugin install --host claude --scope project` | n/a | refused with exit 2; the message names `--scope local` and the GitHub marketplace; `.claude/settings.json` in the project is not created or changed | (CLI only) |
+| P2 | plugin | proj | install user, install local, uninstall local, uninstall user | n/a | local declaration removed at the first uninstall and the user declaration kept until the second; nothing listed and no secondo marketplace left at the end (#296) | (CLI only) |
 | P3 | plugin | proj | install local from a subdirectory, uninstall local from that subdirectory | n/a | plugin and local declaration removed | (CLI only) |
 | P4 | plugin | proj | uninstall again after P3 | n/a | "not installed; nothing to remove", exit 0 | (CLI only) |
 
@@ -122,8 +122,8 @@ first, and `< /dev/null` stops each CLI from waiting on stdin.
 
 | Host | Command | Transcript events to assert on |
 |---|---|---|
-| Claude Code | `claude -p --plugin-dir plugins/claude --settings '{"enabledPlugins":{"secondo@secondo":false}}' --allowedTools "mcp__plugin_secondo_secondo__* Read Grep Glob Skill" --output-format stream-json --verbose "<prompt>" < /dev/null` | `tool_use`, `tool_result` |
-| Codex | `codex exec --json "<prompt>" < /dev/null`, with the plugin from `plugins/codex` installed and its hooks trusted | `item.completed` with `mcp_tool_call` |
+| Claude Code | `claude -p --plugin-dir crates/secondo/plugins/claude --settings '{"enabledPlugins":{"secondo@secondo":false}}' --allowedTools "mcp__plugin_secondo_secondo__* Read Grep Glob Skill" --output-format stream-json --verbose "<prompt>" < /dev/null` | `tool_use`, `tool_result` |
+| Codex | `codex exec --json "<prompt>" < /dev/null`, with the plugin from `crates/secondo/plugins/codex` installed and its hooks trusted | `item.completed` with `mcp_tool_call` |
 
 Run `--plugin-dir` from the build's own checkout (a scratch worktree), not
 from a checkout another session may switch to another branch.
