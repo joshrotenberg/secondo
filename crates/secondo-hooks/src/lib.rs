@@ -249,15 +249,19 @@ pub enum Shipped {
 }
 
 /// The simple commands in a shell line, as words: quotes group words and
-/// hide separators, and `&`, `;`, `|` and newlines split commands. Lines
-/// after a heredoc start are its body, not commands, and are dropped.
+/// hide separators, and `&`, `;`, `|` and newlines split commands. A
+/// heredoc's body, from the line after its start through its terminator
+/// line, is not commands and is skipped; without a terminator, the rest of
+/// the line is body.
 fn simple_commands(line: &str) -> Vec<Vec<String>> {
     let mut commands = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
     let mut in_word = false;
     let mut quote: Option<char> = None;
-    let mut heredoc = false;
+    // Heredocs started on the current line: each delimiter, and whether
+    // `<<-` lets its terminator line start with tabs.
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
     let mut chars = line.chars().peekable();
     let end_word = |words: &mut Vec<String>, word: &mut String, in_word: &mut bool| {
         if *in_word {
@@ -282,11 +286,37 @@ fn simple_commands(line: &str) -> Vec<Vec<String>> {
             (None, '&' | ';' | '|' | '\n') => {
                 end_word(&mut words, &mut word, &mut in_word);
                 if !words.is_empty() {
-                    heredoc |= words.iter().any(|w| w.starts_with("<<"));
+                    heredocs.extend(heredoc_delimiters(&words));
                     commands.push(std::mem::take(&mut words));
                 }
-                if c == '\n' && heredoc {
-                    return commands;
+                // The bodies follow the line, in order: skip each through
+                // its terminator, then read commands again (#409).
+                if c == '\n' {
+                    for (delimiter, tabs) in std::mem::take(&mut heredocs) {
+                        loop {
+                            let mut body_line = String::new();
+                            let mut ended = true;
+                            for b in chars.by_ref() {
+                                if b == '\n' {
+                                    ended = false;
+                                    break;
+                                }
+                                body_line.push(b);
+                            }
+                            let body_line = if tabs {
+                                body_line.trim_start_matches('\t')
+                            } else {
+                                body_line.as_str()
+                            };
+                            if body_line == delimiter {
+                                break;
+                            }
+                            if ended {
+                                // No terminator: the rest is all body.
+                                return commands;
+                            }
+                        }
+                    }
                 }
             }
             (None, c) if c.is_whitespace() => end_word(&mut words, &mut word, &mut in_word),
@@ -301,6 +331,39 @@ fn simple_commands(line: &str) -> Vec<Vec<String>> {
         commands.push(words);
     }
     commands
+}
+
+/// The heredocs a simple command starts: `<<WORD`, `<<-WORD` or `<< WORD`,
+/// with quotes already removed from the word. A here-string (`<<<`) is not
+/// one.
+fn heredoc_delimiters(words: &[String]) -> Vec<(String, bool)> {
+    let mut found = Vec::new();
+    let mut i = 0;
+    while let Some(w) = words.get(i) {
+        i += 1;
+        let Some(rest) = w.strip_prefix("<<").filter(|r| !r.starts_with('<')) else {
+            continue;
+        };
+        let (rest, tabs) = match rest.strip_prefix('-') {
+            Some(r) => (r, true),
+            None => (rest, false),
+        };
+        let delimiter = if rest.is_empty() {
+            let Some(next) = words.get(i) else { continue };
+            i += 1;
+            next.as_str()
+        } else {
+            rest
+        };
+        // A redirection right after it is not part of it: `<<EOF>out`.
+        let delimiter = delimiter
+            .split(['<', '>'])
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        found.push((delimiter, tabs));
+    }
+    found
 }
 
 /// What a `Bash` tool call may have shipped: each `git commit` and
@@ -712,6 +775,32 @@ mod tests {
         assert_eq!(bash("gh pr view"), vec![]);
         // A heredoc body is not a command.
         assert_eq!(bash("cat <<'EOF' > notes\ngit commit -m x\nEOF"), vec![]);
+        // Commands after the terminator are read (#409).
+        assert_eq!(
+            bash(
+                "cat >> m.py <<'EOF'\n\ndef f():\n    pass\nEOF\ngit commit -q -am x && git log -1"
+            ),
+            commit
+        );
+        assert_eq!(
+            bash("cat <<-EOF > n\n\tgit commit\n\tEOF\ngit commit -qm x"),
+            commit
+        );
+        assert_eq!(bash("cat << END > n\nEOF\nEND\ngit commit -qm x"), commit);
+        // Two heredocs on one line, read in order.
+        assert_eq!(
+            bash("cat <<A > a; cat <<B > b\ngit commit\nA\ngit commit\nB\ngit commit -qm x"),
+            commit
+        );
+        assert_eq!(bash("cat <<A > a; cat <<B > b\nA\nB\necho done"), vec![]);
+        assert_eq!(
+            bash("cat <<EOF>/dev/null\nbody\nEOF\ngit commit -qm x"),
+            commit
+        );
+        // A here-string is not a heredoc.
+        assert_eq!(bash("grep x <<< \"$v\"\ngit commit -qm x"), commit);
+        // No terminator: everything after is body.
+        assert_eq!(bash("cat <<EOF\ngit commit -qm x"), vec![]);
         assert_eq!(
             shipped(Some("Edit"), Some(&json!({"command": "git commit"}))),
             vec![]
