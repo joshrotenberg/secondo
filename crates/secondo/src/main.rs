@@ -95,6 +95,9 @@ enum Cmd {
         /// The repository to read
         #[arg(long)]
         root: std::path::PathBuf,
+        /// A file outside the repository that `read` may also open
+        #[arg(long = "file")]
+        files: Vec<std::path::PathBuf>,
     },
 }
 
@@ -205,7 +208,7 @@ fn main() -> ExitCode {
 
 async fn real_main(command: Cmd) -> ExitCode {
     match command {
-        Cmd::GitReads { root } => match git_reads::run(root).await {
+        Cmd::GitReads { root, files } => match git_reads::run(root, files).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("secondo git-reads: {e}");
