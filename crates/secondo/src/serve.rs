@@ -889,6 +889,7 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
                 parser: job.parser,
             },
             slot_wait(input.wait_for_slot_seconds),
+            &|| !ctx.is_cancelled(),
         )
         .await?;
     sup.wait(

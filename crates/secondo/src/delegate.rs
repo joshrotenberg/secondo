@@ -699,6 +699,14 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         let _ = std::fs::remove_dir_all(&finish_tmp);
         release(&finish_claim);
     }) as secondo_core::OnFinish;
+    // While waiting for a slot, a continuation keeps its claim fresh, so
+    // the claim does not expire and let another job take the worktree.
+    let keep_waiting = || {
+        if let Some(wt) = &claimed {
+            secondo_core::Supervisor::refresh_claim(wt);
+        }
+        !ctx.is_cancelled()
+    };
     let info = sup
         .start_waiting(
             JobRequest {
@@ -715,6 +723,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                 after_run: Some(after_run),
             },
             slot_wait(input.wait_for_slot_seconds),
+            &keep_waiting,
         )
         .await;
     let info = match info {

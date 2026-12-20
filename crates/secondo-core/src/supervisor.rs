@@ -208,6 +208,8 @@ pub struct Supervisor {
     max_jobs: std::sync::atomic::AtomicUsize,
     idle_timeout_ms: std::sync::atomic::AtomicU64,
     running: Mutex<HashMap<String, Handle>>,
+    /// Set when shutdown begins: no job starts after it.
+    closing: std::sync::atomic::AtomicBool,
 }
 
 impl Supervisor {
@@ -238,6 +240,7 @@ impl Supervisor {
             max_jobs: std::sync::atomic::AtomicUsize::new(config.max_jobs.max(1)),
             idle_timeout_ms: std::sync::atomic::AtomicU64::new(duration_ms(config.idle_timeout)),
             running: Mutex::new(HashMap::new()),
+            closing: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -506,6 +509,14 @@ impl Supervisor {
         Err("in use".to_string())
     }
 
+    /// Mark a claim made by [`Supervisor::claim_worktree`] as fresh, for a
+    /// claimant that is not recorded yet and is still working.
+    pub fn refresh_claim(path: &Path) {
+        if let Ok(f) = std::fs::File::options().append(true).open(claim_file(path)) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+    }
+
     /// Release a claim made by [`Supervisor::claim_worktree`].
     pub fn release_worktree(path: &Path) {
         let _ = std::fs::remove_file(claim_file(path));
@@ -594,36 +605,60 @@ impl Supervisor {
     }
 
     /// [`Supervisor::start`], but when `max_jobs` jobs are running, wait up
-    /// to `wait` for one to end (on any server) before failing.
+    /// to `wait` for one to end (on any server) before failing. Between
+    /// tries it calls `keep_waiting`, which can refresh what the caller
+    /// holds and returns false to stop (the call was cancelled).
     pub async fn start_waiting(
         self: &Arc<Self>,
         mut req: JobRequest,
         wait: Duration,
+        keep_waiting: &(dyn Fn() -> bool + Sync),
     ) -> Result<JobInfo, ErrorInfo> {
         let deadline = Instant::now() + wait;
         let mut on_finish = req.on_finish.take();
         loop {
-            let now = Instant::now();
-            let keep = now < deadline;
-            match self.start_inner(req, on_finish, keep) {
+            match self.start_inner(req, on_finish, !wait.is_zero()) {
                 Ok(info) => return Ok(info),
+                Err(Refused::Error(e)) => return Err(e),
                 Err(Refused::Full(r, f)) => {
                     (req, on_finish) = (*r, f);
-                    tokio::time::sleep(SLOT_POLL.min(deadline.saturating_duration_since(now)))
-                        .await;
-                }
-                Err(Refused::Error(mut e)) => {
-                    if e.code == ErrorCode::ConcurrencyLimit && !wait.is_zero() {
-                        e.message = format!(
-                            "{} jobs were still running after waiting {} s for one to end",
-                            self.max_jobs(),
-                            wait.as_secs()
-                        );
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if !left.is_zero() && keep_waiting() {
+                        tokio::time::sleep(SLOT_POLL.min(left)).await;
                     }
-                    return Err(e);
+                    // Past the deadline, no slot is taken, even a free one.
+                    if Instant::now() >= deadline || !keep_waiting() || self.is_closing() {
+                        if let Some(f) = on_finish.take() {
+                            f();
+                        }
+                        return Err(self.full_error(Some(wait)));
+                    }
                 }
             }
         }
+    }
+
+    fn is_closing(&self) -> bool {
+        self.closing.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The `concurrency_limit` error, after waiting `waited` if given.
+    fn full_error(&self, waited: Option<Duration>) -> ErrorInfo {
+        let message = match (self.max_jobs(), waited) {
+            (n, Some(w)) => format!(
+                "{n} jobs were still running after waiting {} s for one to end",
+                w.as_secs()
+            ),
+            (1, None) => "1 job is already running, the most allowed at once; call again with \
+                          wait_for_slot_seconds to wait for it to end"
+                .to_string(),
+            (n, None) => format!(
+                "{n} jobs are already running, the most allowed at once; call again with \
+                 wait_for_slot_seconds to wait for one to end"
+            ),
+        };
+        ErrorInfo::new(ErrorCode::ConcurrencyLimit, message)
+            .next_step(NextStep::tool("secondo_job_status", serde_json::json!({})))
     }
 
     /// With `keep_when_full`, a full `max_jobs` hands the request back
@@ -639,6 +674,13 @@ impl Supervisor {
                 f();
             }
         };
+        if self.is_closing() {
+            cleanup(&mut on_finish);
+            return Err(Refused::Error(ErrorInfo::new(
+                ErrorCode::Internal,
+                "the secondo server is shutting down",
+            )));
+        }
         let id = req.id.clone().unwrap_or_else(|| self.new_job_id());
         let info = JobInfo {
             id: id.clone(),
@@ -668,19 +710,7 @@ impl Supervisor {
                 return Err(Refused::Full(Box::new(req), on_finish));
             }
             cleanup(&mut on_finish);
-            let running = match self.max_jobs() {
-                1 => "1 job is already running, the most allowed at once".to_string(),
-                n => format!("{n} jobs are already running, the most allowed at once"),
-            };
-            return Err(Refused::Error(
-                ErrorInfo::new(
-                    ErrorCode::ConcurrencyLimit,
-                    format!(
-                        "{running}; call again with wait_for_slot_seconds to wait for one to end"
-                    ),
-                )
-                .next_step(NextStep::tool("secondo_job_status", serde_json::json!({}))),
-            ));
+            return Err(Refused::Error(self.full_error(None)));
         }
 
         let job_dir = self.jobs_dir.join(&id);
@@ -911,9 +941,17 @@ impl Supervisor {
     /// Cancel every job this server owns, wait for them to end, and mark
     /// the server record stopped.
     pub async fn shutdown(&self) {
-        let ids: Vec<String> = self.lock_running().keys().cloned().collect();
-        for id in ids {
-            let _ = tokio::time::timeout(Duration::from_secs(10), self.cancel(&id)).await;
+        self.closing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Again, for a job that was starting as shutdown began.
+        for _ in 0..3 {
+            let ids: Vec<String> = self.lock_running().keys().cloned().collect();
+            if ids.is_empty() {
+                break;
+            }
+            for id in ids {
+                let _ = tokio::time::timeout(Duration::from_secs(10), self.cancel(&id)).await;
+            }
         }
         let _ = self.db.stop_server(&self.server_id, now_ms());
     }

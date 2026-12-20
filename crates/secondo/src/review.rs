@@ -401,6 +401,7 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
                 after_run: None,
             },
             slot_wait(common.wait_for_slot_seconds),
+            &|| !ctx.is_cancelled(),
         )
         .await;
     let info = match info {
