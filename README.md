@@ -338,7 +338,9 @@ Two optional TOML files hold defaults. The user file is `$SECONDO_CONFIG`, else
 `.secondo.toml` at its root. Both are read on every call, so a change needs no
 restart, `max_jobs` and `idle_timeout_seconds` included. The agent can show and
 change settings with `secondo_config`. A call argument wins
-over the repository file, which wins over the user file.
+over the repository file, which wins over the user file. Within one file a
+per-tool table such as `[ask]` wins over the top-level key, but a top-level
+key in the repository file still wins over a per-tool key in the user file.
 
 [secondo.example.toml](secondo.example.toml) lists every setting with its
 default and marks the user-only ones. A short example:

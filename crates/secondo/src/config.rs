@@ -277,51 +277,83 @@ pub enum Verb {
 /// The merged config for one call.
 #[derive(Debug, Clone, Default)]
 pub struct Config {
+    /// The files merged key by key, for settings that have one key.
     file: File,
+    /// The files as read, repository file first. A setting with both a
+    /// per-verb and a top-level key is resolved in each file before the
+    /// next, so the repository file's top-level key beats the user file's
+    /// per-verb key. Empty when `file` was built directly.
+    layers: Vec<File>,
     /// The files that were read, user file first.
     pub sources: Vec<PathBuf>,
 }
 
+fn verb_of(file: &File, verb: Verb) -> VerbDefaults {
+    match verb {
+        Verb::Ask => file.ask.clone(),
+        Verb::Review => file.review.clone(),
+        Verb::Challenge => file.challenge.clone(),
+        Verb::Delegate => file.delegate.clone(),
+    }
+    .unwrap_or_default()
+}
+
 impl Config {
     fn verb(&self, verb: Verb) -> VerbDefaults {
-        match verb {
-            Verb::Ask => self.file.ask.clone(),
-            Verb::Review => self.file.review.clone(),
-            Verb::Challenge => self.file.challenge.clone(),
-            Verb::Delegate => self.file.delegate.clone(),
+        verb_of(&self.file, verb)
+    }
+
+    /// The files in order of precedence, highest first.
+    fn layers(&self) -> Vec<&File> {
+        if self.layers.is_empty() {
+            vec![&self.file]
+        } else {
+            self.layers.iter().collect()
         }
-        .unwrap_or_default()
     }
 
-    /// The backend for a call that names none: the verb's, then
-    /// `default_backend`.
+    /// The first file, in precedence order, where `pick` finds a value.
+    fn first<T>(&self, pick: impl Fn(&File) -> Option<T>) -> Option<T> {
+        self.layers().into_iter().find_map(pick)
+    }
+
+    /// The backend for a call that names none: in each file, the verb's,
+    /// then `default_backend`.
     pub fn backend(&self, verb: Verb) -> Option<BackendKind> {
-        self.verb(verb).backend.or(self.file.default_backend)
+        self.first(|f| verb_of(f, verb).backend.or(f.default_backend))
     }
 
-    /// Model, effort and profile for a backend: `[<verb>.<backend>]` over
-    /// `[<backend>]`.
+    /// Model, effort and profile for a backend: in each file,
+    /// `[<verb>.<backend>]` over `[<backend>]`.
     pub fn backend_defaults(&self, verb: Verb, backend: BackendKind) -> BackendDefaults {
-        let v = self.verb(verb);
-        let (per_verb, global) = match backend {
-            BackendKind::Claude => (v.claude, self.file.claude.clone()),
-            BackendKind::Codex => (v.codex, self.file.codex.clone()),
+        let in_file = |f: &File| {
+            let v = verb_of(f, verb);
+            let (per_verb, global) = match backend {
+                BackendKind::Claude => (v.claude, f.claude.clone()),
+                BackendKind::Codex => (v.codex, f.codex.clone()),
+            };
+            per_verb
+                .unwrap_or_default()
+                .over(global.unwrap_or_default())
         };
-        per_verb
-            .unwrap_or_default()
-            .over(global.unwrap_or_default())
+        let files: Vec<BackendDefaults> = self.layers().into_iter().map(in_file).collect();
+        BackendDefaults {
+            model: files.iter().find_map(|d| d.model.clone()),
+            effort: files.iter().find_map(|d| d.effort.clone()),
+            profile: files.iter().find_map(|d| d.profile.clone()),
+        }
     }
 
-    /// Default `wait_seconds`.
+    /// Default `wait_seconds`: in each file, the verb's, then the top
+    /// level.
     pub fn wait_seconds(&self, verb: Verb) -> Option<u64> {
-        self.verb(verb).wait_seconds.or(self.file.wait_seconds)
+        self.first(|f| verb_of(f, verb).wait_seconds.or(f.wait_seconds))
     }
 
-    /// Default `timeout_seconds`.
+    /// Default `timeout_seconds`: in each file, the verb's, then the top
+    /// level.
     pub fn timeout_seconds(&self, verb: Verb) -> Option<u64> {
-        self.verb(verb)
-            .timeout_seconds
-            .or(self.file.timeout_seconds)
+        self.first(|f| verb_of(f, verb).timeout_seconds.or(f.timeout_seconds))
     }
 
     /// Default `max_findings`.
@@ -522,6 +554,7 @@ pub fn load(user: Option<&Path>, workspace: Option<&Path>) -> Result<Config, Err
     if let Some(path) = user
         && let Some(file) = read(path)?
     {
+        config.layers.push(file.clone());
         config.file = file;
         config.sources.push(path.to_path_buf());
     }
@@ -536,6 +569,7 @@ pub fn load(user: Option<&Path>, workspace: Option<&Path>) -> Result<Config, Err
                     keys.join(", ")
                 )));
             }
+            config.layers.insert(0, file.clone());
             config.file = file.over(std::mem::take(&mut config.file));
             config.sources.push(path);
         }
@@ -827,6 +861,49 @@ native = true
             c.backend_defaults(Verb::Ask, BackendKind::Claude),
             BackendDefaults::default()
         );
+    }
+
+    #[test]
+    fn repository_top_level_key_beats_user_per_verb_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = write(
+            dir.path(),
+            "user.toml",
+            r#"
+[ask]
+backend = "codex"
+wait_seconds = 0
+timeout_seconds = 30
+[review.codex]
+model = "user-review"
+effort = "low"
+"#,
+        );
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        write(
+            &repo,
+            REPO_FILE,
+            r#"
+default_backend = "claude"
+wait_seconds = 7
+timeout_seconds = 900
+[codex]
+model = "repo-model"
+"#,
+        );
+        let c = load(Some(&user), Some(&repo)).unwrap();
+        assert_eq!(c.backend(Verb::Ask), Some(BackendKind::Claude));
+        assert_eq!(c.wait_seconds(Verb::Ask), Some(7));
+        assert_eq!(c.timeout_seconds(Verb::Ask), Some(900));
+        let review = c.backend_defaults(Verb::Review, BackendKind::Codex);
+        assert_eq!(review.model.as_deref(), Some("repo-model"));
+        // The repository file sets no effort, so the user's applies.
+        assert_eq!(review.effort.as_deref(), Some("low"));
+        // Without the repository file, the user's per-verb keys apply.
+        let c = load(Some(&user), None).unwrap();
+        assert_eq!(c.backend(Verb::Ask), Some(BackendKind::Codex));
+        assert_eq!(c.wait_seconds(Verb::Ask), Some(0));
     }
 
     #[test]
