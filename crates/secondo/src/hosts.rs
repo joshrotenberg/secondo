@@ -176,6 +176,51 @@ fn writable(dir: &Path) -> bool {
     ok
 }
 
+/// Claude Code's installs of the plugin, as `(scope, projectPath)`, from
+/// `installed_plugins.json`; none when the file does not exist. `None` when
+/// it cannot be read.
+pub fn claude_installs(claude_dir: Option<&Path>) -> Option<Vec<(String, Option<PathBuf>)>> {
+    let path = claude_dir?.join("plugins").join("installed_plugins.json");
+    if !path.exists() {
+        return Some(Vec::new());
+    }
+    let installed = read_json(&path)?;
+    let entries = installed
+        .pointer("/plugins")
+        .and_then(|p| p.get(PLUGIN))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Some(
+        entries
+            .iter()
+            .map(|e| {
+                (
+                    e.get("scope")
+                        .and_then(Value::as_str)
+                        .unwrap_or("user")
+                        .to_string(),
+                    e.get("projectPath")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// Whether Codex's `config.toml` lists the plugin; not when the file does
+/// not exist. `None` when it cannot be read or parsed.
+pub fn codex_installed(codex_home: Option<&Path>) -> Option<bool> {
+    let path = codex_home?.join("config.toml");
+    if !path.exists() {
+        return Some(false);
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let table: toml::Table = toml::from_str(&text).ok()?;
+    Some(table.get("plugins").and_then(|p| p.get(PLUGIN)).is_some())
+}
+
 /// Claude Code: is the plugin installed for `workspace` and not turned off.
 ///
 /// An install applies when its scope is `user`, or when it is `project` or

@@ -250,6 +250,8 @@ fn plugin_uninstall_all_hosts_and_scope() {
         c.args(args)
             .env_remove("SECONDO_CLAUDE_BIN")
             .env_remove("SECONDO_CODEX_BIN")
+            .env("CLAUDE_CONFIG_DIR", dir.path().join("claude-home"))
+            .env("CODEX_HOME", dir.path().join("codex-home"))
             .stdin(Stdio::null());
         for (k, v) in env {
             c.env(k, v);
@@ -262,14 +264,85 @@ fn plugin_uninstall_all_hosts_and_scope() {
         )
     };
 
-    // Uninstall removes the plugin, then the marketplace.
+    let fake_claude = dir.path().join(format!(
+        "secondo-fake-claude{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    std::fs::copy(env!("CARGO_BIN_EXE_secondo"), &fake_claude).unwrap();
+    std::fs::write(dir.path().join("secondo-fake-claude.script"), "").unwrap();
+    let codex_args = dir.path().join("secondo-fake-codex.args");
+    let claude_args = dir.path().join("secondo-fake-claude.args");
+
+    // Not installed in Codex: nothing to remove, the marketplace still goes.
+    let (code, stdout, stderr) = secondo(
+        &["plugin", "uninstall", "--host", "codex"],
+        &[("SECONDO_CODEX_BIN", fake.as_os_str())],
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("not installed in codex"), "{stdout}");
+    assert!(
+        !stdout.contains("plugin remove secondo@secondo"),
+        "{stdout}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&codex_args)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["plugin", "marketplace", "remove", "secondo"]
+    );
+    std::fs::remove_file(&codex_args).unwrap();
+
+    // Uninstall all: Claude Code is not found, Codex has no plugin.
+    let empty = dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let (code, stdout, stderr) = secondo(
+        &["plugin", "uninstall", "--host", "all"],
+        &[
+            ("PATH", empty.as_os_str()),
+            ("SECONDO_CODEX_BIN", fake.as_os_str()),
+        ],
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("not installed in any host"), "{stdout}");
+    assert!(!codex_args.exists(), "nothing ran");
+
+    // Claude Code keeps the marketplace while another install uses it.
+    let plugins = dir.path().join("claude-home").join("plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    std::fs::write(
+        plugins.join("installed_plugins.json"),
+        r#"{"version":2,"plugins":{"secondo@secondo":[{"scope":"user"},{"scope":"project","projectPath":"/home/user/other"}]}}"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = secondo(
+        &["plugin", "uninstall", "--host", "claude", "--scope", "user"],
+        &[("SECONDO_CLAUDE_BIN", fake_claude.as_os_str())],
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("Kept the secondo marketplace"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(&claude_args)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["plugin", "uninstall", "secondo@secondo", "--scope", "user"]
+    );
+
+    // Installed in Codex: the plugin is removed, then the marketplace.
+    std::fs::create_dir_all(dir.path().join("codex-home")).unwrap();
+    std::fs::write(
+        dir.path().join("codex-home").join("config.toml"),
+        "[plugins.\"secondo@secondo\"]\nenabled = true\n",
+    )
+    .unwrap();
     let (code, stdout, stderr) = secondo(
         &["plugin", "uninstall", "--host", "codex"],
         &[("SECONDO_CODEX_BIN", fake.as_os_str())],
     );
     assert_eq!(code, Some(0), "{stderr}");
     assert!(stdout.contains("plugin remove secondo@secondo"), "{stdout}");
-    let last = std::fs::read_to_string(dir.path().join("secondo-fake-codex.args")).unwrap();
+    let last = std::fs::read_to_string(&codex_args).unwrap();
     assert_eq!(
         last.lines().collect::<Vec<_>>(),
         ["plugin", "marketplace", "remove", "secondo"]
@@ -307,8 +380,6 @@ fn plugin_uninstall_all_hosts_and_scope() {
     );
 
     // A missing host program is named before anything runs.
-    let empty = dir.path().join("empty");
-    std::fs::create_dir(&empty).unwrap();
     let (code, stdout, stderr) = secondo(
         &["plugin", "install", "--host", "claude"],
         &[("PATH", empty.as_os_str())],
