@@ -677,6 +677,24 @@ fn collect(
                     changes.removed_git_entries.join(", ")
                 ));
             }
+            if !changes.left_out_under_copies.is_empty() {
+                let n = changes.left_out_under_copies.len();
+                let mut shown: Vec<&str> = changes
+                    .left_out_under_copies
+                    .iter()
+                    .take(20)
+                    .map(String::as_str)
+                    .collect();
+                let more = format!("and {} more", n.saturating_sub(20));
+                if n > 20 {
+                    shown.push(&more);
+                }
+                envelope.warnings.push(format!(
+                    "left out {n} file(s) the run created or changed under worktree_copy paths, \
+                     which never go in the commit: {}",
+                    shown.join(", ")
+                ));
+            }
             if !changes.removed_symlinks.is_empty() {
                 envelope.warnings.push(format!(
                     "left out symlink changes that could point outside the repository, or \

@@ -855,6 +855,10 @@ pub struct DelegateChanges {
     /// The run's own commits touched symlinks, so the result was made one
     /// commit on the base.
     pub squashed: bool,
+    /// Files under a `worktree_copy` path that the run created or changed
+    /// and that would otherwise have been committed, left out because
+    /// copies never go in the commit. Relative to the repository root.
+    pub left_out_under_copies: Vec<String>,
 }
 
 /// Remove every `.git` file or directory below `wt` except its own. A run
@@ -1362,13 +1366,31 @@ pub fn collect_delegate(
     run_wt(&["add", "-A"], &[]).map_err(|e| fail("git add failed", e))?;
     // Copies from worktree_copy never go in the commit, even if the run
     // changed .gitignore. Nothing under them was tracked at the base.
+    let mut left_out_under_copies = Vec::new();
     if !start.copied.is_empty() {
-        let mut args = vec!["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--"];
         let paths: Vec<String> = start
             .copied
             .iter()
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .collect();
+        // What the run made there: staged files that are not a plain copy
+        // of the workspace's file.
+        let mut args = vec!["diff", "--cached", "--name-only", "-z", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        let staged = run_wt(&args, &[]).map_err(|e| fail("git diff --cached failed", e))?;
+        left_out_under_copies = staged
+            .split('\0')
+            .filter(|n| !n.is_empty())
+            .filter(|n| {
+                let made = wt.join(n);
+                let source = root.join(n);
+                !made.is_file()
+                    || !source.is_file()
+                    || std::fs::read(&made).ok() != std::fs::read(&source).ok()
+            })
+            .map(str::to_string)
+            .collect();
+        let mut args = vec!["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--"];
         args.extend(paths.iter().map(String::as_str));
         run_wt(&args, &[]).map_err(|e| fail("git rm --cached failed", e))?;
     }
@@ -1472,6 +1494,7 @@ pub fn collect_delegate(
             removed_git_entries,
             removed_symlinks,
             unresolved_links,
+            left_out_under_copies,
             ..DelegateChanges::default()
         });
     }
@@ -1490,6 +1513,7 @@ pub fn collect_delegate(
         removed_symlinks,
         unresolved_links,
         squashed: own_commits_touch_links,
+        left_out_under_copies,
     })
 }
 
@@ -1593,9 +1617,21 @@ pub fn copy_ignored(start: &DelegateStart, paths: &[PathBuf]) -> (Vec<PathBuf>, 
             .map(|out| !out.trim().is_empty())
             .unwrap_or(true);
         if !ignored || tracked {
-            warnings.push(format!(
-                "worktree_copy `{shown}` is not ignored at the job's base commit, so it was not copied"
-            ));
+            // An untracked file of the workspace that include_uncommitted
+            // brought in (as part of the snapshot commit) is there already.
+            let present = start.includes_uncommitted
+                && wt.join(rel).exists()
+                && git(&start.repo_root, &["ls-files", "--", &shown], &[])
+                    .is_ok_and(|out| out.trim().is_empty());
+            warnings.push(if present {
+                format!(
+                    "worktree_copy `{shown}` is not ignored at the job's base commit; it is in the worktree already as an uncommitted file"
+                )
+            } else {
+                format!(
+                    "worktree_copy `{shown}` is not ignored at the job's base commit, so it was not copied"
+                )
+            });
             continue;
         }
         let dst = wt.join(rel);
