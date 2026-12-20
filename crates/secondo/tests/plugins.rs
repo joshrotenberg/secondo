@@ -234,6 +234,46 @@ fn plugin_install_runs_the_host_cli() {
         .output()
         .unwrap();
     assert!(!out.status.success());
+
+    // --scope means nothing for a snippet, as for Codex.
+    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+        .args(["plugin", "install", "--host", "other", "--scope", "local"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--scope is for Claude Code"));
+
+    // `all` with one host missing says it skipped it.
+    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+        .args(["plugin", "install", "--host", "all"])
+        .env("SECONDO_CODEX_BIN", &fake)
+        .env_remove("SECONDO_CLAUDE_BIN")
+        .env("PATH", dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("Skipping claude: not found on PATH (or set SECONDO_CLAUDE_BIN)."),
+        "{stdout}"
+    );
+
+    // With a project scope, nothing is left to act on: a failure.
+    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+        .args(["plugin", "install", "--host", "all", "--scope", "project"])
+        .env("SECONDO_CODEX_BIN", &fake)
+        .env_remove("SECONDO_CLAUDE_BIN")
+        .env("PATH", dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no host left to act on"));
 }
 
 #[test]
@@ -338,7 +378,12 @@ fn plugin_uninstall_all_hosts_and_scope() {
     );
     assert_eq!(code, Some(0), "{stderr}");
     assert!(stdout.contains("not installed in codex"), "{stdout}");
-    assert!(!stdout.contains("claude"), "{stdout}");
+    // Claude Code is named only as skipped.
+    assert!(
+        stdout.contains("Skipping claude: not found on PATH"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("claude plugin"), "{stdout}");
     assert_eq!(
         std::fs::read_to_string(&codex_args)
             .unwrap()
