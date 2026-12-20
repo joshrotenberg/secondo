@@ -296,23 +296,31 @@ fn split_native_review<'a, S: AsRef<str>>(
     text: &'a str,
     roots: &[S],
 ) -> (&'a str, Option<&'a str>) {
+    const HEADERS: [&str; 4] = [
+        "full review comments:",
+        "full review comment:",
+        "review comments:",
+        "review comment:",
+    ];
     let mut offset = 0;
-    let mut first_entry = None;
+    let mut fenced = false;
     for line in text.split_inclusive('\n') {
-        let t = line.trim().trim_end_matches(':').to_ascii_lowercase();
-        let t = t.strip_prefix("full ").unwrap_or(&t);
-        if line.trim().ends_with(':') && matches!(t, "review comment" | "review comments") {
-            return (text[..offset].trim(), Some(&text[offset + line.len()..]));
+        // A header starts its line; what follows it on the line, if
+        // anything, is the first comment.
+        let lower = line.to_ascii_lowercase();
+        if let Some(h) = HEADERS.iter().find(|h| lower.starts_with(*h)) {
+            return (text[..offset].trim(), Some(&text[offset + h.len()..]));
         }
-        if first_entry.is_none() && native_entry(line.trim_end(), roots).is_some() {
-            first_entry = Some(offset);
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        } else if !fenced && native_entry(line.trim_end(), roots).is_some() {
+            // No header: the comments start at the first entry, outside
+            // quoted code; anything after it is theirs.
+            return (text[..offset].trim(), Some(&text[offset..]));
         }
         offset += line.len();
     }
-    match first_entry {
-        Some(at) => (text[..at].trim(), Some(&text[at..])),
-        None => (text.trim(), None),
-    }
+    (text.trim(), None)
 }
 
 /// Parse the final message of `codex exec review`: a summary, then
@@ -880,6 +888,28 @@ mod tests {
             assert_eq!(v["summary"], "Summary.", "{header:?}");
             assert_eq!(v["verdict"], "needs_attention");
         }
+        // A header on the same line as the first comment.
+        let v = parse_native_review(
+            "S\n\nFull review comments: - [P1] Reject bad input — /r/m.py:6\n  Body.",
+            &["/r"],
+        )
+        .unwrap();
+        assert_eq!(v["findings"].as_array().unwrap().len(), 1, "{v}");
+        // Without a header, a heading in a comment's body stays body.
+        let v = parse_native_review(
+            "S\n\n- [P1] First — /r/m.py:1-1\n  Review comment:\n  more\n- [P3] Second — /r/m.py:2-2\n  b",
+            &["/r"],
+        )
+        .unwrap();
+        assert_eq!(v["findings"].as_array().unwrap().len(), 2, "{v}");
+        assert_eq!(v["verdict"], "needs_attention");
+        // An entry quoted in code in a clean summary is not a finding.
+        let v = parse_native_review(
+            "Docs only.\n\n```\n- [P0] Example — /r/docs/review.md:8\n```\nNo issues.",
+            &["/r"],
+        )
+        .unwrap();
+        assert_eq!(v["verdict"], "approve", "{v}");
     }
 
     #[test]
