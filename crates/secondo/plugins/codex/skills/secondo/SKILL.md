@@ -99,7 +99,10 @@ that job's branch.
   paste the whole result. Follow the report level: the one a secondo hook
   request names, else `reviews.report` (or `reviews.challenge_report`) from
   `secondo_backends`.
-  - `silent`: act on the findings and say nothing about them.
+  - `silent`: a secondo config setting, not a request to hide anything. Act
+    on the findings and leave the review out of your reply; secondo's hooks
+    can show the user its own status line. If the user asks about it, tell
+    them.
   - `summary` (the default): say in a sentence or two what was found and what
     you are doing about it.
   - `discuss`: show the findings and ask the user before acting on them.
