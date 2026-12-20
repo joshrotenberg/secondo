@@ -157,13 +157,17 @@ confirm from the code or its history, so the asking agent checks it.
 `secondo_dismiss` records findings the agent rejected as `known` or
 `not_relevant`, with an optional `note`, for the repository the job ran in
 (every worktree of a repository shares them). A later review or challenge of
-that repository moves a finding that names the same file and either the same
-lines or the same title (case and spacing ignored) to `result.dismissed`,
-with `dismissed_as` and `dismissal_note`, IDs `d-1` onward, and a warning with
-the count; a finding with no file matches only its fingerprint. Dismissed
-findings do not count toward `max_findings`. `undo: true` with finding IDs
-from `findings` or `dismissed` removes the dismissal. A call from inside a
-secondo job is refused.
+that repository moves a matching finding to `result.dismissed`, with
+`dismissed_as` and `dismissal_note`, IDs `d-1` onward, and a warning with the
+count. A finding matches when it names the same file and has the same
+fingerprint, the same title (case and spacing ignored), or the same lines and
+a title that shares at least half its words; another problem at the same
+lines stays in `findings`. Only findings that name a file can be dismissed.
+Dismissed findings do not count toward `max_findings`, and when every finding
+is dismissed the verdict is `approve`, with the backend's in
+`backend_verdict`. `undo: true` with a finding ID from `findings` or
+`dismissed` removes that one dismissal. A call from inside a secondo job is
+refused.
 
 The reviewer reads the diff, then the changed files, and other files only to
 check a problem it found. It may run `git log`, `git show`, `git blame` and

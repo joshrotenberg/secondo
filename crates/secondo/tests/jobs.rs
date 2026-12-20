@@ -4021,6 +4021,8 @@ async fn a_dismissed_finding_is_not_raised_again_until_undone() {
     // The next review moves the matching finding to `dismissed`.
     let (second, _, _) = server.call("secondo_review", json!({})).await;
     assert_eq!(second["result"]["findings"], json!([]), "{second}");
+    assert_eq!(second["result"]["verdict"], "approve");
+    assert_eq!(second["result"]["backend_verdict"], "needs_attention");
     let dismissed = &second["result"]["dismissed"][0];
     assert_eq!(dismissed["id"], "d-1");
     assert_eq!(dismissed["dismissed_as"], "not_relevant");

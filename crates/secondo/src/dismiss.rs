@@ -74,14 +74,16 @@ pub struct DismissOutput {
 /// The repository a workspace's dismissals belong to: its canonical git
 /// common directory (shared by every worktree), or the workspace itself
 /// outside git.
-pub fn repo_key(workspace: &Path) -> String {
+/// `None` when the workspace no longer exists.
+pub fn repo_key(workspace: &Path) -> Option<String> {
+    if !workspace.is_dir() {
+        return None;
+    }
     git::repo_root(workspace)
         .ok()
         .and_then(|root| git::common_dir(&root))
         .or_else(|| std::fs::canonicalize(workspace).ok())
-        .unwrap_or_else(|| workspace.to_path_buf())
-        .display()
-        .to_string()
+        .map(|p| p.display().to_string())
 }
 
 /// The dismissals for a job in `workspace`, as values for the findings
@@ -90,7 +92,10 @@ pub fn lookup(app: &App, workspace: &Path) -> Vec<Value> {
     let Ok(sup) = app.supervisor() else {
         return Vec::new();
     };
-    sup.dismissals(&repo_key(workspace))
+    let Some(repo) = repo_key(workspace) else {
+        return Vec::new();
+    };
+    sup.dismissals(&repo)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|d| serde_json::to_value(d).ok())
@@ -169,7 +174,12 @@ fn dismiss(app: &App, input: DismissInput) -> Result<DismissOutput, ErrorInfo> {
             missing.join(", ")
         )));
     }
-    let repo = repo_key(Path::new(&record.info.workspace));
+    let repo = repo_key(Path::new(&record.info.workspace)).ok_or_else(|| {
+        invalid(format!(
+            "the workspace of job {}, {}, no longer exists",
+            input.job_id, record.info.workspace
+        ))
+    })?;
     let mut changed = Vec::new();
     for id in &input.finding_ids {
         let f = find(id).expect("checked above");
@@ -179,21 +189,24 @@ fn dismiss(app: &App, input: DismissInput) -> Result<DismissOutput, ErrorInfo> {
             .unwrap_or_default()
             .to_string();
         if input.undo {
-            let mut removed = sup.undismiss(&repo, &fingerprint)?;
-            // A finding that matched by file and lines or title may have a
-            // different fingerprint from the one that was dismissed.
-            for d in sup.dismissals(&repo)? {
-                let value = serde_json::to_value(&d).unwrap_or(Value::Null);
-                if let Some(obj) = f.as_object()
-                    && secondo_backends::findings::matches_dismissal(obj, &fingerprint, &value)
-                {
-                    removed |= sup.undismiss(&repo, &d.fingerprint)?;
-                }
-            }
-            if removed {
+            // A `d-*` entry names the dismissal it matched; an `f-*` entry
+            // its own fingerprint. Only that one dismissal is removed.
+            let target = f
+                .get("dismissal_fingerprint")
+                .and_then(Value::as_str)
+                .unwrap_or(&fingerprint);
+            if sup.undismiss(&repo, target)? {
                 changed.push(id.clone());
             }
             continue;
+        }
+        if f.get("file")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            return Err(invalid(format!(
+                "finding {id} names no file; only findings in a file can be dismissed"
+            )));
         }
         let text = |k: &str| f.get(k).and_then(Value::as_str).map(str::to_string);
         sup.dismiss(Dismissal {
