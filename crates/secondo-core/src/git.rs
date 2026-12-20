@@ -1983,7 +1983,11 @@ pub fn check_worktree_copy_each(
 /// regular files, directories and (on Unix) symlinks are copied.
 /// `std::fs::copy` clones where the filesystem supports it. Returns the
 /// paths copied and warnings.
-pub fn copy_ignored(start: &DelegateStart, paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
+pub fn copy_ignored(
+    start: &DelegateStart,
+    paths: &[PathBuf],
+    from_include: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<String>) {
     let wt = &start.worktree;
     let (git_dir, work_tree) = (
         start.git_dir.to_string_lossy().into_owned(),
@@ -2002,6 +2006,12 @@ pub fn copy_ignored(start: &DelegateStart, paths: &[PathBuf]) -> (Vec<PathBuf>, 
     let mut warnings = Vec::new();
     for rel in paths {
         let shown = git_spelling(rel);
+        // Where the path came from, as warnings name it.
+        let source = if from_include.contains(rel) {
+            ".worktreeinclude match"
+        } else {
+            "worktree_copy"
+        };
         let src = start.repo_root.join(rel);
         // Inside a directory copied already (a `.worktreeinclude` match
         // under a worktree_copy path), and that copy brought it. One the
@@ -2044,24 +2054,24 @@ pub fn copy_ignored(start: &DelegateStart, paths: &[PathBuf]) -> (Vec<PathBuf>, 
                 .is_ok_and(|out| out.trim().is_empty());
             warnings.push(if present {
                 format!(
-                    "worktree_copy `{shown}` is not ignored at the job's base commit; it is in the worktree already as an uncommitted file"
+                    "{source} `{shown}` is not ignored at the job's base commit; it is in the worktree already as an uncommitted file"
                 )
             } else {
                 format!(
-                    "worktree_copy `{shown}` is not ignored at the job's base commit, so it was not copied"
+                    "{source} `{shown}` is not ignored at the job's base commit, so it was not copied"
                 )
             });
             continue;
         }
         let dst = wt.join(rel);
         if let Err(why) = safe_destination(wt, rel) {
-            warnings.push(format!("worktree_copy `{shown}` was not copied: {why}"));
+            warnings.push(format!("{source} `{shown}` was not copied: {why}"));
             continue;
         }
         if let Some(parent) = dst.parent()
             && let Err(e) = std::fs::create_dir_all(parent)
         {
-            warnings.push(format!("worktree_copy `{shown}` was not copied: {e}"));
+            warnings.push(format!("{source} `{shown}` was not copied: {e}"));
             continue;
         }
         // The requested path itself may be a symlink inside the workspace:
@@ -2074,14 +2084,12 @@ pub fn copy_ignored(start: &DelegateStart, paths: &[PathBuf]) -> (Vec<PathBuf>, 
         };
         copied.push(rel.clone());
         if let Err(why) = result {
-            warnings.push(format!(
-                "worktree_copy `{shown}` was not fully copied: {why}"
-            ));
+            warnings.push(format!("{source} `{shown}` was not fully copied: {why}"));
         }
     }
     if budget.skipped > 0 {
         warnings.push(format!(
-            "worktree_copy skipped {} entries that are not regular files or directories{}",
+            "copying skipped {} entries that are not regular files or directories{}",
             budget.skipped,
             if cfg!(unix) {
                 ""
@@ -2451,8 +2459,11 @@ mod tests {
         // would be.
         let outside = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), wt.join("linked")).unwrap();
-        let (copied, warnings) =
-            copy_ignored(&start, &[PathBuf::from("cache"), PathBuf::from("linked")]);
+        let (copied, warnings) = copy_ignored(
+            &start,
+            &[PathBuf::from("cache"), PathBuf::from("linked")],
+            &[],
+        );
         assert_eq!(copied, vec![PathBuf::from("cache")]);
         assert_eq!(
             std::fs::read_to_string(wt.join("cache/ok.txt")).unwrap(),
@@ -3211,7 +3222,7 @@ mod tests {
         std::fs::write(repo.path().join(".env"), "SECRET=1\n").unwrap();
         let (_s, job, wt) = scratch();
         let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
-        let (copied, _) = copy_ignored(&start, &[PathBuf::from(".env")]);
+        let (copied, _) = copy_ignored(&start, &[PathBuf::from(".env")], &[]);
         assert_eq!(copied, vec![PathBuf::from(".env")]);
         let start = DelegateStart { copied, ..start };
         // A backend that can commit adds the copy with its change.
@@ -3259,7 +3270,7 @@ mod tests {
         std::fs::write(repo.path().join(".env"), "SECRET=1\n").unwrap();
         let (_s, job, wt) = scratch();
         let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
-        let (copied, _) = copy_ignored(&start, &[PathBuf::from(".env")]);
+        let (copied, _) = copy_ignored(&start, &[PathBuf::from(".env")], &[]);
         let start = DelegateStart { copied, ..start };
         // The backend commits the copy on a side branch, then leaves a
         // merge of it pending with another change staged.
@@ -3318,7 +3329,11 @@ mod tests {
         std::fs::write(repo.path().join("cache/lf.conf"), "KEY=2\n").unwrap();
         let (_s, job, wt) = scratch();
         let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
-        let (copied, _) = copy_ignored(&start, &[PathBuf::from(".env"), PathBuf::from("cache")]);
+        let (copied, _) = copy_ignored(
+            &start,
+            &[PathBuf::from(".env"), PathBuf::from("cache")],
+            &[],
+        );
         assert_eq!(copied.len(), 2, "{copied:?}");
         let start = DelegateStart { copied, ..start };
         // The run moves the copy to a new name, staged with line endings

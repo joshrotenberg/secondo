@@ -3014,15 +3014,25 @@ async fn delegate_copies_what_worktreeinclude_lists() {
         "{envelope}"
     );
     let warnings = envelope["warnings"].to_string();
+    // No worktree_copy names these: the warnings name their source (#313).
     assert!(
-        warnings.contains("`loose.txt` is not ignored"),
+        !warnings.contains("worktree_copy `loose.txt`"),
+        "{warnings}"
+    );
+    assert!(
+        warnings.contains(".worktreeinclude match `loose.txt` is not ignored"),
         "{warnings}"
     );
     #[cfg(unix)]
     {
-        assert!(warnings.contains("`:target` is not ignored"), "{warnings}");
         assert!(
-            warnings.contains("`sub/stale.log` was not copied: it does not resolve"),
+            warnings.contains(".worktreeinclude match `:target` is not ignored"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains(
+                ".worktreeinclude match `sub/stale.log` was not copied: it does not resolve"
+            ),
             "{warnings}"
         );
     }

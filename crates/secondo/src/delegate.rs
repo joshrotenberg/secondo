@@ -422,6 +422,9 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     // skipped, it does not refuse the job. git runs here, so off the async
     // workers.
     let mut include_warnings = Vec::new();
+    // Paths only .worktreeinclude brought in, so their warnings name that
+    // source.
+    let mut from_include: Vec<std::path::PathBuf> = Vec::new();
     if config.worktree_include() {
         let ws = workspace.clone();
         let asked_paths = copy_paths.clone();
@@ -447,9 +450,13 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                     Ok(None) => warnings.push(format!(
                         ".worktreeinclude match `{p}` was not copied: it does not resolve to a file or directory"
                     )),
+                    // The check names the path as a worktree_copy one; this
+                    // one came from .worktreeinclude, said once.
                     Err(e) => warnings.push(format!(
                         ".worktreeinclude match `{p}` was not copied: {}",
                         e.message
+                            .strip_prefix(&format!("worktree_copy `{p}` "))
+                            .unwrap_or(&e.message)
                     )),
                 }
             }
@@ -460,6 +467,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         include_warnings = warnings;
         for f in found {
             if !copy.contains(&f) {
+                from_include.push(f.clone());
                 copy.push(f);
             }
         }
@@ -557,7 +565,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         let include = cont.is_none() && input.include_uncommitted.unwrap_or(true);
         tokio::task::spawn_blocking(move || {
             let mut start = git::prepare_delegate(&ws, base.as_deref(), include, &d, &wt)?;
-            let (copied, warnings) = git::copy_ignored(&start, &copy);
+            let (copied, warnings) = git::copy_ignored(&start, &copy, &from_include);
             start.copied = copied;
             Ok((start, warnings))
         })
