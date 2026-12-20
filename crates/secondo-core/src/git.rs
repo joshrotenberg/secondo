@@ -1541,6 +1541,15 @@ pub fn collect_delegate(
         let ignore_case =
             run_wt(&["config", "--bool", "core.ignoreCase"], &[]).is_ok_and(|v| v.trim() == "true");
         let lower: Vec<String> = paths.iter().map(|p| p.to_lowercase()).collect();
+        // Where git ignores case, the filesystem folds names, perhaps also
+        // Unicode forms that lowercasing cannot compare (a decomposed
+        // `café` staged as `CAFÉ`): the copies as the filesystem finds them
+        // now, by identity.
+        let copy_ids = if ignore_case {
+            file_ids(paths.iter().map(|p| wt.join(p)))
+        } else {
+            Default::default()
+        };
         let staged = raw(
             &[
                 "diff",
@@ -1612,7 +1621,7 @@ pub fn collect_delegate(
                     p == *c
                         || p.strip_prefix(c.as_str())
                             .is_some_and(|r| r.starts_with('/'))
-                })
+                }) || within_ids(wt, &path_from_bytes(path), &copy_ids)
             };
             let on_disk = wt.join(path_from_bytes(path));
             // A symlink's blob is its target, so it is checked against the
@@ -2124,6 +2133,43 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// Device and inode of each of `paths` that exists, not following a
+/// final symlink. Empty where there are no inodes to compare.
+fn file_ids(paths: impl Iterator<Item = PathBuf>) -> std::collections::HashSet<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        paths
+            .filter_map(|p| std::fs::symlink_metadata(p).ok())
+            .map(|m| (m.dev(), m.ino()))
+            .collect()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = paths;
+        Default::default()
+    }
+}
+
+/// Whether `rel` in `wt`, or a directory on the way to it, is one of
+/// `ids`, so the same entry under whatever name the filesystem folds to.
+fn within_ids(wt: &Path, rel: &Path, ids: &std::collections::HashSet<(u64, u64)>) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    let mut at = wt.to_path_buf();
+    for part in rel.components() {
+        at.push(part);
+        let found = file_ids(std::iter::once(at.clone()));
+        match found.iter().next() {
+            Some(id) if ids.contains(id) => return true,
+            Some(_) => {}
+            None => return false,
+        }
+    }
+    false
 }
 
 /// sha256 of the bytes of the regular file at `path`, if it is at most
@@ -4064,6 +4110,55 @@ mod tests {
             "{warnings:?}"
         );
         assert!(!wt.join("cache").exists());
+        remove_worktree(repo.path(), &wt);
+    }
+
+    /// A copy named in another Unicode form, as git reports it with
+    /// precomposeUnicode, is still a copy where the filesystem treats both
+    /// spellings as one (#323).
+    #[test]
+    fn a_copy_named_in_another_unicode_form_stays_out() {
+        let repo = repo();
+        std::fs::write(repo.path().join(".gitignore"), "caf*\n").unwrap();
+        run(repo.path(), &["add", ".gitignore"]);
+        run(repo.path(), &["commit", "-q", "-m", "ignore"]);
+        let decomposed = "cafe\u{301}";
+        std::fs::create_dir(repo.path().join(decomposed)).unwrap();
+        std::fs::write(repo.path().join(decomposed).join("k"), "short\n").unwrap();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        let config =
+            |k: &str| git(&wt, &["config", "--bool", k], &[]).is_ok_and(|v| v.trim() == "true");
+        // Only where the volume folds names and git precomposes them.
+        let one_name = std::fs::symlink_metadata(wt.join("caf\u{e9}")).is_err()
+            && std::fs::create_dir(wt.join("probe-\u{e9}")).is_ok()
+            && std::fs::symlink_metadata(wt.join("probe-e\u{301}")).is_ok();
+        if !(config("core.ignoreCase") && config("core.precomposeUnicode") && one_name) {
+            remove_worktree(repo.path(), &wt);
+            return;
+        }
+        std::fs::remove_dir(wt.join("probe-\u{e9}")).unwrap();
+        let (copied, _) = copy_ignored(&start, repo.path(), &[PathBuf::from(decomposed)], &[]);
+        assert_eq!(copied.len(), 1);
+        let fp = copy_fingerprints(&start, &copied);
+        let start = DelegateStart {
+            copied,
+            copied_blobs: fp.blobs,
+            copied_links: fp.links,
+            copied_lf_digests: fp.lf_digests,
+            ..start
+        };
+        // The run unignores it and renames it in another case.
+        std::fs::write(wt.join(".gitignore"), "").unwrap();
+        std::fs::rename(wt.join(decomposed), wt.join("CAF\u{c9}")).unwrap();
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+        let changes =
+            collect_delegate(&start, "secondo/j-nfc", "m", &job.join("diff.patch")).unwrap();
+        assert_eq!(
+            changes.changed_files,
+            vec![".gitignore", "b.txt"],
+            "{changes:?}"
+        );
         remove_worktree(repo.path(), &wt);
     }
 
