@@ -85,6 +85,9 @@ pub type OnFinish = Box<dyn FnOnce() + Send + 'static>;
 /// delegate's commit and diff. Runs before [`OnFinish`].
 pub type AfterRun = Box<dyn FnOnce(&mut Envelope) + Send + 'static>;
 
+/// How late after its deadline the last slot try may still take a slot.
+const ADMIT_GRACE: Duration = Duration::from_millis(50);
+
 /// How often a call waiting for a job slot checks for one.
 const SLOT_POLL: Duration = Duration::from_millis(500);
 
@@ -643,10 +646,12 @@ impl Supervisor {
             // Asked once a slot is found, inside the write transaction: a
             // try that waited for the lock past the deadline, or past a
             // cancel or shutdown, takes no slot.
+            // The last try runs at the deadline, so it gets a moment for
+            // scheduling; a zero wait has no deadline to keep.
             let admit = || {
                 !self.is_closing()
-                    && (wait.is_zero()
-                        || (Instant::now() <= deadline + SLOT_POLL && keep_waiting()))
+                    && keep_waiting()
+                    && (wait.is_zero() || Instant::now() <= deadline + ADMIT_GRACE)
             };
             match self.start_inner(req, on_finish, true, &admit) {
                 Ok(info) => break Ok(info),
