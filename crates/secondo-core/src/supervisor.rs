@@ -189,7 +189,7 @@ fn open_claim_lock(worktree: &Path) -> Result<std::fs::File, String> {
         .map_err(|e| e.to_string())
 }
 
-/// The claim lock on a worktree, from [`Supervisor::hold_claim_lock`],
+/// The claim lock on a worktree, from [`Supervisor::claim_worktree_held`],
 /// held until dropped.
 pub struct ClaimLock(#[allow(dead_code)] std::fs::File);
 
@@ -569,12 +569,21 @@ impl Supervisor {
     /// still starting, holds it. A claim left by a job that ended is taken
     /// over. Release it with [`Supervisor::release_worktree`].
     pub fn claim_worktree(&self, path: &Path, job_id: &str) -> Result<(), String> {
+        self.claim_worktree_held(path, job_id).map(drop)
+    }
+
+    /// [`Supervisor::claim_worktree`], keeping the claim lock it was made
+    /// under until the returned value is dropped: no claimant and no
+    /// cleanup can act on the worktree in the meantime, with no gap after
+    /// the claim is written (#342).
+    pub fn claim_worktree_held(&self, path: &Path, job_id: &str) -> Result<ClaimLock, String> {
         // One claimant at a time decides: without the lock, two could
         // both find a claim stale and one replace the other's new claim.
         // A lock held elsewhere (another claimant, or cleanup collecting
         // the worktree) means it is in use.
         let lock = try_lock_claim_briefly(path)?;
-        self.claim_locked(path, job_id, &lock)
+        self.claim_locked(path, job_id, &lock)?;
+        Ok(ClaimLock(lock))
     }
 
     /// [`Supervisor::claim_worktree`] for a caller already holding the
@@ -633,13 +642,6 @@ impl Supervisor {
                 });
             }
         }
-    }
-
-    /// Hold the claim lock on `path` until the returned value is dropped,
-    /// so that no claimant and no cleanup can act on the worktree in the
-    /// meantime. None if it stays held elsewhere.
-    pub fn hold_claim_lock(path: &Path) -> Option<ClaimLock> {
-        try_lock_claim_briefly(path).ok().map(ClaimLock)
     }
 
     /// The job named first in the claim on `path`: the one holding it.

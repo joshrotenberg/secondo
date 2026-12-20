@@ -503,14 +503,9 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
             // (or this call fails), so cleanup cannot find the claim
             // expired and take the worktree while this call waits for a
             // slot (#342).
-            let held = sup
-                .claim_worktree(&wt, &id)
-                .ok()
-                .and_then(|()| secondo_core::Supervisor::hold_claim_lock(&wt));
-            if let Some(held) = held {
+            if let Ok(held) = sup.claim_worktree_held(&wt, &id) {
                 *claim_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(held);
             } else {
-                secondo_core::Supervisor::release_worktree(&wt, &id);
                 let _ = std::fs::remove_dir_all(&dir);
                 return Err(ErrorInfo::new(
                     ErrorCode::InvalidArgument,
@@ -817,7 +812,9 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     let info = match info {
         Ok(info) => info,
         Err(e) => {
-            release(&claimed, &id);
+            // `on_finish` ran on every refusal, and released the claim
+            // with the worktree, under one lock.
+            unlock(&claim_lock);
             if sup.record(&id).is_err() {
                 let _ = std::fs::remove_dir_all(&dir);
             }
