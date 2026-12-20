@@ -763,8 +763,9 @@ fn collect(
             }
             if changes.squashed {
                 envelope.warnings.push(
-                    "the run's own commits changed symlinks, so the result branch holds one \
-                     commit with the checked tree instead of them"
+                    "the run's own commits changed symlinks, or the job copied worktree_copy \
+                     paths, so the result branch holds one commit with the checked tree instead \
+                     of them"
                         .to_string(),
                 );
             }
