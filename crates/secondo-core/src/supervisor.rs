@@ -85,6 +85,16 @@ pub type OnFinish = Box<dyn FnOnce() + Send + 'static>;
 /// delegate's commit and diff. Runs before [`OnFinish`].
 pub type AfterRun = Box<dyn FnOnce(&mut Envelope) + Send + 'static>;
 
+/// How often a call waiting for a job slot checks for one.
+const SLOT_POLL: Duration = Duration::from_millis(500);
+
+/// Why [`Supervisor`] did not start a job.
+enum Refused {
+    /// `max_jobs` jobs are running; the request, handed back.
+    Full(Box<JobRequest>, Option<OnFinish>),
+    Error(ErrorInfo),
+}
+
 /// A job to start.
 pub struct JobRequest {
     /// The job ID, from [`Supervisor::new_job_id`] when the caller needs the
@@ -143,8 +153,13 @@ struct Handle {
 
 /// Owns this server's jobs.
 /// How old a worktree directory with no job record must be before cleanup
-/// removes it.
-const UNRECORDED_WORKTREE_GRACE: Duration = Duration::from_secs(600);
+/// removes it: longer than a call can wait for a job slot (600 s) after
+/// preparing it.
+const UNRECORDED_WORKTREE_GRACE: Duration = Duration::from_secs(30 * 60);
+
+/// How long a claim whose job has no record yet holds its worktree. A
+/// continuation waiting for a job slot refreshes it.
+const UNRECORDED_CLAIM_GRACE: Duration = Duration::from_secs(600);
 
 /// How long after a job finished cleanup waits before removing a worktree
 /// it left.
@@ -198,6 +213,10 @@ pub struct Supervisor {
     max_jobs: std::sync::atomic::AtomicUsize,
     idle_timeout_ms: std::sync::atomic::AtomicU64,
     running: Mutex<HashMap<String, Handle>>,
+    /// Set when shutdown begins: no job starts after it.
+    closing: std::sync::atomic::AtomicBool,
+    /// Calls waiting for a job slot, which shutdown lets clean up.
+    waiting: std::sync::atomic::AtomicUsize,
 }
 
 impl Supervisor {
@@ -228,6 +247,8 @@ impl Supervisor {
             max_jobs: std::sync::atomic::AtomicUsize::new(config.max_jobs.max(1)),
             idle_timeout_ms: std::sync::atomic::AtomicU64::new(duration_ms(config.idle_timeout)),
             running: Mutex::new(HashMap::new()),
+            closing: std::sync::atomic::AtomicBool::new(false),
+            waiting: std::sync::atomic::AtomicUsize::new(0),
         }))
     }
 
@@ -496,6 +517,21 @@ impl Supervisor {
         Err("in use".to_string())
     }
 
+    /// Whether `job_id` still holds the claim on `path`: another job may
+    /// have taken it over after it expired.
+    pub fn holds_claim(path: &Path, job_id: &str) -> bool {
+        std::fs::read_to_string(claim_file(path))
+            .is_ok_and(|t| t.lines().next().map(str::trim) == Some(job_id))
+    }
+
+    /// Mark a claim made by [`Supervisor::claim_worktree`] as fresh, for a
+    /// claimant that is not recorded yet and is still working.
+    pub fn refresh_claim(path: &Path) {
+        if let Ok(f) = std::fs::File::options().append(true).open(claim_file(path)) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+    }
+
     /// Release a claim made by [`Supervisor::claim_worktree`].
     pub fn release_worktree(path: &Path) {
         let _ = std::fs::remove_file(claim_file(path));
@@ -544,7 +580,7 @@ impl Supervisor {
                 .and_then(|m| m.modified())
                 .ok()
                 .and_then(|t| t.elapsed().ok())
-                .is_none_or(|age| age < UNRECORDED_WORKTREE_GRACE),
+                .is_none_or(|age| age < UNRECORDED_CLAIM_GRACE),
             Err(_) => true,
         }
     }
@@ -575,19 +611,95 @@ impl Supervisor {
     /// already running across every server.
     pub fn start(self: &Arc<Self>, mut req: JobRequest) -> Result<JobInfo, ErrorInfo> {
         let on_finish = req.on_finish.take();
-        self.start_inner(req, on_finish)
+        match self.start_inner(req, on_finish, false) {
+            Ok(info) => Ok(info),
+            Err(Refused::Error(e)) => Err(e),
+            // Handed back only when asked to keep it.
+            Err(Refused::Full(..)) => Err(ErrorInfo::new(ErrorCode::Internal, "no job slot")),
+        }
     }
 
+    /// [`Supervisor::start`], but when `max_jobs` jobs are running, wait up
+    /// to `wait` for one to end (on any server) before failing. Between
+    /// tries it calls `keep_waiting`, which can refresh what the caller
+    /// holds and returns false to stop (the call was cancelled).
+    pub async fn start_waiting(
+        self: &Arc<Self>,
+        mut req: JobRequest,
+        wait: Duration,
+        keep_waiting: &(dyn Fn() -> bool + Sync),
+    ) -> Result<JobInfo, ErrorInfo> {
+        let deadline = Instant::now() + wait;
+        let mut on_finish = req.on_finish.take();
+        self.waiting
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let result = loop {
+            // One last try at the deadline takes a slot freed before it.
+            let last = Instant::now() >= deadline;
+            match self.start_inner(req, on_finish, true) {
+                Ok(info) => break Ok(info),
+                Err(Refused::Error(e)) => break Err(e),
+                Err(Refused::Full(r, f)) => {
+                    (req, on_finish) = (*r, f);
+                    if last || !keep_waiting() || self.is_closing() {
+                        if let Some(f) = on_finish.take() {
+                            f();
+                        }
+                        break Err(self.full_error((!wait.is_zero()).then_some(wait)));
+                    }
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    tokio::time::sleep(SLOT_POLL.min(left)).await;
+                }
+            }
+        };
+        self.waiting
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        result
+    }
+
+    fn is_closing(&self) -> bool {
+        self.closing.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The `concurrency_limit` error, after waiting `waited` if given.
+    fn full_error(&self, waited: Option<Duration>) -> ErrorInfo {
+        let message = match (self.max_jobs(), waited) {
+            (n, Some(w)) => format!(
+                "{n} jobs were still running after waiting {} s for one to end",
+                w.as_secs()
+            ),
+            (1, None) => "1 job is already running, the most allowed at once; call again with \
+                          wait_for_slot_seconds to wait for it to end"
+                .to_string(),
+            (n, None) => format!(
+                "{n} jobs are already running, the most allowed at once; call again with \
+                 wait_for_slot_seconds to wait for one to end"
+            ),
+        };
+        ErrorInfo::new(ErrorCode::ConcurrencyLimit, message)
+            .next_step(NextStep::tool("secondo_job_status", serde_json::json!({})))
+    }
+
+    /// With `keep_when_full`, a full `max_jobs` hands the request back
+    /// instead of failing, so the caller can try again.
     fn start_inner(
         self: &Arc<Self>,
         mut req: JobRequest,
         mut on_finish: Option<OnFinish>,
-    ) -> Result<JobInfo, ErrorInfo> {
+        keep_when_full: bool,
+    ) -> Result<JobInfo, Refused> {
         let cleanup = |on_finish: &mut Option<OnFinish>| {
             if let Some(f) = on_finish.take() {
                 f();
             }
         };
+        if self.is_closing() {
+            cleanup(&mut on_finish);
+            return Err(Refused::Error(ErrorInfo::new(
+                ErrorCode::Internal,
+                "the secondo server is shutting down",
+            )));
+        }
         let id = req.id.clone().unwrap_or_else(|| self.new_job_id());
         let info = JobInfo {
             id: id.clone(),
@@ -609,19 +721,15 @@ impl Supervisor {
             Ok(inserted) => inserted,
             Err(e) => {
                 cleanup(&mut on_finish);
-                return Err(e);
+                return Err(Refused::Error(e));
             }
         };
         if !inserted {
+            if keep_when_full {
+                return Err(Refused::Full(Box::new(req), on_finish));
+            }
             cleanup(&mut on_finish);
-            return Err(ErrorInfo::new(
-                ErrorCode::ConcurrencyLimit,
-                match self.max_jobs() {
-                    1 => "1 job is already running, the most allowed at once".to_string(),
-                    n => format!("{n} jobs are already running, the most allowed at once"),
-                },
-            )
-            .next_step(NextStep::tool("secondo_job_status", serde_json::json!({}))));
+            return Err(Refused::Error(self.full_error(None)));
         }
 
         let job_dir = self.jobs_dir.join(&id);
@@ -640,9 +748,9 @@ impl Supervisor {
             );
             let _ = self.db.finish(&envelope, now_ms());
             cleanup(&mut on_finish);
-            return Err(envelope.error.unwrap_or_else(|| {
+            return Err(Refused::Error(envelope.error.unwrap_or_else(|| {
                 ErrorInfo::new(ErrorCode::Internal, "could not create the job directory")
-            }));
+            })));
         }
 
         let cancel = Arc::new(Notify::new());
@@ -852,9 +960,23 @@ impl Supervisor {
     /// Cancel every job this server owns, wait for them to end, and mark
     /// the server record stopped.
     pub async fn shutdown(&self) {
-        let ids: Vec<String> = self.lock_running().keys().cloned().collect();
-        for id in ids {
-            let _ = tokio::time::timeout(Duration::from_secs(10), self.cancel(&id)).await;
+        self.closing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Calls waiting for a slot notice within one poll and clean up
+        // what they prepared (a continuation's claim, say).
+        let until = Instant::now() + SLOT_POLL * 4;
+        while self.waiting.load(std::sync::atomic::Ordering::SeqCst) > 0 && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Again, for a job that was starting as shutdown began.
+        for _ in 0..3 {
+            let ids: Vec<String> = self.lock_running().keys().cloned().collect();
+            if ids.is_empty() {
+                break;
+            }
+            for id in ids {
+                let _ = tokio::time::timeout(Duration::from_secs(10), self.cancel(&id)).await;
+            }
         }
         let _ = self.db.stop_server(&self.server_id, now_ms());
     }

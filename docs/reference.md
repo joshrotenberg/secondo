@@ -93,6 +93,15 @@ collects it later. Every job runs in its own process group (a Job Object on
 Windows), and cancel, timeout, an inactivity watchdog and server exit kill
 the whole tree.
 
+At most `max_jobs` jobs (default 4) run at once across every secondo
+server that shares the state directory. A paid call beyond that fails with
+`concurrency_limit` at once, unless it passes `wait_for_slot_seconds` (at
+most 600): then it waits that long for a running job to end, starts as
+soon as one does, and fails only if none ends in time. The two waits add
+up: a call can hold for `wait_for_slot_seconds` and then `wait_seconds`.
+A call cancelled by the client, or a server that is shutting down, stops
+waiting and starts nothing.
+
 ## Reviews
 
 A review reads a snapshot, not the live tree. Secondo records the changes as a

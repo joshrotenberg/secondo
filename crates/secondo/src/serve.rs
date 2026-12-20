@@ -297,6 +297,11 @@ pub struct AskInput {
     /// default 120).
     #[serde(default)]
     pub wait_seconds: Option<u64>,
+    /// When `max_jobs` jobs are already running (on any server), wait up
+    /// to this long for one to end before failing with `concurrency_limit`
+    /// (0 to 600, default 0).
+    #[serde(default)]
+    pub wait_for_slot_seconds: Option<u64>,
     /// Hard limit on the whole job (default 1800).
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
@@ -868,19 +873,25 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
             .unwrap_or(DEFAULT_TIMEOUT_SECONDS)
             .max(1),
     );
-    let info = sup.start(JobRequest {
-        id: None,
-        on_finish: None,
-        host_session: host_session(ctx),
-        after_run: None,
-        kind: "ask".to_string(),
-        backend: backend.program().to_string(),
-        workspace,
-        resolved: job.resolved,
-        spec: job.spec,
-        timeout,
-        parser: job.parser,
-    })?;
+    let info = sup
+        .start_waiting(
+            JobRequest {
+                id: None,
+                on_finish: None,
+                host_session: host_session(ctx),
+                after_run: None,
+                kind: "ask".to_string(),
+                backend: backend.program().to_string(),
+                workspace,
+                resolved: job.resolved,
+                spec: job.spec,
+                timeout,
+                parser: job.parser,
+            },
+            slot_wait(input.wait_for_slot_seconds),
+            &|| !ctx.is_cancelled(),
+        )
+        .await?;
     sup.wait(
         &info.id,
         wait_duration(input.wait_seconds.or(config.wait_seconds(Verb::Ask))),
@@ -968,6 +979,12 @@ pub(crate) fn progress_reporter(ctx: &Context) -> impl FnMut(String) + '_ {
         step += 1.0;
         ctx.report_progress_sync(step, None, Some(&message));
     }
+}
+
+/// How long a paid call waits for a job slot: `wait_for_slot_seconds`, at
+/// most 600, default 0.
+pub(crate) fn slot_wait(seconds: Option<u64>) -> Duration {
+    Duration::from_secs(seconds.unwrap_or(0).min(MAX_WAIT_SECONDS))
 }
 
 pub(crate) fn wait_duration(seconds: Option<u64>) -> Duration {

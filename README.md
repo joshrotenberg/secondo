@@ -133,6 +133,9 @@ default_tools_approval_mode = "approve"
 tool_timeout_sec = 660   # above the longest wait_seconds (600)
 ```
 
+A call that also passes `wait_for_slot_seconds` can hold for that long plus
+`wait_seconds`; raise `tool_timeout_sec` above the sum if you use it.
+
 Any other MCP client: `secondo plugin install --host other` prints the
 server entry.
 

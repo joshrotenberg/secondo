@@ -18,7 +18,8 @@ use tower_mcp::extract::Context;
 use crate::config::{Config, Verb};
 use crate::serve::{
     App, DEFAULT_TIMEOUT_SECONDS, SandboxMode, Unknown, check_extra_args, choose_backend,
-    progress_reporter, refuse_inside_job, refuse_unknown, resolve_workspace, wait_duration,
+    progress_reporter, refuse_inside_job, refuse_unknown, resolve_workspace, slot_wait,
+    wait_duration,
 };
 
 /// Arguments of `secondo_delegate`.
@@ -70,6 +71,11 @@ pub struct DelegateInput {
     /// default 120).
     #[serde(default)]
     pub wait_seconds: Option<u64>,
+    /// When `max_jobs` jobs are already running (on any server), wait up
+    /// to this long for one to end before failing with `concurrency_limit`
+    /// (0 to 600, default 0).
+    #[serde(default)]
+    pub wait_for_slot_seconds: Option<u64>,
     /// Hard limit on the whole job (default 1800).
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
@@ -688,24 +694,46 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     let (root, wt) = (start.repo_root.clone(), start.worktree.clone());
     let finish_claim = claimed.clone();
     let finish_tmp = dir.join("tmp");
+    let finish_id = id.clone();
     let on_finish = Box::new(move || {
-        git::remove_worktree(&root, &wt);
         let _ = std::fs::remove_dir_all(&finish_tmp);
+        // A continuation whose claim another job took over (it expired
+        // while this server was suspended, say) leaves that job's worktree.
+        if let Some(path) = &finish_claim
+            && !secondo_core::Supervisor::holds_claim(path, &finish_id)
+        {
+            return;
+        }
+        git::remove_worktree(&root, &wt);
         release(&finish_claim);
     }) as secondo_core::OnFinish;
-    let info = sup.start(JobRequest {
-        id: Some(id.clone()),
-        kind: "delegate".to_string(),
-        backend: backend.program().to_string(),
-        workspace: std::fs::canonicalize(&workspace).unwrap_or(workspace),
-        resolved: job.resolved,
-        spec: job.spec,
-        timeout,
-        parser: job.parser,
-        on_finish: Some(on_finish),
-        host_session: crate::serve::host_session(ctx),
-        after_run: Some(after_run),
-    });
+    // While waiting for a slot, a continuation keeps its claim fresh, so
+    // the claim does not expire and let another job take the worktree.
+    let keep_waiting = || {
+        if let Some(wt) = &claimed {
+            secondo_core::Supervisor::refresh_claim(wt);
+        }
+        !ctx.is_cancelled()
+    };
+    let info = sup
+        .start_waiting(
+            JobRequest {
+                id: Some(id.clone()),
+                kind: "delegate".to_string(),
+                backend: backend.program().to_string(),
+                workspace: std::fs::canonicalize(&workspace).unwrap_or(workspace),
+                resolved: job.resolved,
+                spec: job.spec,
+                timeout,
+                parser: job.parser,
+                on_finish: Some(on_finish),
+                host_session: crate::serve::host_session(ctx),
+                after_run: Some(after_run),
+            },
+            slot_wait(input.wait_for_slot_seconds),
+            &keep_waiting,
+        )
+        .await;
     let info = match info {
         Ok(info) => info,
         Err(e) => {
