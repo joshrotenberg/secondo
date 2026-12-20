@@ -318,7 +318,6 @@ pub fn render_codex(codex_home: Option<&Path>, longest_wait: u64) -> String {
     let stale: Vec<&str> = CODEX_HOOK_EVENTS
         .iter()
         .copied()
-        .filter(|e| !is_off(e))
         .filter(|event| {
             let approved = approval(event).and_then(|a| a.get("trusted_content_hash")?.as_str());
             matches!((approved, &content_hash), (Some(a), Some(Ok(h))) if a != h)
@@ -656,6 +655,25 @@ trusted_hash = "sha256:z"
         assert!(out.contains("turn secondo's hooks back on"), "{out}");
         assert!(!out.contains("all 4 trusted"), "{out}");
         assert!(!out.contains("not trusted"), "{out}");
+
+        // Off and approved for an earlier plugin: both are reported, since
+        // turning it back on alone does not make Codex run it.
+        let plugin = home.join("plugins/cache/secondo/secondo/local");
+        write(
+            &plugin.join(".mcp.json"),
+            r#"{"mcpServers":{"secondo":{}}}"#,
+        );
+        let text = text.replace(
+            "enabled = false\n",
+            "enabled = false\ntrusted_content_hash = \"sha256:old\"\n",
+        );
+        write(&home.join("config.toml"), &text);
+        let out = render_codex(Some(home), 120);
+        assert!(out.contains("1 turned off (session_end)"), "{out}");
+        assert!(
+            out.contains("1 approved for an earlier version of the plugin (session_end)"),
+            "{out}"
+        );
     }
 
     #[test]
