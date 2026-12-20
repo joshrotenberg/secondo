@@ -2725,14 +2725,14 @@ async fn delegate_copies_what_worktreeinclude_lists() {
     let work = work_repo(dir.path());
     std::fs::write(
         work.join(".gitignore"),
-        ".env\nnode_modules/\n*.log\ncache\\[1\\].dat\n",
+        ".env\nnode_modules/\n*.log\ncache\\[1\\].dat\ntarget\n",
     )
     .unwrap();
     git(&work, &["add", ".gitignore"]);
     git(&work, &["commit", "-q", "-m", "ignore"]);
     std::fs::write(
         work.join(".worktreeinclude"),
-        ".env\nnode_modules/\nsub/*.log\nloose.txt\ncache\\[1\\].dat\n",
+        ".env\nnode_modules/\nsub/*.log\nloose.txt\ncache\\[1\\].dat\n:target\n",
     )
     .unwrap();
     // A copied name is a path, not a pattern: it must not hide the
@@ -2747,8 +2747,19 @@ async fn delegate_copies_what_worktreeinclude_lists() {
     std::fs::write(work.join("top.log"), "not listed\n").unwrap();
     // Listed but not ignored by git: skipped with a warning.
     std::fs::write(work.join("loose.txt"), "loose\n").unwrap();
+    // A leading `:` is a name, not pathspec magic: `:target` is not
+    // ignored even though a `target` rule would be.
+    #[cfg(unix)]
+    std::fs::write(work.join(":target"), "colon\n").unwrap();
+    // A link asked for by name inside an included directory is copied as
+    // what it points to.
+    #[cfg(unix)]
+    {
+        std::fs::write(work.join("linked.log"), "linked\n").unwrap();
+        std::os::unix::fs::symlink("../linked.log", work.join("node_modules/config")).unwrap();
+    }
     let codex = format!(
-        "#version codex-cli 0.177.4\n#copy .env=seen-env.txt\n#copy node_modules/pkg/index.js=seen-pkg.txt\n#copy sub/run.log=seen-log.txt\n#copy node_modules/top.js=seen-top.txt\n#write cache1.dat=made by the run\n{CODEX_FIXTURE}"
+        "#version codex-cli 0.177.4\n#copy .env=seen-env.txt\n#copy node_modules/pkg/index.js=seen-pkg.txt\n#copy sub/run.log=seen-log.txt\n#copy node_modules/top.js=seen-top.txt\n#copy node_modules/config=seen-config.txt\n#write cache1.dat=made by the run\n{CODEX_FIXTURE}"
     );
     let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
     // A file asked for inside an included directory does not keep the rest
@@ -2756,7 +2767,7 @@ async fn delegate_copies_what_worktreeinclude_lists() {
     let (envelope, is_error, _) = server
         .call(
             "secondo_delegate",
-            json!({"task": "t", "workspace": work, "worktree_copy": ["node_modules/pkg/index.js"]}),
+            json!({"task": "t", "workspace": work, "worktree_copy": ["node_modules/pkg/index.js", "node_modules/config"], "include_uncommitted": false}),
         )
         .await;
     assert!(!is_error, "{envelope}");
@@ -2780,6 +2791,14 @@ async fn delegate_copies_what_worktreeinclude_lists() {
         warnings.contains("`loose.txt` is not ignored"),
         "{warnings}"
     );
+    #[cfg(unix)]
+    {
+        assert!(warnings.contains("`:target` is not ignored"), "{warnings}");
+        assert_eq!(
+            git(&work, &["show", &format!("{branch}:seen-config.txt")]),
+            "linked\n"
+        );
+    }
 
     // Turned off, nothing from .worktreeinclude is copied.
     std::fs::write(
@@ -2844,7 +2863,7 @@ async fn delegate_copies_ignored_paths_into_the_worktree() {
             json!({
                 "task": "use the env",
                 "workspace": work,
-                "worktree_copy": [".env", "node_modules", "notes.txt", "absent", "fresh.txt"],
+                "worktree_copy": [".env", "./node_modules/", "notes.txt", "absent", "fresh.txt"],
             }),
         )
         .await;
@@ -2886,7 +2905,13 @@ async fn delegate_copies_ignored_paths_into_the_worktree() {
     assert!(files.contains(".gitignore"), "{envelope}");
     assert_eq!(
         envelope["result"]["worktree_copy"],
-        json!([".env", "node_modules", "notes.txt", "absent", "fresh.txt"]),
+        json!([
+            ".env",
+            "./node_modules/",
+            "notes.txt",
+            "absent",
+            "fresh.txt"
+        ]),
         "{envelope}"
     );
 

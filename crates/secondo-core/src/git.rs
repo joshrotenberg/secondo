@@ -1753,7 +1753,14 @@ pub fn check_worktree_copy_each(
             return Ok(None);
         };
         match real.strip_prefix(&ws) {
-            Ok(inside) if !names_git(inside) => Ok(Some(ws_in_repo.join(rel))),
+            // Spelled as git spells it: no `./`, no trailing `/`.
+            Ok(inside) if !names_git(inside) => Ok(Some(
+                ws_in_repo.join(
+                    rel.components()
+                        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+                        .collect::<PathBuf>(),
+                ),
+            )),
             Ok(_) => Err(invalid(p, "resolves into `.git`")),
             Err(_) => Err(invalid(p, "resolves outside the workspace")),
         }
@@ -1789,19 +1796,29 @@ pub fn copy_ignored(start: &DelegateStart, paths: &[PathBuf]) -> (Vec<PathBuf>, 
     for rel in paths {
         let shown = git_spelling(rel);
         let src = start.repo_root.join(rel);
-        // Inside a path copied already: that copy brought it.
+        // Inside a path copied already: that copy brought it. A symlink
+        // asked for by name is copied as what it points to, as it would be
+        // on its own, in place of the link the directory copy made.
         if copied
             .iter()
             .any(|c: &PathBuf| rel != c && rel.starts_with(c))
         {
-            continue;
+            let link = std::fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_symlink());
+            let dst = wt.join(rel);
+            if !link
+                || !std::fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink())
+                || std::fs::remove_file(&dst).is_err()
+            {
+                continue;
+            }
         }
         // A directory pattern (`node_modules/`) matches a path that does not
         // exist in the worktree yet only with the trailing slash.
+        // `./` keeps a leading `:` from reading as pathspec magic.
         let probe = if src.is_dir() {
-            format!("{shown}/")
+            format!("./{shown}/")
         } else {
-            shown.clone()
+            format!("./{shown}")
         };
         let ignored = git(wt, &["check-ignore", "-q", "--", &probe], &envs).is_ok();
         let literal: Vec<(&str, &str)> = envs
