@@ -12,7 +12,7 @@ homepage = "https://github.com/joshrotenberg/secondo#readme"
 readme = "README.md"
 keywords = ["mcp", "agent", "code-review", "claude", "codex"]
 categories = ["command-line-utilities", "development-tools"]
-include = ["/src/**", "/LICENSE-MIT", "/LICENSE-APACHE", "/README.md"]
+include = ["/src/**", "/plugins/**", "/LICENSE-MIT", "/LICENSE-APACHE", "/README.md"]
 
 [workspace.dependencies]
 secondo-backends = { path = "crates/secondo-backends", version = "0.2.0" }

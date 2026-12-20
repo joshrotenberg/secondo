@@ -294,12 +294,23 @@ pub fn render_claude(claude_dir: Option<&Path>, workspace: &Path) -> String {
             let _ = writeln!(out, "  installed ({version})");
         }
     }
+    // The update keeps the install's scope; a project install comes from
+    // the shared settings, which name the GitHub marketplace.
+    let update = match entry.get("scope").and_then(Value::as_str) {
+        Some("local") => {
+            "`secondo plugin install --host claude --scope local` in this checkout, and start a new Claude Code session"
+        }
+        Some("project") => {
+            "`claude plugin marketplace update secondo` then `claude plugin update secondo@secondo --scope project`, and start a new Claude Code session"
+        }
+        _ => "`secondo plugin install --host claude`, and start a new Claude Code session",
+    };
     if let Some(install) = entry.get("installPath").and_then(Value::as_str)
         && let Some(note) = plugin_version_note(
             &Path::new(install)
                 .join(".claude-plugin")
                 .join("plugin.json"),
-            "`claude plugin marketplace update secondo` then `claude plugin update secondo@secondo`, and restart Claude Code",
+            update,
         )
     {
         out.push_str(&note);
@@ -321,8 +332,15 @@ fn plugin_version_note(manifest: &Path, update: &str) -> Option<String> {
             .map(|n| n.parse().ok())
             .collect()
     };
+    let ours = crate::plugin_files::plugin_version();
     match manifest.get("version").and_then(Value::as_str) {
-        Some(v) if v == binary => None,
+        // The same release from the GitHub marketplace, or these files.
+        Some(v) if v == binary || v == ours => None,
+        // Installed from another build of this release whose plugin files
+        // differ.
+        Some(v) if v.split('+').next() == Some(binary) => Some(format!(
+            "  plugin version {v} has other plugin files than this secondo build ({ours})\n  next: {update}\n"
+        )),
         Some(v) if numbers(v).is_some() && numbers(v) > numbers(binary) => Some(format!(
             "  plugin version {v} is newer than secondo {binary}; its commands, skills and hooks may expect tools this binary lacks\n  next: update the secondo binary the way you installed it, for example `cargo install secondo`\n"
         )),
@@ -393,7 +411,7 @@ pub fn render_codex(codex_home: Option<&Path>, longest_wait: u64) -> String {
     if let Some(dir) = installed_plugin(home)
         && let Some(note) = plugin_version_note(
             &dir.join(".codex-plugin").join("plugin.json"),
-            "`codex plugin marketplace upgrade secondo` then `codex plugin add secondo@secondo`, and restart Codex",
+            "`secondo plugin install --host codex`, and start a new Codex session",
         )
     {
         out.push_str(&note);
@@ -628,6 +646,31 @@ mod tests {
     }
 
     #[test]
+    fn the_update_hint_keeps_a_local_install_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let install = claude.join("plugins/cache/secondo/secondo/abc");
+        write(
+            &claude.join("plugins/installed_plugins.json"),
+            &serde_json::json!({"plugins": {"secondo@secondo": [
+                {"scope": "local", "projectPath": ws, "version": "0.0.1", "installPath": install}
+            ]}})
+            .to_string(),
+        );
+        write(
+            &install.join(".claude-plugin/plugin.json"),
+            r#"{"name":"secondo","version":"0.0.1"}"#,
+        );
+        let out = render_claude(Some(&claude), &ws);
+        assert!(
+            out.contains("secondo plugin install --host claude --scope local"),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn an_installed_plugin_of_another_version_is_reported() {
         let dir = tempfile::tempdir().unwrap();
         let claude = dir.path().join("claude");
@@ -659,9 +702,26 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.contains("claude plugin update secondo@secondo"),
+            out.contains("secondo plugin install --host claude"),
             "{out}"
         );
+
+        // This build's own plugin files.
+        let ours = crate::plugin_files::plugin_version();
+        write(
+            &manifest,
+            &format!(r#"{{"name":"secondo","version":"{ours}"}}"#),
+        );
+        let out = render_claude(Some(&claude), ws);
+        assert!(!out.contains("next:"), "{out}");
+        // Another build of the same release, with other plugin files.
+        write(
+            &manifest,
+            &format!(r#"{{"name":"secondo","version":"{current}+000000000000"}}"#),
+        );
+        let out = render_claude(Some(&claude), ws);
+        assert!(out.contains("has other plugin files"), "{out}");
+        assert!(out.contains("secondo plugin install"), "{out}");
 
         write(&manifest, r#"{"name":"secondo"}"#);
         let out = render_claude(Some(&claude), ws);
@@ -672,7 +732,7 @@ mod tests {
         let out = render_claude(Some(&claude), ws);
         assert!(out.contains("999.0.0 is newer than secondo"), "{out}");
         assert!(out.contains("cargo install secondo"), "{out}");
-        assert!(!out.contains("claude plugin update"), "{out}");
+        assert!(!out.contains("secondo plugin install"), "{out}");
 
         let codex = dir.path().join("codex");
         write(
@@ -690,10 +750,7 @@ mod tests {
         );
         let out = render_codex(Some(&codex), 120);
         assert!(out.contains("plugin version 0.0.1 differs"), "{out}");
-        assert!(
-            out.contains("codex plugin marketplace upgrade secondo"),
-            "{out}"
-        );
+        assert!(out.contains("secondo plugin install --host codex"), "{out}");
     }
 
     #[cfg(unix)]

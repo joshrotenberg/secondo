@@ -8,7 +8,7 @@
       "name": "secondo",
       "source": {
         "source": "local",
-        "path": "./plugins/codex"
+        "path": "./crates/secondo/plugins/codex"
       },
       "policy": {
         "installation": "AVAILABLE",

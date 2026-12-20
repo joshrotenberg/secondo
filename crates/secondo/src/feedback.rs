@@ -271,8 +271,8 @@ mod tests {
             );
         }
         for command in [
-            "plugins/claude/commands/feedback.md",
-            "plugins/codex/skills/secondo-feedback/SKILL.md",
+            "crates/secondo/plugins/claude/commands/feedback.md",
+            "crates/secondo/plugins/codex/skills/secondo-feedback/SKILL.md",
         ] {
             let text = std::fs::read_to_string(root.join(command)).unwrap();
             for (_, _, label) in FORM_FIELDS {
