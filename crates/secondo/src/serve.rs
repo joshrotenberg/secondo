@@ -1618,14 +1618,33 @@ pub(crate) async fn choose_backend(
             return Err(mode_unknown_host());
         }
         if !fits(mode, host, kind) {
-            return Err(ErrorInfo::new(
-                ErrorCode::InvalidArgument,
-                format!(
-                    "{} is {} here, which contradicts `mode`; leave out one of them",
-                    kind.program(),
-                    relation(host, kind).unwrap_or("unknown")
+            // Say which argument brought the backend in, so the caller
+            // knows what to change (#395).
+            let (name, rel) = (kind.program(), relation(host, kind).unwrap_or("unknown"));
+            let m = if mode == Mode::Cross {
+                "cross"
+            } else {
+                "fresh"
+            };
+            let message = match source {
+                Source::Call => format!(
+                    "`backend` {name} is {rel} here, which contradicts `mode` {m}; leave out \
+                     `backend` or `mode`"
                 ),
-            ));
+                Source::Configured => format!(
+                    "the configured backend {name} is {rel} here, which contradicts `mode` \
+                     {m}; leave out `mode`, or pass a `backend` that is {m}"
+                ),
+                Source::Continued => format!(
+                    "`continue_from` continues a {name} session, which is {rel} here and \
+                     contradicts `mode` {m}; leave out `mode`"
+                ),
+                Source::Native => format!(
+                    "`native` runs {name}, which is {rel} here and contradicts `mode` {m}; \
+                     leave out `mode`, or `native` and any `backend` that is not {m}"
+                ),
+            };
+            return Err(ErrorInfo::new(ErrorCode::InvalidArgument, message));
         }
     }
     let path = executable(kind, probe).map_err(|m| {
