@@ -108,15 +108,6 @@ fn handle(host: Host) -> Option<String> {
     let mut lines = Vec::new();
     match kind {
         Kind::SessionStart => {
-            // The stop gate compares with the tree the session started
-            // with, so changes made before it never ask for a review.
-            if stop_mode != StopReview::Off
-                && host == Host::Claude
-                && let Some(id) = &event.session_id
-            {
-                let tree = tree_fingerprint(&cwd).unwrap_or_default();
-                let _ = db.record_stop_baseline(host.as_str(), id, &tree);
-            }
             if session_on && let Some(id) = &event.session_id {
                 let _ = db.record_session(
                     &SessionRecord {
@@ -135,9 +126,23 @@ fn handle(host: Host) -> Option<String> {
                         lines.push(running_line(&r.info));
                     }
                 }
-                if inbox_on {
-                    announce(&db, pid, now, &mut lines);
-                }
+            }
+            // The stop gate compares with the tree a new session started
+            // with, so changes made before it never ask for a review. Only
+            // on a fresh start: a resume or compaction keeps the baseline,
+            // and after /clear the last session's ungated changes still
+            // count. After the running-jobs report and before the
+            // announcements, so a slow git costs neither.
+            if stop_mode != StopReview::Off
+                && host == Host::Claude
+                && matches!(event.source.as_deref(), None | Some("startup"))
+                && let Some(id) = &event.session_id
+            {
+                let tree = tree_fingerprint(&cwd).unwrap_or_default();
+                let _ = db.record_stop_baseline(host.as_str(), id, &tree);
+            }
+            if inbox_on && let Some(pid) = host_process {
+                announce(&db, pid, now, &mut lines);
             }
         }
         Kind::SessionEnd => {

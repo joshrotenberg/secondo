@@ -1597,6 +1597,28 @@ async fn stop_gate_ignores_changes_made_before_the_session() {
     assert!(gates(), "the session changed the tree");
     assert!(!gates(), "same changes again");
 
+    // A huge interval still lets the first change after the baseline gate.
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[hooks]\nstop_review = true\nstop_review_interval_seconds = 18446744073709551615\n",
+    )
+    .unwrap();
+    let start = json!({"session_id": "s-3", "cwd": work, "hook_event_name": "SessionStart",
+        "source": "startup"});
+    hook(dir.path(), "claude", &start, &[]);
+    std::fs::write(work.join("notes.txt"), "huge interval\n").unwrap();
+    let stop = json!({"session_id": "s-3", "cwd": work, "hook_event_name": "Stop",
+        "stop_hook_active": false});
+    assert!(
+        hook(dir.path(), "claude", &stop, &[]).0.contains("block"),
+        "huge interval"
+    );
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\n",
+    )
+    .unwrap();
+
     // A session that starts clean gates its first change.
     git(&work, &["add", "-A"]);
     git(&work, &["commit", "-q", "-m", "clean"]);
