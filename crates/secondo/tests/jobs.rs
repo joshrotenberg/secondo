@@ -2753,7 +2753,7 @@ async fn delegate_copies_ignored_paths_into_the_worktree() {
     assert!(files.contains(".gitignore"), "{envelope}");
     assert_eq!(
         envelope["result"]["worktree_copy"],
-        json!([".env", "node_modules", "notes.txt", "absent"]),
+        json!([".env", "node_modules", "notes.txt", "absent", "fresh.txt"]),
         "{envelope}"
     );
 
