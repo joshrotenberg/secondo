@@ -146,13 +146,16 @@ pub fn render_config(user: Option<&std::path::Path>, cwd: &std::path::Path) -> (
 /// not be read is not held against it), no installed backend is below its minimum, the setup checks
 /// pass, and no `SECONDO_*_BIN` named in `overridden` points at a missing
 /// executable.
+/// `allowed` is the `backends` setting; `None` allows every backend.
 pub fn passes(
     probes: &[Probe],
     setup_ok: bool,
     overridden: &[secondo_backends::BackendKind],
+    allowed: Option<&[secondo_backends::BackendKind]>,
 ) -> bool {
     let runnable = probes
         .iter()
+        .filter(|p| allowed.is_none_or(|a| a.contains(&p.backend)))
         .any(|p| p.installed && p.version.is_some() && p.auth.state != AuthState::SignedOut);
     let too_old = probes.iter().any(Probe::blocks_sandboxed_delegate);
     let broken_override = probes
@@ -188,7 +191,7 @@ mod tests {
     fn doctor_passes_only_with_a_backend_that_can_run() {
         use AuthState::*;
         use BackendKind::*;
-        let ok = |probes: &[Probe], over: &[BackendKind]| passes(probes, true, over);
+        let ok = |probes: &[Probe], over: &[BackendKind]| passes(probes, true, over, None);
         assert!(ok(
             &[probe(Claude, true, SignedIn), probe(Codex, false, Unknown)],
             &[]
@@ -222,7 +225,20 @@ mod tests {
             &[probe(Claude, false, Unknown), probe(Codex, true, SignedIn)],
             &[Claude]
         ));
-        assert!(!passes(&[probe(Codex, true, SignedIn)], false, &[]));
+        assert!(!passes(&[probe(Codex, true, SignedIn)], false, &[], None));
+        // The only ready backend is not allowed.
+        assert!(!passes(
+            &[probe(Codex, true, SignedIn)],
+            true,
+            &[],
+            Some(&[Claude])
+        ));
+        assert!(passes(
+            &[probe(Codex, true, SignedIn)],
+            true,
+            &[],
+            Some(&[Codex])
+        ));
         // Found, but it never answered --version: it cannot run a job.
         let mut broken = probe(Codex, true, Configured);
         broken.version = None;

@@ -89,8 +89,11 @@ Secondo narrows the backends in layers ([ADR 12](adr/0012-choose-backends-in-lay
 
 1. **Installed:** the CLI is on PATH, or set with `SECONDO_CLAUDE_BIN` or
    `SECONDO_CODEX_BIN`.
-2. **Signed in:** a CLI that reports it is signed out is skipped when a call
-   names no backend (checked at most every two minutes).
+2. **Signed in:** a CLI that reports it is signed out is skipped when the
+   backend comes from the strategy (checked at most every two minutes). A
+   backend named in the call or configured with `default_backend` or a
+   per-tool `backend` is used as chosen, and a signed-out one reports the
+   sign-in error.
 3. **Allowed:** `backends` in the user config or the repository's
    `.secondo.toml` lists the backends secondo may use. For Claude only in one
    project, set `backends = ["claude"]` in its `.secondo.toml` (or ask the

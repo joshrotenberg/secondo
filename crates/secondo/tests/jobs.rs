@@ -4134,6 +4134,29 @@ async fn backends_pins_a_project_to_one_provider() {
 }
 
 #[tokio::test]
+async fn a_pinned_backend_that_is_missing_is_reported_as_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    std::fs::write(
+        work.join(".secondo.toml"),
+        "backends = [\"claude\"]\n[review]\nnative = true\n",
+    )
+    .unwrap();
+    let missing = dir.path().join("no-claude").display().to_string();
+    let mut server = Server::start(
+        dir.path(),
+        &claude_script(),
+        &codex_script(),
+        &[("SECONDO_CLAUDE_BIN", missing.as_str())],
+    )
+    .await;
+    let (envelope, is_error, _) = server.call("secondo_review", json!({})).await;
+    assert!(is_error, "{envelope}");
+    assert_eq!(envelope["error"]["code"], "backend_missing", "{envelope}");
+    server.close().await;
+}
+
+#[tokio::test]
 async fn a_signed_out_default_gives_way_to_the_host_provider() {
     let dir = tempfile::tempdir().unwrap();
     work_repo(dir.path());

@@ -519,23 +519,14 @@ async fn start_review(
     // config's, or the one the host default picks among those installed
     // (the provider that is not the host, else the host's own).
     let configured = input.common.backend.or(config.backend(Verb::Review));
+    // When nothing allowed can run, report that, not a native refusal.
     let would_run = match configured {
         Some(b) => b,
-        None => choose_backend(None, host.as_deref(), &app.probe, &config)
-            .await
-            .map_or_else(
-                |_| {
-                    if host
-                        .as_deref()
-                        .is_some_and(|h| h.to_ascii_lowercase().contains("codex"))
-                    {
-                        BackendKind::Claude
-                    } else {
-                        BackendKind::Codex
-                    }
-                },
-                |(kind, _)| kind,
-            ),
+        None => {
+            choose_backend(None, host.as_deref(), &app.probe, &config)
+                .await?
+                .0
+        }
     };
     let has_native = |b: BackendKind| secondo_backends::backend(b).capabilities().native_review;
     // `native` from config applies only where a backend with a built-in

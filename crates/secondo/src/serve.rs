@@ -433,8 +433,10 @@ pub fn router(app: Arc<App>) -> McpRouter {
                         app.user_config.as_deref(),
                     );
                     let host = ctx.client_info().map(|i| i.name);
+                    let probes = probe_all(&app.probe).await;
+                    record_sign_in(&probes);
                     let output = BackendsOutput {
-                        backends: probe_all(&app.probe).await,
+                        backends: probes,
                         setup: Setup {
                             actions: crate::hosts::action_lines(&report),
                             report,
@@ -1134,15 +1136,33 @@ pub struct DefaultChoice {
 /// How long a sign-in check is reused.
 const SIGN_IN_TTL: Duration = Duration::from_secs(120);
 
+type SignInCache = std::collections::HashMap<PathBuf, (std::time::Instant, bool)>;
+static SIGN_IN: std::sync::Mutex<Option<SignInCache>> = std::sync::Mutex::new(None);
+
+/// Record what probes found, so the next choice uses the sign-in state a
+/// report just showed.
+pub(crate) fn record_sign_in(probes: &[Probe]) {
+    if let Ok(mut c) = SIGN_IN.lock() {
+        let map = c.get_or_insert_with(Default::default);
+        for p in probes {
+            if let Some(path) = &p.path {
+                map.insert(
+                    PathBuf::from(path),
+                    (
+                        std::time::Instant::now(),
+                        p.auth.state == secondo_backends::AuthState::SignedOut,
+                    ),
+                );
+            }
+        }
+    }
+}
+
 /// Whether the backend at `path` reports that it is signed out. A check
 /// that cannot tell counts as signed in: the job then reports the real
 /// error. Results are reused for [`SIGN_IN_TTL`].
 async fn signed_out(kind: BackendKind, path: &Path, probe: &ProbeConfig) -> bool {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    use std::time::Instant;
-    static CACHE: Mutex<Option<HashMap<PathBuf, (Instant, bool)>>> = Mutex::new(None);
-    if let Some((at, out)) = CACHE
+    if let Some((at, out)) = SIGN_IN
         .lock()
         .ok()
         .and_then(|c| c.as_ref().and_then(|m| m.get(path).copied()))
@@ -1150,11 +1170,11 @@ async fn signed_out(kind: BackendKind, path: &Path, probe: &ProbeConfig) -> bool
     {
         return out;
     }
-    let out = secondo_backends::probe(kind, probe).await.auth.state
-        == secondo_backends::AuthState::SignedOut;
-    if let Ok(mut c) = CACHE.lock() {
-        c.get_or_insert_with(HashMap::new)
-            .insert(path.to_path_buf(), (Instant::now(), out));
+    let probed = secondo_backends::probe(kind, probe).await;
+    let out = probed.auth.state == secondo_backends::AuthState::SignedOut;
+    if let Ok(mut c) = SIGN_IN.lock() {
+        c.get_or_insert_with(Default::default)
+            .insert(path.to_path_buf(), (std::time::Instant::now(), out));
     }
     out
 }

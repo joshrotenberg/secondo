@@ -254,6 +254,7 @@ async fn real_main(command: Cmd) -> ExitCode {
             let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let loaded =
                 config::load(config::user_path().as_deref(), Some(&cwd)).unwrap_or_default();
+            serve::record_sign_in(&probes);
             out!(
                 "{}",
                 doctor::render_selection(&loaded, &secondo_backends::ProbeConfig::from_env()).await
@@ -271,7 +272,7 @@ async fn real_main(command: Cmd) -> ExitCode {
             .into_iter()
             .filter(|k| std::env::var_os(k.override_var()).is_some_and(|v| !v.is_empty()))
             .collect();
-            if doctor::passes(&probes, setup_ok, &overridden) {
+            if doctor::passes(&probes, setup_ok, &overridden, loaded.backends().as_deref()) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
