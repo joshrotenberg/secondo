@@ -2557,6 +2557,28 @@ async fn trigger_auto_asks_for_reviews_past_the_size_threshold_and_tells_the_use
     git(&work, &["commit", "-q", "-am", "unrecorded"]);
     let (out, _) = hook(dir.path(), "claude", &call("t-3", "PostToolUse", ""), &[]);
     assert!(out.is_empty(), "no record: {out}");
+    // A call that commits and then fails (`git commit -q && git push` with
+    // the push refused) ends in PostToolUseFailure: still asks (#402).
+    let (out, _) = hook(dir.path(), "claude", &call("t-4", "PreToolUse", ""), &[]);
+    assert!(out.is_empty(), "{out}");
+    std::fs::write(work.join("notes.txt"), "z\n".repeat(20)).unwrap();
+    git(&work, &["commit", "-q", "-am", "then the push failed"]);
+    let mut failed = call("t-4", "PostToolUseFailure", "");
+    failed.as_object_mut().unwrap().remove("tool_response");
+    failed["error"] = json!("Exit code 1\nerror: failed to push some refs");
+    let (out, _) = hook(dir.path(), "claude", &failed, &[]);
+    let v: Value = serde_json::from_str(out.trim()).expect(&out);
+    assert_eq!(
+        v["hookSpecificOutput"]["hookEventName"], "PostToolUseFailure",
+        "{v}"
+    );
+    assert!(
+        v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("target commit"),
+        "{v}"
+    );
 
     // A pull request is reviewed apart from the commit, against its base,
     // only when the output shows it was made.
@@ -2581,6 +2603,25 @@ async fn trigger_auto_asks_for_reviews_past_the_size_threshold_and_tells_the_use
         .as_str()
         .unwrap();
     assert!(context.contains("base origin/main"), "{v}");
+    // Opened, then a later command in the call failed: the URL is in the
+    // error text (#402).
+    std::fs::write(work.join("notes.txt"), "w\n".repeat(20)).unwrap();
+    git(&work, &["commit", "-q", "-am", "more"]);
+    let failed = event(
+        "PostToolUseFailure",
+        json!({"tool_name": "Bash",
+            "tool_input": {"command": "gh pr create --base main -t x && false"},
+            "error": "https://github.com/o/r/pull/8\nExit code 1"}),
+    );
+    let (out, _) = hook(dir.path(), "claude", &failed, &[]);
+    let v: Value = serde_json::from_str(out.trim()).expect(&out);
+    assert!(
+        v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("base origin/main"),
+        "{v}"
+    );
 
     // Manual: no automatic review.
     std::fs::write(

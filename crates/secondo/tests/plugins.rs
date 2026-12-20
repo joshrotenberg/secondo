@@ -131,6 +131,8 @@ fn hooks_name_their_host_and_handled_events() {
             handled.push("Stop");
             // The commit trigger records HEAD before a `Bash` call (#400).
             handled.push("PreToolUse");
+            // ... and after a Bash call that failed past its commit (#402).
+            handled.push("PostToolUseFailure");
         }
         let h = json(&format!("crates/secondo/plugins/{host}/hooks/hooks.json"));
         let events = h["hooks"].as_object().unwrap();
@@ -138,7 +140,7 @@ fn hooks_name_their_host_and_handled_events() {
         for (event, groups) in events {
             assert!(handled.contains(&event.as_str()), "{event}");
             for group in groups.as_array().unwrap() {
-                if event == "PreToolUse" {
+                if event == "PreToolUse" || event == "PostToolUseFailure" {
                     assert_eq!(group["matcher"], "Bash", "only Bash calls");
                 }
                 for hook in group["hooks"].as_array().unwrap() {

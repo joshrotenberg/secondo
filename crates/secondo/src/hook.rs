@@ -83,7 +83,7 @@ fn handle(host: Host) -> Option<String> {
             inbox_on
                 || noting
                 || (host == Host::Claude
-                    && event.hook_event_name == "PostToolUse"
+                    && after_tool(&event)
                     && config.trigger() != crate::config::Trigger::Manual)
         }
         // Codex's block-stop output is unverified, and its plugin registers
@@ -203,13 +203,15 @@ fn handle(host: Host) -> Option<String> {
             // weighed on its own.
             if config.trigger() != crate::config::Trigger::Manual
                 && host == Host::Claude
-                && event.hook_event_name == "PostToolUse"
+                && after_tool(&event)
                 && let Some(id) = &event.session_id
             {
+                // A failed call's output is in its error text.
                 let output = event
                     .tool_response
                     .as_ref()
                     .map(serde_json::Value::to_string)
+                    .or_else(|| event.error.clone())
                     .unwrap_or_default();
                 let shipped =
                     secondo_hooks::shipped(event.tool_name.as_deref(), event.tool_input.as_ref());
@@ -363,6 +365,16 @@ fn handle(host: Host) -> Option<String> {
         Kind::Other => {}
     }
     output_with(&event.hook_event_name, &lines, &user)
+}
+
+/// After a tool call: `PostToolUse`, or `PostToolUseFailure` when the call
+/// failed, as `git commit -q && git push` does when the push fails after
+/// the commit is made (#402).
+fn after_tool(event: &Event) -> bool {
+    matches!(
+        event.hook_event_name.as_str(),
+        "PostToolUse" | "PostToolUseFailure"
+    )
 }
 
 /// The request a hook makes: review `target`, then act by `report`. Each
