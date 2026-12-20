@@ -303,6 +303,7 @@ fn push_file_lists(p: &mut String, files: &[String], skipped: &[String]) {
 
 /// The review prompt. `skipped` names changed files left out on purpose,
 /// each as `path (reason)`.
+#[allow(clippy::too_many_arguments)]
 pub fn review_prompt(
     git_reads: bool,
     target: &str,
