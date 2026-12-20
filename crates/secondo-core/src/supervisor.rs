@@ -137,12 +137,13 @@ pub struct SupervisorConfig {
 }
 
 impl SupervisorConfig {
-    /// Defaults: `max_jobs` 4, `idle_timeout` 300 seconds.
+    /// Defaults: `max_jobs` 4, `idle_timeout` 600 seconds: a Codex review
+    /// can reason for over five minutes without printing (#356).
     pub fn new(state_dir: PathBuf) -> Self {
         SupervisorConfig {
             state_dir,
             max_jobs: 4,
-            idle_timeout: Duration::from_secs(300),
+            idle_timeout: Duration::from_secs(600),
         }
     }
 }
@@ -1342,7 +1343,10 @@ impl Supervisor {
                 parsed.error = Some(ErrorInfo::new(
                     ErrorCode::JobTimeout,
                     format!(
-                        "the backend printed nothing for {} seconds; any partial output is included",
+                        "the backend printed nothing for {} seconds; any partial output is \
+                         included. A backend that reasons at length can be quiet that long: \
+                         raise idle_timeout_seconds (or SECONDO_IDLE_TIMEOUT_SECONDS) if it \
+                         was still working",
                         self.idle_timeout().as_secs()
                     ),
                 ));
@@ -1599,6 +1603,14 @@ fn pruned_envelope(record: &JobRecord, diff: &Path, deleted: bool) -> Option<Env
 #[cfg(test)]
 mod state_dir_tests {
     use super::*;
+
+    /// The default idle limit outlasts a Codex review that reasons for
+    /// several minutes without printing (#356).
+    #[test]
+    fn the_default_idle_limit_is_ten_minutes() {
+        let config = SupervisorConfig::new(PathBuf::from("/state"));
+        assert_eq!(config.idle_timeout, Duration::from_secs(600));
+    }
 
     /// Removal on finish runs only for the claim's holder, and no one can
     /// claim a worktree while its lock is held, as cleanup holds it while
