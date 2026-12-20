@@ -107,9 +107,9 @@ pub fn render_config(user: Option<&std::path::Path>, cwd: &std::path::Path) -> (
     }
 }
 
-/// Whether `secondo doctor` passes: some backend is installed and not
-/// reported signed out (a sign-in state that could not be read is not held
-/// against it), no installed backend is below its minimum, the setup checks
+/// Whether `secondo doctor` passes: some backend is installed, answered
+/// `--version`, and is not reported signed out (a sign-in state that could
+/// not be read is not held against it), no installed backend is below its minimum, the setup checks
 /// pass, and no `SECONDO_*_BIN` named in `overridden` points at a missing
 /// executable.
 pub fn passes(
@@ -119,7 +119,7 @@ pub fn passes(
 ) -> bool {
     let runnable = probes
         .iter()
-        .any(|p| p.installed && p.auth.state != AuthState::SignedOut);
+        .any(|p| p.installed && p.version.is_some() && p.auth.state != AuthState::SignedOut);
     let too_old = probes.iter().any(Probe::blocks_sandboxed_delegate);
     let broken_override = probes
         .iter()
@@ -189,6 +189,10 @@ mod tests {
             &[Claude]
         ));
         assert!(!passes(&[probe(Codex, true, SignedIn)], false, &[]));
+        // Found, but it never answered --version: it cannot run a job.
+        let mut broken = probe(Codex, true, Configured);
+        broken.version = None;
+        assert!(!ok(&[broken, probe(Claude, false, Unknown)], &[]));
     }
 
     #[test]

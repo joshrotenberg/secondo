@@ -89,6 +89,54 @@ fn doctor_rejects_a_relative_state_dir() {
     assert!(!dir.path().join("relstate").exists());
 }
 
+/// Run `secondo doctor` with a fake `claude` that reports `logged_in`, and
+/// `codex` set to `codex_bin`. Returns the exit code.
+#[cfg(unix)]
+fn doctor_with_fake_claude(logged_in: bool, codex_bin: &str) -> Option<i32> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let claude = dir.path().join("claude");
+    let (json, code) = if logged_in {
+        (r#"{"loggedIn":true,"authMethod":"claude.ai"}"#, 0)
+    } else {
+        (r#"{"loggedIn":false}"#, 1)
+    };
+    std::fs::write(
+        &claude,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in --version) echo \"2.1.353 (Claude Code)\";; \
+             auth) echo '{json}'; exit {code};; esac\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let state = dir.path().join("state");
+    let out = Command::new(env!("CARGO_BIN_EXE_secondo"))
+        .arg("doctor")
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("CODEX_HOME", dir.path().join("codex-home"))
+        .env("CLAUDE_CONFIG_DIR", dir.path().join("claude-home"))
+        .env("SECONDO_STATE_DIR", &state)
+        .env("SECONDO_CLAUDE_BIN", &claude)
+        .env("SECONDO_CODEX_BIN", codex_bin)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("CODEX_API_KEY")
+        .output()
+        .unwrap();
+    out.status.code()
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_fails_when_no_backend_can_run_a_job() {
+    // Signed out, and codex missing (no override).
+    assert_eq!(doctor_with_fake_claude(false, ""), Some(1));
+    // Signed in, but SECONDO_CODEX_BIN points nowhere.
+    assert_eq!(doctor_with_fake_claude(true, "/nonexistent/codex"), Some(1));
+}
+
 #[test]
 fn hook_help_prints_help() {
     for flag in ["--help", "-h"] {
