@@ -533,7 +533,9 @@ fn config_error(message: String) -> ErrorInfo {
     ErrorInfo::new(ErrorCode::InvalidArgument, message)
 }
 
-fn read(path: &Path) -> Result<Option<File>, ErrorInfo> {
+/// Read one file. `check_values` also refuses values that parse but that
+/// secondo would change or ignore ([`File::value_problems`]).
+fn read(path: &Path, check_values: bool) -> Result<Option<File>, ErrorInfo> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -554,7 +556,11 @@ fn read(path: &Path) -> Result<Option<File>, ErrorInfo> {
         };
         config_error(format!("config {}: {detail}", path.display()))
     })?;
-    let found = file.value_problems();
+    let found = if check_values {
+        file.value_problems()
+    } else {
+        Vec::new()
+    };
     if !found.is_empty() {
         return Err(config_error(format!(
             "config {}: {}",
@@ -582,18 +588,16 @@ pub fn problems_in(text: &str, repository: bool) -> Vec<String> {
         Ok(t) => t,
         Err(e) => return vec![e.message().to_string()],
     };
-    let check = |t: toml::Table| -> Option<String> {
-        toml::Value::Table(t)
-            .try_into::<File>()
-            .err()
-            .map(|e| e.message().to_string())
+    // Each key alone, so a bad one does not hide the rest: a parse error,
+    // or a value that parses but that secondo would change or ignore.
+    // Value problems name their own key.
+    let check = |t: toml::Table, label: &str| -> Vec<String> {
+        match toml::Value::Table(t).try_into::<File>() {
+            Err(e) => vec![format!("{label}: {}", e.message())],
+            Ok(file) => file.value_problems(),
+        }
     };
     let mut out = Vec::new();
-    // Each key alone, so a bad one does not hide the rest; values that parse
-    // but do not apply are checked on the whole file once it parses.
-    if let Ok(file) = toml::Value::Table(table.clone()).try_into::<File>() {
-        out.extend(file.value_problems());
-    }
     for (key, value) in &table {
         if repository && USER_ONLY.contains(&key.as_str()) {
             out.push(format!("{key} can only be set in the user config file"));
@@ -611,17 +615,13 @@ pub fn problems_in(text: &str, repository: bool) -> Vec<String> {
                     one.insert(sub.clone(), v.clone());
                     let mut outer = toml::Table::new();
                     outer.insert(key.clone(), toml::Value::Table(one));
-                    if let Some(e) = check(outer) {
-                        out.push(format!("{key}.{sub}: {e}"));
-                    }
+                    out.extend(check(outer, &dotted));
                 }
             }
             _ => {
                 let mut one = toml::Table::new();
                 one.insert(key.clone(), value.clone());
-                if let Some(e) = check(one) {
-                    out.push(format!("{key}: {e}"));
-                }
+                out.extend(check(one, key));
             }
         }
     }
@@ -630,9 +630,24 @@ pub fn problems_in(text: &str, repository: bool) -> Vec<String> {
 
 /// Read the user file and, given a workspace, the repository file.
 pub fn load(user: Option<&Path>, workspace: Option<&Path>) -> Result<Config, ErrorInfo> {
+    load_with(user, workspace, true)
+}
+
+/// [`load`] for the hook: a value that parses but that secondo would
+/// change or ignore does not cost the user their hook settings. Paid calls
+/// and doctor report it.
+pub fn load_for_hook(user: Option<&Path>, workspace: Option<&Path>) -> Result<Config, ErrorInfo> {
+    load_with(user, workspace, false)
+}
+
+fn load_with(
+    user: Option<&Path>,
+    workspace: Option<&Path>,
+    check_values: bool,
+) -> Result<Config, ErrorInfo> {
     let mut config = Config::default();
     if let Some(path) = user
-        && let Some(file) = read(path)?
+        && let Some(file) = read(path, check_values)?
     {
         config.layers.push(file.clone());
         config.file = file;
@@ -640,7 +655,7 @@ pub fn load(user: Option<&Path>, workspace: Option<&Path>) -> Result<Config, Err
     }
     if let Some(ws) = workspace {
         let path = repo_path(ws);
-        if let Some(file) = read(&path)? {
+        if let Some(file) = read(&path, check_values)? {
             let keys = file.user_only_keys_set();
             if !keys.is_empty() {
                 return Err(config_error(format!(
@@ -1010,6 +1025,31 @@ model = "repo-model"
             assert!(found.iter().any(|p| p == expected), "{expected}: {found:?}");
         }
         assert_eq!(found.len(), 11, "{found:?}");
+
+        // A key that does not parse does not hide a value problem in another.
+        let found = problems_in("timeout_seconds = \"30m\"\n[ask]\nnative = true\n", false);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found.iter().any(|p| p.starts_with("timeout_seconds: ")),
+            "{found:?}"
+        );
+        assert!(
+            found
+                .iter()
+                .any(|p| p == "ask.native: applies only to [review]"),
+            "{found:?}"
+        );
+
+        // The hook still reads the user's hook settings from such a file.
+        let dir = tempfile::tempdir().unwrap();
+        let user = write(
+            dir.path(),
+            "hook.toml",
+            "[challenge]\nnative = true\n[hooks]\nstop_review = \"block\"\n",
+        );
+        assert!(load(Some(&user), None).is_err());
+        let c = load_for_hook(Some(&user), None).unwrap();
+        assert_eq!(c.stop_review(), StopReview::Block);
 
         // A paid call's load refuses the file, naming the keys.
         let dir = tempfile::tempdir().unwrap();

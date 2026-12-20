@@ -66,8 +66,8 @@ fn handle(host: Host) -> Option<String> {
     // user-only anyway); a broken user file leaves the defaults. The paid
     // tools and doctor report either.
     let user = crate::config::user_path();
-    let config = crate::config::load(user.as_deref(), Some(&cwd))
-        .or_else(|_| crate::config::load(user.as_deref(), None))
+    let config = crate::config::load_for_hook(user.as_deref(), Some(&cwd))
+        .or_else(|_| crate::config::load_for_hook(user.as_deref(), None))
         .unwrap_or_default();
     let (session_on, inbox_on) = (config.session_hook(), config.inbox_hook());
     let stop_mode = config.stop_review();
