@@ -1336,9 +1336,16 @@ pub(crate) async fn default_choice(
         .filter(|k| !order.contains(k))
         .map(|k| skip(*k, "not_allowed"))
         .collect();
+    // Name the list that decided: the verb's own or the top-level one,
+    // with its file.
     let pinned = config.backends_for(verb).map(|b| {
         let names: Vec<_> = b.iter().map(|k| k.program()).collect();
-        format!("`backends` allows only {}", names.join(", "))
+        let source = config.backends_source_for(verb);
+        if let [only] = names.as_slice() {
+            format!("{source} allows only {only}")
+        } else {
+            format!("the first that can run in {source} ({})", names.join(", "))
+        }
     });
     let mut missing = None;
     let mut fallback: Option<(BackendKind, PathBuf)> = None;
@@ -1358,7 +1365,7 @@ pub(crate) async fn default_choice(
                 }
                 let mut why = Vec::new();
                 if let Some(p) = &pinned {
-                    why.push(format!("{p}, in that order"));
+                    why.push(p.clone());
                 } else if relation(host, kind) == Some("cross") {
                     why.push("it is the provider that is not the host".into());
                 } else if relation(host, kind) == Some("fresh") {
@@ -2529,7 +2536,45 @@ mod tests {
         assert_eq!(chosen.skipped[0].reason, "not_allowed");
         assert_eq!(choice.backend, Some(BackendKind::Codex));
         assert!(
-            choice.reason.contains("allows only codex"),
+            choice
+                .reason
+                .contains("`backends` in the secondo config allows only codex"),
+            "{}",
+            choice.reason
+        );
+        // The verb's own list decides, and is the one named (#394).
+        let per_verb: crate::config::File =
+            toml::from_str("backends = [\"codex\"]\n[review]\nbackends = [\"claude\"]\n").unwrap();
+        let per_verb = crate::config::Config::from_file(per_verb);
+        let (choice, _) = default_choice(
+            Some("claude-code"),
+            &both,
+            &per_verb,
+            Verb::Review,
+            Mode::Any,
+        )
+        .await
+        .unwrap();
+        assert_eq!(choice.backend, Some(BackendKind::Claude));
+        assert!(
+            choice
+                .reason
+                .contains("`review.backends` in the secondo config allows only claude")
+                && !choice.reason.contains("in that order"),
+            "{}",
+            choice.reason
+        );
+        // A list of more than one reads as an order.
+        let two: crate::config::File =
+            toml::from_str("[review]\nbackends = [\"claude\", \"codex\"]\n").unwrap();
+        let two = crate::config::Config::from_file(two);
+        let (choice, _) = default_choice(Some("claude-code"), &both, &two, Verb::Review, Mode::Any)
+            .await
+            .unwrap();
+        assert!(
+            choice.reason.contains(
+                "the first that can run in `review.backends` in the secondo config (claude, codex)"
+            ),
             "{}",
             choice.reason
         );
