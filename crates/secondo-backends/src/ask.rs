@@ -999,10 +999,14 @@ const SESSION_NOT_FOUND: [&str; 2] = [
 /// codex-cli 0.179.0 "Error: Not logged in. Run `codex login` ...". A
 /// rejected API key needs the key fixed, not a login; codex-cli reports a
 /// rejected key or token as "unexpected status 401 Unauthorized: ...", which
-/// either fixes. Only a line that
+/// either fixes. For Codex (`refresh_rule`), a token refresh that codex-cli
+/// 0.172 rejects ("Your access token could not be refreshed because ...
+/// Please sign in again.") needs a login; a refresh that failed for another
+/// reason, such as a timeout, does not end that way and stays as it was.
+/// Only a line that
 /// starts with the message counts, so a warning or panic that mentions it
 /// elsewhere does not relabel an unrelated failure.
-fn signed_out_fix(text: &str, login: &str, key_var: &str) -> Option<String> {
+fn signed_out_fix(text: &str, login: &str, key_var: &str, refresh_rule: bool) -> Option<String> {
     text.lines().find_map(|line| {
         let line = line.trim();
         let line = ["Error: ", "ERROR: "]
@@ -1017,7 +1021,11 @@ fn signed_out_fix(text: &str, login: &str, key_var: &str) -> Option<String> {
                 "the credentials were rejected: check {key_var} or the configured \
                  provider's key, or run `{login}`"
             ))
-        } else if line.starts_with("Not logged in") {
+        } else if line.starts_with("Not logged in")
+            || (refresh_rule
+                && line.starts_with("Your access token could not be refreshed")
+                && line.ends_with("Please sign in again."))
+        {
             Some(format!("run `{login}`"))
         } else {
             None
@@ -1034,12 +1042,13 @@ fn mark_signed_out(
     exit: &Exit,
     login: &str,
     key_var: &str,
+    refresh_rule: bool,
 ) {
     if let Some(error) = parsed.error.as_mut()
         && error.code == ErrorCode::BackendFailed
         && let Some(fix) = said
-            .and_then(|text| signed_out_fix(text, login, key_var))
-            .or_else(|| signed_out_fix(&exit.stderr_tail, login, key_var))
+            .and_then(|text| signed_out_fix(text, login, key_var, refresh_rule))
+            .or_else(|| signed_out_fix(&exit.stderr_tail, login, key_var, refresh_rule))
     {
         error.code = ErrorCode::BackendSignedOut;
         error.retryable = false;
@@ -1299,6 +1308,7 @@ impl OutputParser for ClaudeParser {
             exit,
             "claude auth login",
             "ANTHROPIC_API_KEY",
+            false,
         );
         // A sign-in failure never reached the caller's session, so it is
         // still there to continue from once signed in.
@@ -1463,6 +1473,7 @@ impl OutputParser for CodexParser {
             exit,
             "codex login",
             "CODEX_API_KEY",
+            true,
         );
         parsed
     }
@@ -1573,6 +1584,59 @@ mod tests {
         };
         let e = Box::new(p).finish(&exit).error.unwrap();
         assert_eq!(e.code, ErrorCode::BackendSignedOut, "{e:?}");
+
+        // A refresh rejected for a sign-out, from a turn.failed event and
+        // from stderr (#301).
+        let refresh = "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.";
+        let mut p = CodexParser::new(vec![], Shape::Answer);
+        p.line(
+            &serde_json::json!({"type": "turn.failed", "error": {"message": refresh}}).to_string(),
+        );
+        let exit = Exit {
+            code: Some(1),
+            ..ok_exit()
+        };
+        let e = Box::new(p).finish(&exit).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendSignedOut, "{e:?}");
+        assert!(!e.retryable);
+        assert!(e.message.contains("run `codex login`"), "{}", e.message);
+        let p = CodexParser::new(vec![], Shape::Answer);
+        let exit = Exit {
+            code: Some(1),
+            stderr_tail: format!("ERROR: {refresh}\n"),
+            ..ok_exit()
+        };
+        let e = Box::new(p).finish(&exit).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendSignedOut, "{e:?}");
+        // A refresh line that does not end by saying to sign in again stays
+        // backend_failed, and Claude Code does not read Codex's message.
+        let p = CodexParser::new(vec![], Shape::Answer);
+        let exit = Exit {
+            code: Some(1),
+            stderr_tail: "ERROR: Your access token could not be refreshed: request timed out. You do not need to sign in again.\n".into(),
+            ..ok_exit()
+        };
+        let e = Box::new(p).finish(&exit).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendFailed, "{e:?}");
+        let mut p = ClaudeParser::new(None, vec![], Shape::Answer);
+        p.line(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"failed"}"#);
+        let exit = Exit {
+            code: Some(1),
+            stderr_tail: format!("{refresh}\n"),
+            ..ok_exit()
+        };
+        let e = Box::new(p).finish(&exit).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendFailed, "{e:?}");
+        // A refresh that timed out stays backend_failed.
+        let p = CodexParser::new(vec![], Shape::Answer);
+        let exit = Exit {
+            code: Some(1),
+            stderr_tail: "ERROR: Your access token could not be refreshed: request timed out\n"
+                .into(),
+            ..ok_exit()
+        };
+        let e = Box::new(p).finish(&exit).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendFailed, "{e:?}");
 
         // Another status stays backend_failed.
         let p = CodexParser::new(vec![], Shape::Answer);
