@@ -36,7 +36,7 @@ max_jobs = 4
 
 # User file only: stop a job after this many seconds with no output.
 # SECONDO_IDLE_TIMEOUT_SECONDS overrides it.
-idle_timeout_seconds = 300
+idle_timeout_seconds = 600
 
 # User file only: accept `extra_args` on calls (extra CLI arguments, appended
 # as given).

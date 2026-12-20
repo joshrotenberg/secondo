@@ -407,6 +407,13 @@ async fn idle_watchdog_stops_a_silent_job() {
             .unwrap()
             .contains("printed nothing")
     );
+    // It says how to give a quiet backend longer (#356).
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("idle_timeout_seconds")
+    );
     // The session was known before the job was stopped.
     assert_eq!(envelope["job"]["session"]["provider_id"], "s");
     server.close().await;

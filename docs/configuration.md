@@ -17,6 +17,11 @@ default and marks the user-only ones. A short example:
 default_backend = "codex"   # when a call names none
 wait_seconds = 120
 timeout_seconds = 1800
+# User file only:
+max_jobs = 4
+idle_timeout_seconds = 600
+allow_extra_args = false    # accept `extra_args` on calls
+allow_full_access = false   # accept full access for delegate
 
 [claude]                    # per backend, since model names differ
 model = "opus"
@@ -30,11 +35,6 @@ max_findings = 20
 [review.codex]              # overrides [codex] for reviews
 effort = "xhigh"
 
-# User file only:
-max_jobs = 4
-idle_timeout_seconds = 300
-allow_extra_args = false    # accept `extra_args` on calls
-allow_full_access = false   # accept full access for delegate
 
 [hooks]                     # session and inbox: either file
 session = true
@@ -58,7 +58,7 @@ change its defaults:
 | `SECONDO_CLAUDE_BIN`, `SECONDO_CODEX_BIN` | found on `PATH` | Path of the backend executable |
 | `SECONDO_STATE_DIR` | per platform, below | Job database and job logs (absolute path) |
 | `SECONDO_MAX_JOBS` | 4, or `max_jobs` in config | Running jobs allowed across every secondo server that shares this state directory |
-| `SECONDO_IDLE_TIMEOUT_SECONDS` | 300, or `idle_timeout_seconds` in config | A job that prints nothing for this long is stopped |
+| `SECONDO_IDLE_TIMEOUT_SECONDS` | 600, or `idle_timeout_seconds` in config | A job that prints nothing for this long is stopped |
 | `SECONDO_CONFIG` | per platform, see above | User config file |
 
 State lives in `$XDG_STATE_HOME/secondo` (else `~/.local/state/secondo`) on
