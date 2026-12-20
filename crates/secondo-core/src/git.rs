@@ -269,11 +269,38 @@ fn run_git_input(
             Err(e) => return Err(format!("could not wait for git: {e}")),
         }
     };
+    // The deadline covers reading the output too: a process git started,
+    // such as a checkout filter, can keep the pipes open after git exits
+    // (#350). Past it, what is left of git's process group is killed and
+    // the call fails; the reader threads end once the pipes close.
+    while !(out.is_finished() && err.is_finished()) {
+        if std::time::Instant::now() >= deadline {
+            kill_group_of(&child);
+            return Err(format!(
+                "a process started by git kept its output open past {} s and was stopped",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     Ok(std::process::Output {
         status,
         stdout: out.join().unwrap_or_default(),
         stderr: err.join().unwrap_or_default(),
     })
+}
+
+/// SIGKILL the process group git led, for what it left running.
+fn kill_group_of(child: &std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = i32::try_from(child.id()) {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = child;
 }
 
 /// Stop a git process that ran too long, with its children.
@@ -2951,6 +2978,35 @@ mod tests {
         assert!(!marker.exists(), "a command from the planted submodule ran");
         assert_eq!(changes.removed_git_entries, vec!["sub/.git"]);
         assert!(!sub.join(".git").exists());
+    }
+
+    /// A stand-in for git that exits at once, leaving a child holding its
+    /// output open: the deadline still ends the call (#350).
+    #[cfg(unix)]
+    #[test]
+    fn a_child_holding_gits_output_open_is_stopped_at_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("child.pid");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!("sleep 30 & echo $! > '{}'", pidfile.display()))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let started = std::time::Instant::now();
+        let err = run_git(cmd, Duration::from_millis(300)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5), "{err}");
+        assert!(err.contains("kept its output open"), "{err}");
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !crate::host::running(pid as u32),
+            "the child is still running"
+        );
     }
 
     #[cfg(unix)]
