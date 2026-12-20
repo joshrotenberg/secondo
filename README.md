@@ -1,22 +1,34 @@
 # secondo
 
+[![crates.io](https://img.shields.io/crates/v/secondo.svg)](https://crates.io/crates/secondo)
+[![CI](https://github.com/joshrotenberg/secondo/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/joshrotenberg/secondo/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/crates/l/secondo.svg)](#license)
+[![MSRV 1.90](https://img.shields.io/badge/MSRV-1.90-blue.svg)](Cargo.toml)
+[![GitHub release](https://img.shields.io/github/v/release/joshrotenberg/secondo)](https://github.com/joshrotenberg/secondo/releases)
+
 Ask another coding agent to review your changes, challenge a plan, or take on
 a task, from Claude Code, Codex or any MCP client.
 
-secondo runs as an MCP server. It drives the Claude
-Code and Codex CLIs you already have installed and signed in to, in either
-direction: Codex can review Claude's work, Claude can review Codex's, or
-either can review itself in a fresh context.
+secondo runs as an MCP server. It drives the Claude Code and Codex CLIs you
+already have installed and signed in to, in either direction: Codex can review
+Claude's work, Claude can review Codex's, or either can review itself in a
+fresh context.
 
-- **Same tools everywhere.** The tools are MCP, so they work the same in
-  Claude Code, in Codex and in any other MCP client.
-- **One result shape.** Every review returns the same findings schema, from
-  every backend, with a note of what was read and what was skipped.
-- **Your tree stays yours.** Write-enabled work runs in a temporary git
-  worktree and comes back as a diff and a branch. Nothing is applied.
-- **No leftover processes.** Every agent process belongs to a job and dies
-  with it.
-- **No runtime.** One binary for macOS, Linux and Windows. No Node or Python.
+- The tools are MCP, so they work the same in Claude Code, Codex and any
+  other MCP client.
+- Every review returns the same findings schema from every backend, with a
+  list of what was read and what was skipped.
+- Write-enabled work runs in a temporary git worktree and comes back as a
+  diff and a branch. Nothing is applied to your tree.
+- Every agent process belongs to a job and is killed with it.
+- One binary for macOS, Linux and Windows. No Node or Python.
+
+`secondo_delegate` is experimental in 0.1: its arguments and result may
+change in a 0.1.x release.
+
+Contents: [Install](#install), [Usage](#usage), [Delegate](#delegate),
+[Hooks](#hooks), [Configuration](#configuration),
+[Development](#development), [Feedback](#feedback).
 
 ## Install
 
@@ -47,23 +59,30 @@ secondo doctor
 ```
 
 `secondo doctor` reports which backend CLIs are installed, their versions and
-whether they are signed in. It runs only each CLI's `--version` and status
-command, never a model. It exits 1 when no installed backend can run a job
-(none is installed, or every installed one reports it is signed out), when
-`SECONDO_CLAUDE_BIN` or `SECONDO_CODEX_BIN` points at a missing file, when a
-backend is older than secondo's minimum (Claude Code 2.1.83 on macOS and
-Linux, the first release that refuses to run Bash when its sandbox cannot
-start) or its version cannot be read, or when a
-setup check prints a `problem:` line (config files, state directory, host
-plugins). `secondo_delegate` refuses sandboxed work on a Claude Code below
-the minimum:
+whether they are signed in, then checks the config files, the state directory
+and the host plugins. It runs only each CLI's `--version` and status command,
+never a model. The report starts like this:
 
 ```text
 claude: 2.1.353 (tested), signed in (claude.ai)
   path: /Users/you/.local/bin/claude
 codex: 0.177.4 (tested), signed in (ChatGPT)
   path: /Users/you/.local/bin/codex
+config:
+  user: /Users/you/.config/secondo/config.toml (none)
+  ...
 ```
+
+It exits 1 when:
+
+- no installed backend can run a job (none is installed, or every installed
+  one reports it is signed out);
+- `SECONDO_CLAUDE_BIN` or `SECONDO_CODEX_BIN` points at a missing file;
+- on macOS and Linux, Claude Code is older than 2.1.83 (the first release
+  that refuses to run Bash when its sandbox cannot start) or its version
+  cannot be read or compared; `secondo_delegate` refuses sandboxed work on
+  such a Claude Code;
+- a setup check prints a `problem:` line.
 
 ### Host plugins
 
@@ -77,9 +96,10 @@ claude plugin marketplace add joshrotenberg/secondo
 claude plugin install secondo@secondo
 ```
 
-Or in a session: `/plugin install secondo --marketplace joshrotenberg/secondo`.
-Slash commands: `/secondo:review`, `/secondo:challenge`, `/secondo:ask`,
-`/secondo:delegate`, `/secondo:jobs`, `/secondo:setup`, `/secondo:feedback`.
+Or in a session: `/plugin marketplace add joshrotenberg/secondo`, then
+`/plugin install secondo@secondo`. Slash commands: `/secondo:review`,
+`/secondo:challenge`, `/secondo:ask`, `/secondo:delegate`, `/secondo:jobs`,
+`/secondo:setup`, `/secondo:feedback`.
 
 Codex:
 
@@ -100,30 +120,9 @@ and its marketplace, and `secondo doctor` shows what is installed. Any other
 MCP client: `secondo plugin install --host other` prints the server entry to
 add.
 
-### Environment
+### Without a plugin
 
-secondo finds `claude` and `codex` on `PATH`. These environment variables
-change its defaults:
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `SECONDO_CLAUDE_BIN`, `SECONDO_CODEX_BIN` | found on `PATH` | Path of the backend executable |
-| `SECONDO_STATE_DIR` | per platform, below | Job database and job logs (absolute path) |
-| `SECONDO_MAX_JOBS` | 4, or `max_jobs` in config | Running jobs allowed across every session |
-| `SECONDO_IDLE_TIMEOUT_SECONDS` | 300, or `idle_timeout_seconds` in config | A job that prints nothing for this long is stopped |
-| `SECONDO_CONFIG` | per platform, see Configuration | User config file |
-
-State lives in `$XDG_STATE_HOME/secondo` on Linux,
-`~/Library/Application Support/secondo` on macOS and `%LOCALAPPDATA%\secondo`
-on Windows.
-
-A secondo server started inside a secondo job does not start jobs or change
-config (`secondo_config` still reads). It knows
-from `SECONDO_DEPTH`, which secondo sets for every backend it runs, and, for a
-backend CLI that drops that variable, from its process tree: an ancestor that
-is the backend of a running job.
-
-## Quick start
+The server alone, with no hooks or slash commands:
 
 Claude Code:
 
@@ -143,10 +142,47 @@ default_tools_approval_mode = "approve"
 tool_timeout_sec = 660
 ```
 
-Then ask your agent for a second opinion, for example "ask Codex whether this
+### Environment
+
+secondo finds `claude` and `codex` on `PATH`. These environment variables
+change its defaults:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SECONDO_CLAUDE_BIN`, `SECONDO_CODEX_BIN` | found on `PATH` | Path of the backend executable |
+| `SECONDO_STATE_DIR` | per platform, below | Job database and job logs (absolute path) |
+| `SECONDO_MAX_JOBS` | 4, or `max_jobs` in config | Running jobs allowed across every secondo server that shares this state directory |
+| `SECONDO_IDLE_TIMEOUT_SECONDS` | 300, or `idle_timeout_seconds` in config | A job that prints nothing for this long is stopped |
+| `SECONDO_CONFIG` | per platform, see Configuration | User config file |
+
+State lives in `$XDG_STATE_HOME/secondo` (else `~/.local/state/secondo`) on
+Linux, `~/Library/Application Support/secondo` on macOS and
+`%LOCALAPPDATA%\secondo` on Windows.
+
+A secondo server started inside a secondo job does not start jobs or change
+config (`secondo_config` still reads). It knows
+from `SECONDO_DEPTH`, which secondo sets for every backend it runs, and, for a
+backend CLI that drops that variable, from its process tree: an ancestor that
+is the backend of a running job.
+
+## Usage
+
+Ask your agent for a second opinion, for example "ask Codex whether this
 retry loop can spin forever". It calls `secondo_ask`. "Ask Codex to review my
 uncommitted changes" calls `secondo_review`, and "have Claude poke holes in
 this plan" calls `secondo_challenge`.
+
+| Tool | Does |
+|---|---|
+| `secondo_backends` | Lists installed backends, versions and sign-in state, and the `secondo doctor` setup report (config files, state directory, host plugins). Free. |
+| `secondo_config` | Shows the config files, each setting with the file it comes from, and problems. With `set`, changes one setting, keeping the file's comments and refusing a change that would make it invalid. Free. |
+| `secondo_ask` | Read-only question or second opinion. |
+| `secondo_review` | Reviews the working tree, staged changes, a branch or a commit. Returns findings and coverage. |
+| `secondo_challenge` | Argues against a plan, a decision, files or a diff. Returns a verdict, findings and the assumptions tested. |
+| `secondo_delegate` | Experimental. Does a task in a temporary worktree and returns the change as a branch and a diff, never applied to your tree. See [Delegate](#delegate). |
+| `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free. |
+
+### Choosing a backend
 
 Without a `backend` argument, secondo picks the provider that is not the host:
 Codex from Claude Code, Claude Code from Codex. If that one is not installed,
@@ -156,11 +192,17 @@ Code reviewing Claude Code's work gets an independent view, because the
 backend is a new process with none of the session's context. To choose it,
 pass `backend`, or set `default_backend` in the config (or `backend` under a
 verb table such as `[review]` for that tool only), for example with
-`secondo_config`. A call holds for up to
-`wait_seconds` (default 120). If the job is still running then, the result
-names it, and `secondo_job_result` collects it later. Every job runs in its
-own process group (a Job Object on Windows), and cancel, timeout, an inactivity
-watchdog and server exit kill the whole tree.
+`secondo_config`.
+
+### Jobs
+
+A call holds for up to `wait_seconds` (default 120, at most 600). If the job
+is still running then, the result names it, and `secondo_job_result`
+collects it later. Every job runs in its own process group (a Job Object on
+Windows), and cancel, timeout, an inactivity watchdog and server exit kill
+the whole tree.
+
+### Reviews
 
 A review reads a snapshot, not the live tree. Secondo records the changes as a
 commit built from a copy of the index (untracked files included, your index and
@@ -173,29 +215,28 @@ findings schema: `verdict`, `summary`, and findings with `severity`
 (`critical`, `high`, `medium`, `low`), `confidence`, `file`, lines, `body` and
 `recommendation`, each with an `id` and a `fingerprint` that secondo adds.
 
-With the Codex backend, `native: true` runs Codex's built-in reviewer
-(`codex exec review`) on the same snapshot and maps its findings into the same
-schema. Codex's reviewer reports no confidence or recommendation field, and it
-takes no `focus` instructions together with a commit or base.
+`native: true` runs Codex's built-in reviewer (`codex exec review`) on the
+same snapshot and maps its findings into the same schema. It always runs on
+Codex: when the configured or default backend is Claude Code, the review moves
+to Codex and the result warns; an explicit `backend: "claude"` with
+`native: true` is refused. `native = true` in config applies only to reviews
+whose named, configured or default backend is Codex, and in 0.1.0 it needs
+Codex installed: without it the review fails with `backend_missing`
+([#268](https://github.com/joshrotenberg/secondo/issues/268)). Codex's reviewer reports no confidence or
+recommendation field, and it takes no instructions together with a commit or
+base, so `focus`, `context`, `context_paths` and `from_job` are dropped with a
+warning.
+
+### Context and sessions
 
 Every paid tool takes `context` (text), `context_paths` (files packed into
 the prompt, each cut at 256 KiB and 1 MiB in all) and `from_job` (a finished
 job whose result is added to the prompt, for example a review to discuss).
 `continue_from` resumes a backend session instead of starting fresh: give a
 secondo job ID, or a Claude Code session ID or Codex thread ID with
-`backend`. Ask and challenges of text or files keep their sessions; reviews do
-not, so they cannot be continued. An unknown session is `session_not_found`;
-secondo never silently starts over.
-
-| Tool | Does |
-|---|---|
-| `secondo_backends` | Lists installed backends, versions and sign-in state, and the `secondo doctor` setup report (config files, state directory, host plugins). Free. |
-| `secondo_config` | Shows the config files, each setting with the file it comes from, and problems. With `set`, changes one setting, keeping the file's comments and refusing a change that would make it invalid. Free. |
-| `secondo_ask` | Read-only question or second opinion. |
-| `secondo_review` | Reviews the working tree, staged changes, a branch or a commit. Returns findings and coverage. |
-| `secondo_challenge` | Argues against a plan, a decision, files or a diff. Returns a verdict, findings and the assumptions tested. |
-| `secondo_delegate` | Does a task in a temporary worktree and returns the change as a branch and a diff, never applied to your tree. |
-| `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free. |
+`backend`. Asks, and challenges of text or files, keep their sessions;
+reviews do not, so they cannot be continued. An unknown session is
+`session_not_found`; secondo never silently starts over.
 
 ### Resources and prompts
 
@@ -208,33 +249,49 @@ For clients that read MCP resources, each job's files are available by URI:
 | `secondo://jobs/{id}/diff` | The diff a review (or a challenge of git changes) read, or the change a delegate job made |
 | `secondo://jobs/{id}/commands` | The shell commands a delegate job's backend ran, as JSON |
 
-### Delegate
+Resources are read on demand; secondo does not offer resource subscriptions.
 
-`secondo_delegate` takes a `task` and runs the other agent in a temporary git
-worktree under the state directory. The worktree starts at `HEAD` plus your
-uncommitted changes and untracked files (`include_uncommitted`, on by
-default), or at `base`. Your working tree, index and branch are not touched.
+For hosts without the plugin's slash commands, the server also offers one MCP
+prompt per verb. Each returns an instruction to call the matching tool:
+
+| Prompt | Arguments |
+|---|---|
+| `secondo_ask` | `question` (required) |
+| `secondo_review` | `target` (`working_tree`, `staged`, `branch` or `commit`), `base` (needed for `branch`), `commit`, `focus` |
+| `secondo_challenge` | `subject` (required, text), `focus` |
+| `secondo_delegate` | `task` (required), `from_job` |
+
+## Delegate
+
+`secondo_delegate` is experimental in 0.1. It takes a `task` and runs the
+other agent in a temporary git worktree under the state directory. The
+worktree starts at `HEAD` plus your uncommitted changes and untracked files
+(`include_uncommitted`, on by default), or at `base`. Your working tree, index
+and branch are not touched.
 
 Writes are limited to the worktree. When `workspace` is a subdirectory of
 the repository, the agent runs in the worktree's copy of it and may still
-write anywhere in the worktree. Codex runs with `workspace-write`, with
-`/tmp` and `$TMPDIR` taken out of its writable roots; the job gets its own
-`TMPDIR` in the job directory, removed when the job ends. The job's
-writable roots are set to the worktree and that directory, so
-`writable_roots` from your own Codex config do not apply to it.
-Claude Code runs with `acceptEdits` and file edits allowed only under the
-worktree (`Edit(./**)`), and Bash runs inside Claude Code's
-sandbox (with `failIfUnavailable`, so on Linux without bubblewrap or
-socat the job fails and names them) with unsandboxed commands off and no
-write access to your repository's `.git` at all. So the agent cannot stage
-or commit in the worktree; secondo commits its changes to the job branch.
-Claude Code's sandbox also lets Bash write in its own temporary directory,
-`/tmp/claude-<uid>` (it sets `TMPDIR` there), which other Claude Code
-sessions on the machine share; secondo cannot narrow that;
-on Windows, where that sandbox does
-not exist, Bash is not allowed and the result says so. `sandbox: "inherit"`
-leaves it to the CLI's own config, and `sandbox: "full"` needs
-`allow_full_access = true` in the user config.
+write anywhere in the worktree.
+
+- **Codex** runs with `workspace-write`, with `/tmp` and `$TMPDIR` taken out
+  of its writable roots; the job gets its own `TMPDIR` in the job directory,
+  removed when the job ends. The job's writable roots are set to the worktree
+  and that directory, so `writable_roots` from your own Codex config do not
+  apply to it.
+- **Claude Code** runs with `acceptEdits` and file edits allowed only under
+  the worktree (`Edit(./**)`). Bash runs inside Claude Code's sandbox with
+  `failIfUnavailable` (so on Linux without bubblewrap or socat the job fails
+  and names them), with unsandboxed commands off and no write access to your
+  repository's `.git` at all. Claude Code's sandbox also lets Bash write in
+  its own temporary directory, `/tmp/claude-<uid>` (it sets `TMPDIR` there),
+  which other Claude Code sessions on the machine share; secondo cannot
+  narrow that. On Windows, where that sandbox does not exist, Bash is not
+  allowed and the result says so.
+
+Neither agent can stage or commit in the worktree; secondo commits the
+changes to the job branch. `sandbox: "inherit"` leaves sandboxing to the
+CLI's own config, and `sandbox: "full"` needs `allow_full_access = true` in
+the user config.
 
 The worktree has your tracked files (and, by default, your uncommitted and
 untracked ones), but not ignored ones. List those the task needs in
@@ -272,8 +329,12 @@ resumes that job's backend session in a fresh worktree at the same path
 result. The new work goes on a new branch on top of the earlier one; the
 result names `continued_from`, and its `take` brings in the whole chain.
 The backend and workspace come from the earlier job, and `base` and
-`include_uncommitted` do not apply. Delegate jobs keep their backend
-session for this, so they show up in the CLI's own session list.
+`include_uncommitted` do not apply. A chain is linear: a job can be
+continued once, so continue the latest job in the chain, one at a time. A
+second `continue_from` on the same job is refused and names the job to
+continue instead, and one started while another is still running is
+refused until that one ends. Delegate jobs keep their backend session for
+this, so they show up in the CLI's own session list.
 
 A chain is linear: each job can be continued once. A second continuation
 while the first is still running is refused; once the first finishes,
@@ -301,19 +362,8 @@ When a server starts, it removes worktree directories that jobs left behind
 (a killed server, say) an hour after the job ended, and deletes the `secondo/<job-id>` branches of
 delegate jobs that finished more than `[delegate] branch_ttl_days` ago
 (default 7, user config only, 0 keeps them). A branch that moved past the
-commit secondo made, or that is checked out, rebased or bisected, is kept. A user config that fails to load deletes no branches.
-
-Resources are read on demand; secondo does not offer resource subscriptions.
-
-For hosts without the plugin's slash commands, the server also offers one MCP
-prompt per verb. Each returns an instruction to call the matching tool:
-
-| Prompt | Arguments |
-|---|---|
-| `secondo_ask` | `question` (required) |
-| `secondo_review` | `target` (`working_tree`, `staged`, `branch` or `commit`), `base` (needed for `branch`), `commit`, `focus` |
-| `secondo_challenge` | `subject` (required, text), `focus` |
-| `secondo_delegate` | `task` (required), `from_job` |
+commit secondo made, or that is checked out, rebased or bisected, is kept. A
+user config that fails to load deletes no branches.
 
 ## Hooks
 
@@ -383,7 +433,7 @@ model = "opus"
 model = "gpt-5.6-sol"
 effort = "high"
 
-[review]                    # per verb: ask, review, challenge
+[review]                    # per verb: ask, review, challenge, delegate
 native = true               # Codex's built-in reviewer
 max_findings = 20
 [review.codex]              # overrides [codex] for reviews
@@ -422,7 +472,9 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test
 ```
 
-[AGENTS.md](AGENTS.md) has the layout, invariants and workflow.
+CI also runs `cargo doc`, an MSRV check on Rust 1.90 and `cargo package`.
+[AGENTS.md](AGENTS.md) has the layout, invariants and workflow;
+[CONTRIBUTING.md](CONTRIBUTING.md) covers issue titles and labels.
 
 ## Prior art
 
