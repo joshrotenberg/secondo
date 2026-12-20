@@ -14,5 +14,6 @@ Arguments: $ARGUMENTS
 When the result comes back, check each finding against the code before you
 report it. Tell the user the verdict, the findings you confirmed, and the
 ones you rejected and why. End with one line giving the model
-(`job.resolved.model`) and the tokens (`usage.input_tokens` and
-`usage.output_tokens`).
+(`job.resolved.model`, or "the CLI's default model" when it is absent) and
+the tokens (`usage.input_tokens` and `usage.output_tokens`, or "not
+reported" when both are zero).
