@@ -31,5 +31,6 @@ tower-mcp.workspace = true
 which.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
 tower-mcp = { workspace = true, features = ["testing"] }
 tempfile = "3"

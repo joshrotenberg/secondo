@@ -681,7 +681,13 @@ pub async fn run() -> Result<(), tower_mcp::BoxError> {
             .ok()
             .and_then(|c| c.branch_ttl());
         let sup = Arc::clone(sup);
-        tokio::task::spawn_blocking(move || sup.cleanup(ttl));
+        tokio::task::spawn_blocking(move || {
+            sup.cleanup_collecting(
+                ttl,
+                secondo_core::supervisor::FINISHED_WORKTREE_GRACE,
+                &crate::delegate::collect_orphan,
+            )
+        });
     }
     let mut transport = StdioTransport::new(router(Arc::clone(&app)));
     let transport = transport.run();

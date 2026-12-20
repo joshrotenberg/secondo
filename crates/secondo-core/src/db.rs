@@ -738,6 +738,35 @@ impl Db {
 
     /// Record that a job's branch was pruned, or did not need to be, and
     /// store `envelope` in place of its result when given.
+    /// A job's backend PID and its recorded start time.
+    pub fn pid_identity(&self, id: &str) -> DbResult<Option<(u32, Option<String>)>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT pid, pid_started FROM jobs WHERE id = ?1 AND pid IS NOT NULL",
+                params![id],
+                |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()
+            .map_err(err)
+        })
+    }
+
+    /// Replace a finished job's stored envelope, keeping its state: work
+    /// collected after the job ended. `finished_at` becomes `now`, so the
+    /// branch it made gets the full branch TTL.
+    pub fn replace_envelope(&self, id: &str, envelope: &Envelope, now: i64) -> DbResult<()> {
+        let env_json = serde_json::to_string(envelope).map_err(|e| e.to_string())?;
+        self.with(|c| {
+            // A branch collected late is pruned like any other.
+            c.execute(
+                "UPDATE jobs SET envelope = ?2, branch_pruned = 0, finished_at = ?3 WHERE id = ?1",
+                params![id, env_json, now],
+            )
+            .map(|_| ())
+            .map_err(err)
+        })
+    }
+
     pub fn mark_branch_pruned(&self, id: &str, envelope: Option<&Envelope>) -> DbResult<()> {
         let envelope = envelope
             .map(serde_json::to_string)

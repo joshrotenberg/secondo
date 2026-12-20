@@ -1509,6 +1509,155 @@ async fn a_killed_servers_jobs_are_stopped_by_the_next_server() {
     second.close().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_killed_servers_delegate_work_is_collected_before_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let slow = "#version codex-cli 0.177.4\n#write made.txt=partial work\n#sleep 60000\n";
+    let mut first = Server::start(dir.path(), &claude_script(), slow, &[]).await;
+    let (envelope, _, _) = first
+        .call(
+            "secondo_delegate",
+            json!({"task": "t", "workspace": work, "wait_seconds": 0}),
+        )
+        .await;
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    let worktree = dir.path().join("state/worktrees").join(&id);
+    for _ in 0..100 {
+        if worktree.join("made.txt").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(worktree.join("made.txt").exists());
+    signal(first.child.id().unwrap(), "-KILL");
+    first.child.wait().await.unwrap();
+
+    // The next server fails the job; an hour later, cleanup collects its
+    // worktree into a branch before removing it.
+    let other = dir.path().join("second");
+    std::fs::create_dir_all(&other).unwrap();
+    let state = dir.path().join("state");
+    let env = [("SECONDO_STATE_DIR", state.to_str().unwrap())];
+    let second = Server::start(&other, &claude_script(), &codex_script(), &env).await;
+    second.close().await;
+    let db = secondo_core::db::Db::open(&state.join("state.db")).unwrap();
+    assert_eq!(db.get(&id).unwrap().unwrap().info.state.as_str(), "failed");
+    assert!(worktree.exists(), "removed before the grace period");
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET finished_at = finished_at - 7200000 WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    let mut third = Server::start(&other, &claude_script(), &codex_script(), &env).await;
+    for _ in 0..100 {
+        if !worktree.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!worktree.exists(), "cleanup left the worktree");
+    let branch = format!("secondo/{id}");
+    assert_eq!(
+        git(&work, &["show", &format!("{branch}:made.txt")]),
+        "partial work\n"
+    );
+    let (envelope, _, _) = third
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert_eq!(envelope["job"]["state"], "failed", "{envelope}");
+    assert_eq!(envelope["result"]["branch"], branch, "{envelope}");
+    assert!(
+        envelope["warnings"]
+            .to_string()
+            .contains("what the run left in the worktree was collected later"),
+        "{envelope}"
+    );
+    third.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn continuing_again_collects_an_orphaned_continuation_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let quick = format!("#version codex-cli 0.177.4\n#write one.txt=first\n{CODEX_FIXTURE}");
+    let mut first = Server::start(dir.path(), &claude_script(), &quick, &[]).await;
+    let (envelope, is_error, _) = first
+        .call("secondo_delegate", json!({"task": "t", "workspace": work}))
+        .await;
+    assert!(!is_error, "{envelope}");
+    let root = envelope["job"]["id"].as_str().unwrap().to_string();
+    std::fs::write(
+        dir.path().join("secondo-fake-codex.script"),
+        "#version codex-cli 0.177.4\n#write two.txt=orphaned work\n#sleep 60000\n",
+    )
+    .unwrap();
+    let (envelope, _, _) = first
+        .call(
+            "secondo_delegate",
+            json!({"task": "more", "continue_from": root, "wait_seconds": 0}),
+        )
+        .await;
+    let orphan = envelope["job"]["id"].as_str().unwrap().to_string();
+    let worktree = dir.path().join("state/worktrees").join(&root);
+    for _ in 0..100 {
+        if worktree.join("two.txt").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(worktree.join("two.txt").exists());
+    signal(first.child.id().unwrap(), "-KILL");
+    first.child.wait().await.unwrap();
+
+    // A claimant that goes away before it is recorded does not hide the
+    // job that worked there before it.
+    let state = dir.path().join("state");
+    {
+        let sup =
+            secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state.clone()))
+                .unwrap();
+        sup.claim_worktree(&worktree, "j-crashed").unwrap();
+        assert_eq!(
+            sup.worktree_owner(&worktree).as_deref(),
+            Some(orphan.as_str())
+        );
+        std::fs::write(worktree.with_file_name(format!("{root}.claim")), &orphan).unwrap();
+    }
+
+    // Retrying from the first job takes the worktree back; the orphaned
+    // continuation's work goes to its own branch first.
+    let other = dir.path().join("second");
+    std::fs::create_dir_all(&other).unwrap();
+    let state = dir.path().join("state");
+    let env = [("SECONDO_STATE_DIR", state.to_str().unwrap())];
+    let mut second = Server::start(&other, &claude_script(), &quick, &env).await;
+    let (envelope, is_error, _) = second
+        .call(
+            "secondo_delegate",
+            json!({"task": "retry", "continue_from": root}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(
+        git(&work, &["show", &format!("secondo/{orphan}:two.txt")]),
+        "orphaned work\n"
+    );
+    let (envelope, _, _) = second
+        .call("secondo_job_result", json!({"job_id": orphan}))
+        .await;
+    assert_eq!(
+        envelope["result"]["branch"],
+        format!("secondo/{orphan}"),
+        "{envelope}"
+    );
+    second.close().await;
+}
+
 #[tokio::test]
 async fn findings_citing_lines_past_the_file_lose_their_lines() {
     let dir = tempfile::tempdir().unwrap();
