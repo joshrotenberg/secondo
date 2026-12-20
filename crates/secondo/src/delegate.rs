@@ -697,6 +697,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
             &job_id,
             &diff_path,
             envelope,
+            false,
         );
     }) as secondo_core::AfterRun;
     let (root, wt) = (start.repo_root.clone(), start.worktree.clone());
@@ -853,22 +854,10 @@ pub(crate) fn collect_orphan(
     }
     let branch = format!("secondo/{id}");
     // Its server made the branch, then went away before storing the
-    // result: keep the branch as it is, which may have moved since.
-    if git::resolve_commit(&plan.start.repo_root, &format!("refs/heads/{branch}")).is_some() {
-        let mut envelope = envelope;
-        envelope.warnings.push(format!(
-            "the server that ran this job exited after making {branch} but before recording it; \
-             the branch was kept as it is"
-        ));
-        let result = envelope.result.get_or_insert_with(|| json!({}));
-        if !result.is_object() {
-            *result = json!({ "answer": result.clone() });
-        }
-        if let Some(obj) = result.as_object_mut() {
-            obj.insert("branch".to_string(), json!(branch));
-        }
-        return Collected::Stored(envelope);
-    }
+    // result: the patch and result are made from the branch as it is,
+    // which may have moved since (#318).
+    let branch_made =
+        git::resolve_commit(&plan.start.repo_root, &format!("refs/heads/{branch}")).is_some();
     let mut collected = envelope.clone();
     if let Err(why) = collect(
         &plan.start,
@@ -878,14 +867,22 @@ pub(crate) fn collect_orphan(
         id,
         &job_dir.join("diff.patch"),
         &mut collected,
+        branch_made,
     ) {
         return failed(envelope, why);
     }
-    collected.warnings.push(
+    collected.warnings.push(if branch_made {
+        format!(
+            "the server that ran this job exited after making {branch} but before recording it; \
+             the result was made from the branch as it is, without the collection's own \
+             warnings (left-out files, squashed history), and the branch is not pruned \
+             after branch_ttl_days"
+        )
+    } else {
         "the server that ran this job exited before it finished; what the run left in the \
          worktree was collected later"
-            .to_string(),
-    );
+            .to_string()
+    });
     Collected::Stored(collected)
 }
 
@@ -940,6 +937,7 @@ fn record_commands(backend: BackendKind, job_dir: &Path, job_id: &str, envelope:
 /// The start of the warning [`collect`] adds when it fails.
 const COLLECT_FAILED: &str = "could not collect the changes";
 
+#[allow(clippy::too_many_arguments)]
 fn collect(
     start: &DelegateStart,
     origin: Option<&Origin>,
@@ -948,9 +946,16 @@ fn collect(
     job_id: &str,
     diff_path: &Path,
     envelope: &mut Envelope,
+    branch_made: bool,
 ) -> Result<(), String> {
     let message = format!("secondo delegate {job_id}");
-    let fields = match git::collect_delegate(start, branch, &message, diff_path) {
+    // A branch made before its server went away is taken as it is.
+    let changes = if branch_made {
+        git::branch_changes(start, branch, diff_path)
+    } else {
+        git::collect_delegate(start, branch, &message, diff_path)
+    };
+    let fields = match changes {
         Ok(changes) => {
             if !changes.removed_git_entries.is_empty() {
                 envelope.warnings.push(format!(
@@ -1024,10 +1029,32 @@ fn collect(
                 },
                 None => start.clone(),
             };
-            let take = changes.branch.as_ref().map(|b| take_steps(&take_from, b));
+            // A recovered branch may have moved, even to another history:
+            // only the tree diff from where the chain started, if there is
+            // one, and no `commit`, so TTL pruning never deletes a branch
+            // it cannot prove secondo made as it is.
+            let take = if branch_made {
+                changes
+                    .branch
+                    .as_ref()
+                    .filter(|_| !changes.changed_files.is_empty())
+                    .map(|b| {
+                        vec![format!(
+                            "git diff --binary --no-relative {} {b} | {APPLY_FROM_ROOT}",
+                            take_from.base
+                        )]
+                    })
+            } else {
+                changes.branch.as_ref().map(|b| take_steps(&take_from, b))
+            };
+            let commit = if branch_made {
+                None
+            } else {
+                changes.head.clone()
+            };
             json!({
                 "branch": changes.branch,
-                "commit": changes.head,
+                "commit": commit,
                 "base": start.base,
                 // The git directory that holds the branch, for cleanup: the
                 // workspace can be a linked worktree that is removed later.

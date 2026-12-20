@@ -1685,6 +1685,95 @@ async fn a_killed_servers_delegate_work_is_collected_before_cleanup() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_branch_made_before_the_server_died_gets_its_patch_and_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let slow = "#version codex-cli 0.177.4\n#write made.txt=partial work\n#sleep 60000\n";
+    let mut first = Server::start(dir.path(), &claude_script(), slow, &[]).await;
+    let (envelope, _, _) = first
+        .call(
+            "secondo_delegate",
+            json!({"task": "t", "workspace": work, "wait_seconds": 0}),
+        )
+        .await;
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    let worktree = dir.path().join("state/worktrees").join(&id);
+    for _ in 0..100 {
+        if worktree.join("made.txt").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(worktree.join("made.txt").exists());
+    signal(first.child.id().unwrap(), "-KILL");
+    first.child.wait().await.unwrap();
+    // As if the server made the branch, then died before writing the
+    // patch and result (#318).
+    let branch = format!("secondo/{id}");
+    git(&worktree, &["add", "-A"]);
+    git(&worktree, &["commit", "-q", "-m", "collected"]);
+    git(&worktree, &["branch", &branch, "HEAD"]);
+
+    // The next server fails the job; an hour later, cleanup collects its
+    // worktree into a branch before removing it.
+    let other = dir.path().join("second");
+    std::fs::create_dir_all(&other).unwrap();
+    let state = dir.path().join("state");
+    let env = [("SECONDO_STATE_DIR", state.to_str().unwrap())];
+    let second = Server::start(&other, &claude_script(), &codex_script(), &env).await;
+    second.close().await;
+    let db = secondo_core::db::Db::open(&state.join("state.db")).unwrap();
+    assert_eq!(db.get(&id).unwrap().unwrap().info.state.as_str(), "failed");
+    assert!(worktree.exists(), "removed before the grace period");
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET finished_at = finished_at - 7200000 WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    let mut third = Server::start(&other, &claude_script(), &codex_script(), &env).await;
+    for _ in 0..100 {
+        if !worktree.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!worktree.exists(), "cleanup left the worktree");
+    assert_eq!(
+        git(&work, &["show", &format!("{branch}:made.txt")]),
+        "partial work\n"
+    );
+    let (envelope, _, _) = third
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert_eq!(envelope["job"]["state"], "failed", "{envelope}");
+    assert_eq!(envelope["result"]["branch"], branch, "{envelope}");
+    assert!(
+        envelope["warnings"]
+            .to_string()
+            .contains("the result was made from the branch as it is"),
+        "{envelope}"
+    );
+    assert_eq!(
+        envelope["result"]["changed_files"],
+        json!(["made.txt"]),
+        "{envelope}"
+    );
+    // Only the tree diff, and no `commit`: the branch may have moved.
+    let take = envelope["result"]["take"].as_array().unwrap();
+    assert!(
+        take.len() == 1 && take[0].as_str().unwrap().starts_with("git diff --binary"),
+        "{envelope}"
+    );
+    assert!(envelope["result"]["commit"].is_null(), "{envelope}");
+    let patch = std::fs::read_to_string(state.join("jobs").join(&id).join("diff.patch")).unwrap();
+    assert!(patch.contains("+partial work"), "{patch}");
+    third.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn continuing_again_collects_an_orphaned_continuation_first() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());

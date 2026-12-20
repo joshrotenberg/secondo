@@ -1672,6 +1672,48 @@ pub fn collect_delegate(
     })
 }
 
+/// The changes on a branch collection made before, for a server that
+/// went away after making `branch` but before writing its patch or result:
+/// the changed files, stat and patch from `start.base` to the branch tip.
+pub fn branch_changes(
+    start: &DelegateStart,
+    branch: &str,
+    diff_path: &Path,
+) -> Result<DelegateChanges, ErrorInfo> {
+    let root = &start.repo_root;
+    let head = resolve_commit(root, &format!("refs/heads/{branch}"))
+        .ok_or_else(|| internal(format!("{branch} does not name a commit")))?;
+    let names = git(
+        root,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            &start.base,
+            &head,
+        ],
+        &[],
+    )
+    .map_err(|e| internal(format!("git diff failed: {e}")))?;
+    let changed_files: Vec<String> = names
+        .split('\0')
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect();
+    let stat = git_line(root, &["diff", "--shortstat", &start.base, &head], &[])
+        .map_err(|e| internal(format!("git diff --shortstat failed: {e}")))?;
+    let diff_bytes = write_diff(root, &start.base, &head, diff_path, true)?;
+    Ok(DelegateChanges {
+        branch: Some(branch.to_string()),
+        head: Some(head),
+        changed_files,
+        stat,
+        diff_bytes,
+        ..DelegateChanges::default()
+    })
+}
+
 /// Limits on one job's `worktree_copy`.
 const COPY_MAX_FILES: usize = 200_000;
 const COPY_MAX_TIME: std::time::Duration = std::time::Duration::from_secs(120);
