@@ -50,21 +50,26 @@ config with `[hooks] session = false` or `inbox = false`.
   The user can still ask at any time.
   - **The end of a turn.** The stop gate is on, as `stop_review = true` is.
     `[hooks] stop_review`, when set, wins.
-  - **A commit.** A `Bash` tool call that runs `git commit` adds a request to
-    review that commit (`target commit`) to the agent's context. The turn is
-    not blocked.
-  - **A new pull request.** A `Bash` tool call that runs `gh pr create` asks
-    for a review of the branch against the pull request's base.
+  - **A commit.** A `Bash` tool call that runs `git commit` and leaves a
+    HEAD committed in the last two minutes adds a request to review that
+    commit (`target commit`) to the agent's context. The turn is not
+    blocked. `git -C <dir> commit` (another checkout) is not counted.
+  - **A new pull request.** A `Bash` tool call that runs `gh pr create` and
+    prints the pull request's URL asks for a review of the branch against
+    `origin/<base>` (from `--base`, else `origin/HEAD`). `--web`, `--head`
+    and `--repo` are not counted, since the branch may not be this one.
 
 Each automatic request needs at least `[review] auto_min_lines` changed lines
 (default 20). For the stop gate that counts the uncommitted changes against
 HEAD, with untracked files in full. For a commit it counts the commit. For a
-pull request it counts the branch since its merge base with `origin/HEAD`.
+pull request it counts the branch since its merge base with that base.
 
-The commit and pull request requests share the stop gate's limits:
+Commits and pull requests each keep their own record, apart from the stop
+gate's, so a commit review does not hold back the pull request's. Each has
+the stop gate's limits:
 - at most one request per `stop_review_interval_seconds`;
 - none while a review for that host is running;
-- one request per commit.
+- one request per commit (or per head and base for a pull request).
 
 The commit and pull request triggers read Claude Code's `PostToolUse` event
 only. Codex support waits on a check that its TUI shows a hook's
@@ -77,7 +82,8 @@ Hooks also print a line for the user, through the host's `systemMessage`:
 - when a hook asks for a review:
   `secondo: asking for a review of 34 changed lines`;
 - when a review or challenge finishes, whether announced by the inbox or
-  returned by a tool call:
+  returned by a tool call (`secondo_review`, `secondo_challenge` or
+  `secondo_job_result`):
   `secondo: j-7k2q review on codex (cross) completed: 2 findings`.
 
 So the user knows secondo is in the loop even when `report = "silent"`.

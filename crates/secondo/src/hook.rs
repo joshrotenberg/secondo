@@ -185,6 +185,13 @@ fn handle(host: Host) -> Option<String> {
                 && event.hook_event_name == "PostToolUse"
                 && let Some(what) =
                     secondo_hooks::shipped(event.tool_name.as_deref(), event.tool_input.as_ref())
+                // A pull request needs its URL in the output; a commit, a
+                // HEAD made in the last two minutes (checked below).
+                && (what == secondo_hooks::Shipped::Commit
+                    || event
+                        .tool_response
+                        .as_ref()
+                        .is_some_and(|r| r.to_string().contains("/pull/")))
                 && let Some(id) = &event.session_id
             {
                 let reviewing = host_process.is_some_and(|pid| {
@@ -193,18 +200,27 @@ fn handle(host: Host) -> Option<String> {
                         .iter()
                         .any(|r| r.info.kind == "review")
                 });
-                if !reviewing && let Some((head, changed)) = shipped_change(&cwd, what) {
+                if !reviewing && let Some((head, changed)) = shipped_change(&cwd, &what, now) {
                     let interval_ms =
                         i64::try_from(config.stop_review_interval_seconds().saturating_mul(1000))
                             .unwrap_or(i64::MAX);
+                    // Commits and pull requests each keep their own record,
+                    // apart from the stop gate's: a commit review does not
+                    // hold back the review of the pull request it opens.
+                    let (slot, key) = match &what {
+                        secondo_hooks::Shipped::Commit => ("commit", format!("commit:{head}")),
+                        secondo_hooks::Shipped::PullRequest { base } => {
+                            ("pr", format!("pr:{head}:{}", base.as_deref().unwrap_or("")))
+                        }
+                    };
                     if changed >= config.auto_min_lines()
                         && db
                             .take_stop_gate(
                                 host.as_str(),
-                                id,
+                                &format!("{id}#{slot}"),
                                 now,
                                 interval_ms,
-                                &format!("head:{head}"),
+                                &key,
                             )
                             .unwrap_or(false)
                     {
@@ -218,9 +234,13 @@ fn handle(host: Host) -> Option<String> {
                                     "secondo: asking for a review of the commit ({changed} lines)"
                                 ),
                             ),
-                            secondo_hooks::Shipped::PullRequest => (
+                            secondo_hooks::Shipped::PullRequest { base } => (
                                 format!(
-                                    "secondo: you opened a pull request. Call secondo_review (target branch, against the pull request's base) and wait for it, then fix the findings that hold up. {report}"
+                                    "secondo: you opened a pull request. Call secondo_review (target branch, base {}) and wait for it, then fix the findings that hold up. {report}",
+                                    base.as_deref()
+                                        .map_or("origin/HEAD".to_string(), |b| format!(
+                                            "origin/{b}"
+                                        ))
                                 ),
                                 format!(
                                     "secondo: asking for a review of the pull request ({changed} lines)"
@@ -237,10 +257,13 @@ fn handle(host: Host) -> Option<String> {
             if inbox_on
                 && event.hook_event_name == "PostToolUse"
                 && event.tool_name.as_deref().is_some_and(|t| {
-                    t.ends_with("secondo_review") || t.ends_with("secondo_challenge")
+                    ["secondo_review", "secondo_challenge", "secondo_job_result"]
+                        .iter()
+                        .any(|n| t.ends_with(n))
                 })
                 && let Some(envelope) = event.tool_response.as_ref().and_then(envelope_in)
                 && let Some(info) = &envelope.job
+                && (info.kind == "review" || info.kind == "challenge")
                 && info.state != secondo_core::JobState::Running
             {
                 user.push(user_line(info, Some(&envelope)));
@@ -305,9 +328,14 @@ pub(crate) fn report_instruction(report: crate::config::Report) -> &'static str 
 }
 
 /// HEAD and the lines a commit or a branch changed. A commit counts its
-/// own diff; a pull request counts the branch since it left the remote's
-/// default branch, or the last commit when that is unknown.
-fn shipped_change(cwd: &std::path::Path, what: secondo_hooks::Shipped) -> Option<(String, u64)> {
+/// own diff, and only a HEAD committed in the last two minutes counts; a
+/// pull request counts the branch since its merge base with the named base
+/// on `origin`, else `origin/HEAD`. `None` when that cannot be told.
+fn shipped_change(
+    cwd: &std::path::Path,
+    what: &secondo_hooks::Shipped,
+    now_ms: i64,
+) -> Option<(String, u64)> {
     let git = |args: &[&str]| {
         let mut cmd = secondo_core::git::git_command(cwd);
         cmd.args(args)
@@ -320,9 +348,19 @@ fn shipped_change(cwd: &std::path::Path, what: secondo_hooks::Shipped) -> Option
     };
     let head = git(&["rev-parse", "HEAD"])?;
     let range = match what {
-        secondo_hooks::Shipped::Commit => None,
-        secondo_hooks::Shipped::PullRequest => {
-            git(&["merge-base", "HEAD", "origin/HEAD"]).map(|base| format!("{base}..HEAD"))
+        secondo_hooks::Shipped::Commit => {
+            let at: i64 = git(&["log", "-1", "--format=%ct", "HEAD"])?.parse().ok()?;
+            if now_ms / 1000 - at > 120 {
+                return None;
+            }
+            None
+        }
+        secondo_hooks::Shipped::PullRequest { base } => {
+            let base = base
+                .as_deref()
+                .map_or("origin/HEAD".to_string(), |b| format!("origin/{b}"));
+            let merge_base = git(&["merge-base", "HEAD", &base])?;
+            Some(format!("{merge_base}..HEAD"))
         }
     };
     let numstat = match range {

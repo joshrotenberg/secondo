@@ -226,22 +226,40 @@ pub const STOP_REVIEW_NOTE: &str = "secondo: the last turn left uncommitted chan
 reviewed. Consider calling secondo_review (target working_tree) before going on.";
 
 /// What a shell command shipped, for the commit and PR trigger.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Shipped {
     /// `git commit`.
     Commit,
-    /// `gh pr create`.
-    PullRequest,
+    /// `gh pr create`, with its `--base` when given.
+    PullRequest {
+        /// The base branch named on the command line.
+        base: Option<String>,
+    },
 }
 
-/// Whether a `Bash` tool call made a commit or opened a pull request.
-/// Only the command's words are read; a dry run or a `--help` is not.
+/// Whether a `Bash` tool call made a commit or opened a pull request,
+/// from the command's words. A dry run, `--help`, `gh pr create --web`, a
+/// `--head` or `--repo` elsewhere, and `git -C` (another checkout) are not
+/// counted; the caller still checks that a commit or a pull request was
+/// made.
 pub fn shipped(tool_name: Option<&str>, tool_input: Option<&Value>) -> Option<Shipped> {
     if tool_name != Some("Bash") {
         return None;
     }
     let command = tool_input?.get("command")?.as_str()?;
-    if command.contains("--dry-run") || command.contains("--help") {
+    if [
+        "--dry-run",
+        "--help",
+        "--web",
+        "--head",
+        "--repo",
+        " -H ",
+        " -R ",
+        " -w ",
+    ]
+    .iter()
+    .any(|w| command.contains(w))
+    {
         return None;
     }
     // Each simple command in a chain such as `git add -A && git commit -m x`.
@@ -254,7 +272,10 @@ pub fn shipped(tool_name: Option<&str>, tool_input: Option<&Value>) -> Option<Sh
         if at(0) == Some("git") {
             let mut i = 1;
             while let Some(w) = at(i) {
-                if w == "-C" || w == "-c" {
+                if w == "-C" {
+                    // Another checkout: its HEAD is not this one's.
+                    break;
+                } else if w == "-c" {
                     i += 2;
                 } else if w.starts_with('-') {
                     i += 1;
@@ -267,7 +288,13 @@ pub fn shipped(tool_name: Option<&str>, tool_input: Option<&Value>) -> Option<Sh
             }
         }
         if at(0) == Some("gh") && at(1) == Some("pr") && at(2) == Some("create") {
-            return Some(Shipped::PullRequest);
+            let base = words
+                .iter()
+                .position(|w| *w == "--base" || *w == "-B")
+                .and_then(|i| at(i + 1))
+                .or_else(|| words.iter().find_map(|w| w.strip_prefix("--base=")))
+                .map(|b| b.trim_matches(['"', '\'']).to_string());
+            return Some(Shipped::PullRequest { base });
         }
     }
     found
@@ -459,15 +486,23 @@ mod tests {
             bash("git add -A && git commit -qm x"),
             Some(Shipped::Commit)
         );
-        assert_eq!(bash("git -C ../repo commit -am x"), Some(Shipped::Commit));
+        assert_eq!(bash("git -C ../repo commit -am x"), None);
         assert_eq!(
             bash("git -c user.name=a commit -m x"),
             Some(Shipped::Commit)
         );
         assert_eq!(
             bash("git push && gh pr create --draft"),
-            Some(Shipped::PullRequest)
+            Some(Shipped::PullRequest { base: None })
         );
+        assert_eq!(
+            bash("gh pr create --base release -t x"),
+            Some(Shipped::PullRequest {
+                base: Some("release".into())
+            })
+        );
+        assert_eq!(bash("gh pr create --web"), None);
+        assert_eq!(bash("gh pr create --head other"), None);
         assert_eq!(bash("git commit --dry-run"), None);
         assert_eq!(bash("gh pr create --help"), None);
         assert_eq!(bash("git log --grep commit"), None);

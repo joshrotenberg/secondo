@@ -2492,6 +2492,30 @@ async fn trigger_auto_asks_for_reviews_past_the_size_threshold_and_tells_the_use
     let (out, _) = hook(dir.path(), "codex", &commit, &[]);
     assert!(out.is_empty(), "Claude Code only: {out}");
 
+    // A pull request is reviewed apart from the commit, against its base,
+    // only when the output shows it was made.
+    git(&work, &["update-ref", "refs/remotes/origin/main", "HEAD~1"]);
+    let pr = |out: &str| {
+        event(
+            "PostToolUse",
+            json!({"tool_name": "Bash", "tool_input": {"command": "gh pr create --base main -t x"},
+                "tool_response": {"stdout": out}}),
+        )
+    };
+    let (out, _) = hook(dir.path(), "claude", &pr("could not create"), &[]);
+    assert!(out.is_empty(), "no pull request made: {out}");
+    let (out, _) = hook(
+        dir.path(),
+        "claude",
+        &pr("https://github.com/o/r/pull/7\n"),
+        &[],
+    );
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    let context = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(context.contains("base origin/main"), "{v}");
+
     // Manual: no automatic review.
     std::fs::write(
         dir.path().join("config.toml"),
@@ -2524,6 +2548,11 @@ async fn a_finished_review_from_a_tool_call_is_shown_to_the_user() {
         v["systemMessage"], "secondo: j-1 review on codex (cross) completed: 1 finding",
         "{v}"
     );
+    // Collected later with secondo_job_result: shown the same way.
+    let mut later = event.clone();
+    later["tool_name"] = json!("mcp__secondo__secondo_job_result");
+    let (out, _) = hook(dir.path(), "claude", &later, &[]);
+    assert!(out.contains("j-1 review on codex"), "{out}");
     server.close().await;
 }
 
