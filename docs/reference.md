@@ -155,15 +155,13 @@ confirm from the code or its history, so the asking agent checks it.
 
 The reviewer reads the diff, then the changed files, and other files only to
 check a problem it found. It may run `git log`, `git show`, `git blame` and
-`git diff` in the snapshot, and nothing else: no tests or builds. On Codex
-the read-only sandbox keeps those commands from writing. On Claude Code
-(macOS and Linux) they are the only commands allowed, Bash runs in Claude
-Code's sandbox with writes to the snapshot denied, and `--output`,
-`--ext-diff` and `--textconv` are refused; elsewhere a Claude Code review
-has Read, Grep and Glob only. A `PreToolUse` hook in your Claude Code
-settings that rewrites commands (prefixing `git log` with a wrapper, say)
-makes them stop matching the allowed rules, so they are denied and the
-reviewer reads the files instead.
+`git diff`, and nothing else: no tests or builds. Claude Code has no shell
+in a review: secondo serves those four commands to it as MCP tools
+(`secondo git-reads`) and runs git itself, with external diff and text
+conversion helpers, the pager and fsmonitor off, and options that write a
+file or read outside the repository (`--output`, `--no-index`) refused.
+Codex runs git in its read-only sandbox and is told to run only those
+commands.
 
 `native: true` runs Codex's built-in reviewer (`codex exec review`) on the
 same snapshot and maps its findings into the same schema. It always runs on
@@ -172,8 +170,8 @@ to Codex and the result warns; an explicit `backend: "claude"` with
 `native: true` is refused. `native = true` in config applies only to reviews
 that would run on Codex anyway: the named or configured backend, or the
 default choice among the installed backends. Without Codex installed, the
-review runs on Claude Code without `native`. Codex's reviewer reports no confidence or
-recommendation field, and it takes no instructions together with a commit or
+review runs on Claude Code without `native`. Codex's reviewer reports no confidence,
+verification or recommendation field (`confidence` and `verified` are null), and it takes no instructions together with a commit or
 base, so `focus`, `context`, `context_paths` and `from_job` are dropped with a
 warning.
 

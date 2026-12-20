@@ -632,7 +632,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     let tmp_dir = std::fs::create_dir_all(&tmp_dir).ok().map(|()| tmp_dir);
     let run_dir = cwd.unwrap_or_else(|| start.worktree.clone());
     let job = ask_job(AskRequest {
-        git_reads: false,
+        git_reads: None,
         protect,
         write_root,
         tmp_dir,

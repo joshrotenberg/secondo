@@ -44,6 +44,7 @@ mod delegate;
 mod doctor;
 mod fake;
 mod feedback;
+mod git_reads;
 mod hook;
 mod hosts;
 mod plugin;
@@ -87,6 +88,13 @@ enum Cmd {
     Feedback,
     /// Print the version
     Version,
+    /// Serve git reads for a review over MCP (started by secondo itself)
+    #[command(hide = true)]
+    GitReads {
+        /// The repository to read
+        #[arg(long)]
+        root: std::path::PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -196,6 +204,13 @@ fn main() -> ExitCode {
 
 async fn real_main(command: Cmd) -> ExitCode {
     match command {
+        Cmd::GitReads { root } => match git_reads::run(root).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("secondo git-reads: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Cmd::Serve => match serve::run().await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {

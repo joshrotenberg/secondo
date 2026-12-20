@@ -305,7 +305,9 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
         resume,
     } = run;
     // A review reads a snapshot, so it may run git reads in it (issue 153).
-    let git_reads = kind == "review" && cleanup.is_some();
+    let git_reads = (kind == "review" && cleanup.is_some())
+        .then(|| std::env::current_exe().ok())
+        .flatten();
     let checked = app
         .config(&workspace)
         .and_then(|config| check_sandbox(&config, common.sandbox, cleanup.is_some()));

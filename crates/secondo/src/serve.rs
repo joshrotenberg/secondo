@@ -854,7 +854,7 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
     )?;
 
     let job = ask_job(AskRequest {
-        git_reads: false,
+        git_reads: None,
         protect: Vec::new(),
         write_root: None,
         tmp_dir: None,
