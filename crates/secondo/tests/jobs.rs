@@ -3423,7 +3423,7 @@ async fn delegate_copies_ignored_paths_into_the_worktree() {
     );
     let stdin = server.file("secondo-fake-codex.stdin").unwrap();
     assert!(
-        stdin.contains("These ignored paths were copied in from the workspace: .env."),
+        stdin.contains("These ignored paths, relative to the repository root, were copied in from the workspace: .env."),
         "{stdin}"
     );
 
@@ -3577,6 +3577,15 @@ async fn continuing_a_job_whose_commit_is_gone_says_so() {
     server.close().await;
 }
 
+/// `path` as a continuation prompt names it.
+fn resolved(path: &Path) -> std::path::PathBuf {
+    if cfg!(unix) {
+        std::fs::canonicalize(path).unwrap()
+    } else {
+        path.to_path_buf()
+    }
+}
+
 #[tokio::test]
 async fn delegate_continues_an_earlier_delegate_on_its_branch() {
     let dir = tempfile::tempdir().unwrap();
@@ -3682,7 +3691,8 @@ async fn delegate_continues_an_earlier_delegate_on_its_branch() {
     assert!(
         stdin.contains(&format!(
             "your working directory is {}",
-            dir.path()
+            // Resolved on Unix, as the backend reports it (#345).
+            resolved(dir.path())
                 .join("state")
                 .join("worktrees")
                 .join(&first_id)
