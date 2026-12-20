@@ -2961,12 +2961,16 @@ async fn delegate_copies_what_worktreeinclude_lists() {
     // A copied name is a path, not a pattern: it must not hide the
     // `cache1.dat` the run makes.
     std::fs::write(work.join("cache[1].dat"), "copied\n").unwrap();
-    std::fs::write(work.join(".env"), "TOKEN=fake\n").unwrap();
+    std::fs::write(work.join(".env"), "TOKEN=fake-but-long-enough\n").unwrap();
     std::fs::create_dir_all(work.join("node_modules/pkg")).unwrap();
-    std::fs::write(work.join("node_modules/pkg/index.js"), "x\n").unwrap();
+    std::fs::write(
+        work.join("node_modules/pkg/index.js"),
+        "module.exports = 1;\n",
+    )
+    .unwrap();
     std::fs::write(work.join("node_modules/top.js"), "top\n").unwrap();
     std::fs::create_dir_all(work.join("sub")).unwrap();
-    std::fs::write(work.join("sub/run.log"), "log\n").unwrap();
+    std::fs::write(work.join("sub/run.log"), "a log line, long enough\n").unwrap();
     std::fs::write(work.join("top.log"), "not listed\n").unwrap();
     // Listed but not ignored by git: skipped with a warning.
     std::fs::write(work.join("loose.txt"), "loose\n").unwrap();
@@ -3074,9 +3078,13 @@ async fn delegate_copies_ignored_paths_into_the_worktree() {
     std::fs::write(work.join(".gitignore"), ".env\nnode_modules/\n").unwrap();
     git(&work, &["add", ".gitignore"]);
     git(&work, &["commit", "-q", "-m", "ignore"]);
-    std::fs::write(work.join(".env"), "TOKEN=fake\n").unwrap();
+    std::fs::write(work.join(".env"), "TOKEN=fake-but-long-enough\n").unwrap();
     std::fs::create_dir_all(work.join("node_modules/pkg")).unwrap();
-    std::fs::write(work.join("node_modules/pkg/index.js"), "x\n").unwrap();
+    std::fs::write(
+        work.join("node_modules/pkg/index.js"),
+        "module.exports = 1;\n",
+    )
+    .unwrap();
     std::fs::write(work.join("fresh.txt"), "untracked\n").unwrap();
     // A link to a directory, copied as is, is not something the run made.
     #[cfg(unix)]
