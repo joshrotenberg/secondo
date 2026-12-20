@@ -621,6 +621,12 @@ async fn start_challenge(
             "`subject` needs exactly one of `text`, `paths` or `target`",
         ));
     }
+    if subject.target.is_none() && (subject.base.is_some() || subject.commit.is_some()) {
+        return Err(ErrorInfo::new(
+            ErrorCode::InvalidArgument,
+            "`subject.base` and `subject.commit` apply only with `subject.target`",
+        ));
+    }
     let config = app.config(&workspace)?;
     let host = ctx.client_info().map(|i| i.name);
     let (backend, program) = choose_backend(
@@ -713,7 +719,32 @@ async fn start_challenge(
     result
 }
 
-/// Paths must exist. Relative paths are relative to the workspace.
+/// Whether a directory holds a file at any depth. Gives up, answering yes,
+/// after a few thousand entries, so a large tree costs little.
+fn dir_has_file(dir: &Path) -> bool {
+    let mut queue = vec![dir.to_path_buf()];
+    let mut seen = 0;
+    while let Some(d) = queue.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > 5000 {
+                return true;
+            }
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => queue.push(entry.path()),
+                Ok(_) => return true,
+                Err(_) => {}
+            }
+        }
+    }
+    false
+}
+
+/// Paths must exist, and a directory must hold a file. Relative paths are
+/// relative to the workspace.
 fn check_paths(workspace: &Path, paths: &[String]) -> Result<Vec<String>, ErrorInfo> {
     if paths.is_empty() {
         return Err(ErrorInfo::new(
@@ -730,6 +761,11 @@ fn check_paths(workspace: &Path, paths: &[String]) -> Result<Vec<String>, ErrorI
         };
         if !full.exists() {
             missing.push(p.as_str());
+        } else if full.is_dir() && !dir_has_file(&full) {
+            return Err(ErrorInfo::new(
+                ErrorCode::InvalidArgument,
+                format!("`subject.paths`: {p} is a directory with no files to read"),
+            ));
         }
     }
     if missing.is_empty() {
@@ -749,6 +785,22 @@ fn check_paths(workspace: &Path, paths: &[String]) -> Result<Vec<String>, ErrorI
 #[cfg(test)]
 mod target_tests {
     use super::*;
+
+    #[test]
+    fn a_path_that_is_an_empty_directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("empty/nested")).unwrap();
+        std::fs::create_dir_all(dir.path().join("full/nested")).unwrap();
+        std::fs::write(dir.path().join("full/nested/a.rs"), "x").unwrap();
+        let err = check_paths(dir.path(), &["empty".into()]).unwrap_err();
+        assert!(
+            err.message.contains("empty is a directory with no files"),
+            "{}",
+            err.message
+        );
+        assert!(check_paths(dir.path(), &["full".into()]).is_ok());
+        assert!(check_paths(dir.path(), &["full/nested/a.rs".into()]).is_ok());
+    }
 
     #[test]
     fn base_and_commit_need_their_target() {
