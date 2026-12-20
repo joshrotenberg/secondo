@@ -2012,7 +2012,7 @@ fn c_quote(path: &Path) -> Vec<u8> {
 const FINGERPRINT_READ_MAX: u64 = 8 * 1024 * 1024;
 
 /// git's blob ids, unfiltered, of the regular files `copy_ignored` wrote
-/// for `copied` in `start`'s worktree, at least [`MIN_MATCH_BYTES`] long,
+/// for `copied` in `start`'s worktree, at least 16 bytes long,
 /// plus warnings: recorded when copying, so collection can recognize a
 /// copy's content elsewhere after the caller changed or removed the
 /// original (#323). A file with CRLF line endings also gets the id of its
