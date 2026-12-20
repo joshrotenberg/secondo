@@ -852,6 +852,27 @@ pub(crate) fn collect_orphan(
             ),
         );
     }
+    // Branches and objects go only to the repository the job was made
+    // from, known by its common git directory. If the saved checkout is
+    // not a checkout of it now (a linked checkout removed since, or a
+    // clone in its place), nothing is collected and the worktree is kept
+    // for a person (#318): collecting elsewhere would also check copied
+    // files against the wrong tree.
+    let common = plan
+        .start
+        .git_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(|c| std::fs::canonicalize(c).ok());
+    if common.is_none() || git::common_dir(&plan.start.repo_root) != common {
+        return failed(
+            envelope,
+            format!(
+                "{} is no longer a checkout of the repository the job was made from",
+                plan.start.repo_root.display()
+            ),
+        );
+    }
     let branch = format!("secondo/{id}");
     // Its server made the branch, then went away before storing the
     // result: the patch and result are made from the branch as it is,
