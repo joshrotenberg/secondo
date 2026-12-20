@@ -2671,6 +2671,14 @@ async fn a_finished_review_from_a_tool_call_is_shown_to_the_user() {
     spoof["tool_response"] = json!(relabelled.to_string());
     let (out, _) = hook(dir.path(), "claude", &spoof, &[]);
     assert!(out.is_empty(), "kind does not match the record: {out}");
+    // A response that says running is not a completion, even if the job
+    // has finished since: the inbox announces that one.
+    let mut running = envelope.clone();
+    running["job"]["state"] = json!("running");
+    let mut early = event.clone();
+    early["tool_response"] = json!(running.to_string());
+    let (out, _) = hook(dir.path(), "claude", &early, &[]);
+    assert!(!out.contains("completed"), "running response: {out}");
     server.close().await;
 }
 
