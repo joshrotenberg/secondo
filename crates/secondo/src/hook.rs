@@ -41,7 +41,7 @@ fn env_flag(name: &str) -> Option<String> {
 }
 
 fn handle(host: Host) -> Option<String> {
-    if env_flag("SECONDO_DEPTH").is_some_and(|d| d != "0")
+    if crate::serve::depth_of(std::env::var_os("SECONDO_DEPTH").as_deref()) >= 1
         || env_flag("SECONDO_DISABLE").as_deref() == Some("1")
     {
         return None;

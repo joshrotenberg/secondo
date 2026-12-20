@@ -71,7 +71,7 @@ impl App {
             probe: ProbeConfig::from_env(),
             supervisor,
             ancestors: secondo_core::ancestors(),
-            depth: depth_of(std::env::var("SECONDO_DEPTH").ok().as_deref()),
+            depth: depth_of(std::env::var_os("SECONDO_DEPTH").as_deref()),
             default_workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             user_config,
             setup_paths: crate::hosts::SetupPaths::from_env(),
@@ -715,14 +715,19 @@ async fn ask(app: &App, ctx: &Context, input: AskInput) -> Envelope {
     }
 }
 
-/// The nesting depth from `SECONDO_DEPTH`. Unset or empty is 0; a value
-/// that is not a non-negative number counts as nested (1), so a mangled
-/// value never turns the recursion guard off. The hook uses the same rule.
-fn depth_of(value: Option<&str>) -> u32 {
-    match value.map(str::trim) {
-        None | Some("") => 0,
-        Some(v) => v.parse().unwrap_or(1),
-    }
+/// The nesting depth from `SECONDO_DEPTH`, for the server and the hook.
+/// Unset or empty is 0; any value that is not a non-negative number
+/// (whitespace, a sign, text, bytes that are not UTF-8) counts as nested
+/// (1), so a mangled value never turns the recursion guard off.
+pub(crate) fn depth_of(value: Option<&std::ffi::OsStr>) -> u32 {
+    let Some(value) = value.filter(|v| !v.is_empty()) else {
+        return 0;
+    };
+    value
+        .to_str()
+        .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
 }
 
 /// Jobs never start from a server that itself runs inside a job.
@@ -1207,13 +1212,20 @@ mod tests {
 
     #[test]
     fn a_depth_that_does_not_parse_counts_as_nested() {
+        use std::ffi::OsStr;
+        let d = |v: &str| depth_of(Some(OsStr::new(v)));
         assert_eq!(depth_of(None), 0);
-        assert_eq!(depth_of(Some("")), 0);
-        assert_eq!(depth_of(Some("0")), 0);
-        assert_eq!(depth_of(Some("1")), 1);
-        assert_eq!(depth_of(Some(" 2 ")), 2);
-        for bad in ["abc", "-1", "1.5", "true"] {
-            assert_eq!(depth_of(Some(bad)), 1, "{bad}");
+        assert_eq!(d(""), 0);
+        assert_eq!(d("0"), 0);
+        assert_eq!(d("1"), 1);
+        assert_eq!(d("2"), 2);
+        for bad in ["abc", "-1", "+0", " 0 ", "  ", "1.5", "true", "99999999999"] {
+            assert_eq!(d(bad), 1, "{bad:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            assert_eq!(depth_of(Some(OsStr::from_bytes(b"\xff"))), 1);
         }
     }
 
