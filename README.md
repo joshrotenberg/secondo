@@ -3,12 +3,6 @@
 Ask another coding agent to review your changes, challenge a plan, or take on
 a task, from Claude Code, Codex or any MCP client.
 
-> Status: in development. `secondo serve`, `secondo doctor`, `secondo_backends`,
-> `secondo_config`, `secondo_ask`, `secondo_review`, `secondo_challenge`, `secondo_delegate`
-> and the job tools work. This README
-> describes the v0.1 target and is written first, so the code can be built to
-> it. The tool table says what works today.
-
 secondo runs as an MCP server. It drives the Claude
 Code and Codex CLIs you already have installed and signed in to, in either
 direction: Codex can review Claude's work, Claude can review Codex's, or
@@ -51,8 +45,6 @@ Then check the setup:
 ```bash
 secondo doctor
 ```
-
-If the releases page lists no release yet, use the source install.
 
 `secondo doctor` reports which backend CLIs are installed, their versions and
 whether they are signed in. It runs only each CLI's `--version` and status
@@ -191,13 +183,13 @@ secondo never silently starts over.
 
 | Tool | Does |
 |---|---|
-| `secondo_backends` | Lists installed backends, versions and sign-in state, and the `secondo doctor` setup report (config files, state directory, host plugins). Free. Works today |
-| `secondo_config` | Shows the config files, each setting with the file it comes from, and problems. With `set`, changes one setting, keeping the file's comments and refusing a change that would make it invalid. Free. Works today |
-| `secondo_ask` | Read-only question or second opinion. Works today |
-| `secondo_review` | Reviews the working tree, staged changes, a branch or a commit. Returns findings and coverage. Works today |
-| `secondo_challenge` | Argues against a plan, a decision, files or a diff. Returns a verdict, findings and the assumptions tested. Works today |
-| `secondo_delegate` | Does a task in a temporary worktree and returns the change as a branch and a diff, never applied to your tree. Works today |
-| `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free. Work today |
+| `secondo_backends` | Lists installed backends, versions and sign-in state, and the `secondo doctor` setup report (config files, state directory, host plugins). Free. |
+| `secondo_config` | Shows the config files, each setting with the file it comes from, and problems. With `set`, changes one setting, keeping the file's comments and refusing a change that would make it invalid. Free. |
+| `secondo_ask` | Read-only question or second opinion. |
+| `secondo_review` | Reviews the working tree, staged changes, a branch or a commit. Returns findings and coverage. |
+| `secondo_challenge` | Argues against a plan, a decision, files or a diff. Returns a verdict, findings and the assumptions tested. |
+| `secondo_delegate` | Does a task in a temporary worktree and returns the change as a branch and a diff, never applied to your tree. |
+| `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free. |
 
 ### Resources and prompts
 
@@ -334,8 +326,7 @@ config with `[hooks] session = false` or `inbox = false`.
   again for the same uncommitted changes. With `stop_review = "note"` the
   stop is not blocked: the next prompt in that session gets one line
   suggesting `secondo_review`, under the same rules, even with the inbox
-  hook off. The Codex plugin does not register it until Codex's block-stop
-  output is verified.
+  hook off. The Codex plugin does not register it.
 
 ## Configuration
 
@@ -387,7 +378,8 @@ values are errors that name the file and key, returned by every paid call.
 
 ## Documentation
 
-Not written yet. Internal notes live in [docs/](docs/).
+This README is the reference. Design notes and the architecture decision
+records are in [docs/](docs/).
 
 ## Development
 
