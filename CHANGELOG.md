@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.0] - 2026-12-20
+
+### Bug Fixes
+
+- **review:** Say a requested command was not run instead of presenting a result as its output ([#292](https://github.com/joshrotenberg/secondo/pull/292))
+
+### Documentation
+
+- Present same-provider reviews as a first-class use ([#291](https://github.com/joshrotenberg/secondo/pull/291))
+
+### Features
+
+- **delegate:** List only the tools a Claude Code write job needs ([#293](https://github.com/joshrotenberg/secondo/pull/293))
+- **delegate:** Continue a delegate job from /secondo:delegate and the prompt ([#294](https://github.com/joshrotenberg/secondo/pull/294))
+
+### Performance
+
+- **review:** List only the read-only tools to Claude Code ([#286](https://github.com/joshrotenberg/secondo/pull/286))
+
+
+
 ## [0.1.0] - 2026-12-20
 
 ### Bug Fixes
