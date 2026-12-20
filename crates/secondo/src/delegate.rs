@@ -422,9 +422,9 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     // skipped, it does not refuse the job. git runs here, so off the async
     // workers.
     let mut include_warnings = Vec::new();
-    // Paths only .worktreeinclude brought in, as copy warnings spell them,
-    // so their warnings name that source.
-    let mut from_include: Vec<String> = Vec::new();
+    // Paths only .worktreeinclude brought in, so their warnings name that
+    // source.
+    let mut from_include: Vec<std::path::PathBuf> = Vec::new();
     if config.worktree_include() {
         let ws = workspace.clone();
         let asked_paths = copy_paths.clone();
@@ -467,7 +467,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         include_warnings = warnings;
         for f in found {
             if !copy.contains(&f) {
-                from_include.push(git::git_spelling(&f));
+                from_include.push(f.clone());
                 copy.push(f);
             }
         }
@@ -565,15 +565,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         let include = cont.is_none() && input.include_uncommitted.unwrap_or(true);
         tokio::task::spawn_blocking(move || {
             let mut start = git::prepare_delegate(&ws, base.as_deref(), include, &d, &wt)?;
-            let (copied, mut warnings) = git::copy_ignored(&start, &copy);
-            for w in &mut warnings {
-                if from_include
-                    .iter()
-                    .any(|p| w.starts_with(&format!("worktree_copy `{p}` ")))
-                {
-                    *w = format!(".worktreeinclude match{}", &w["worktree_copy".len()..]);
-                }
-            }
+            let (copied, warnings) = git::copy_ignored(&start, &copy, &from_include);
             start.copied = copied;
             Ok((start, warnings))
         })
