@@ -703,13 +703,13 @@ fn take_steps(start: &DelegateStart, branch: &str) -> Vec<String> {
     let base = &start.base;
     if start.includes_uncommitted {
         vec![
-            format!("git diff --binary {base} {branch} | {APPLY_FROM_ROOT}"),
+            format!("git diff --binary --no-relative {base} {branch} | {APPLY_FROM_ROOT}"),
             "The branch starts from a snapshot of your uncommitted changes, so apply it to a tree that still has them.".to_string(),
         ]
     } else {
         vec![
             format!("git cherry-pick {base}..{branch}"),
-            format!("git diff --binary {base} {branch} | {APPLY_FROM_ROOT}"),
+            format!("git diff --binary --no-relative {base} {branch} | {APPLY_FROM_ROOT}"),
         ]
     }
 }
@@ -736,6 +736,8 @@ mod tests {
         git(&["init", "-q", "-b", "main"]);
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
+        // Would make a diff run from pkg/ leave out the root file.
+        git(&["config", "diff.relative", "true"]);
         std::fs::create_dir(repo.join("pkg")).unwrap();
         std::fs::write(repo.join("README.md"), "# mono\n").unwrap();
         std::fs::write(repo.join("pkg/mod.py"), "x = 1\n").unwrap();

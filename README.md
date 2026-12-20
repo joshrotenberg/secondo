@@ -249,9 +249,9 @@ When the job ends, secondo commits what is left in the worktree to the branch
 `branch`, `commit` (the branch tip), `base`, `changed_files`, `diff_stat`,
 `diff` (the resource URI) and
 `take`, the commands to bring the change in: `git cherry-pick` or
-`git diff ... | git -C "$(git rev-parse --show-toplevel)" apply`, which
-applies from the repository root so that a run from a subdirectory does not
-skip files outside it. A job that changed nothing makes no branch. Work
+`git diff --no-relative ... | git -C "$(git rev-parse --show-toplevel)" apply`,
+which applies from the repository root so that a run from a subdirectory does
+not skip files outside it. The commands assume a POSIX shell or PowerShell. A job that changed nothing makes no branch. Work
 from a job that failed or timed out is collected the same way.
 
 To build on a delegate job, pass its ID as `continue_from`. secondo
