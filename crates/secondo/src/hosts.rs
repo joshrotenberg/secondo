@@ -250,7 +250,34 @@ pub fn render_claude(claude_dir: Option<&Path>, workspace: &Path) -> String {
             let _ = writeln!(out, "  installed ({version})");
         }
     }
+    if let Some(install) = entry.get("installPath").and_then(Value::as_str)
+        && let Some(note) = plugin_version_note(
+            &Path::new(install)
+                .join(".claude-plugin")
+                .join("plugin.json"),
+            "`claude plugin marketplace update secondo` then `claude plugin update secondo@secondo`, and restart Claude Code",
+        )
+    {
+        out.push_str(&note);
+    }
     out
+}
+
+/// A line saying the installed plugin does not match this binary, read
+/// from its manifest, with the commands that update it. `None` when they
+/// match or the manifest cannot be read.
+fn plugin_version_note(manifest: &Path, update: &str) -> Option<String> {
+    let manifest = read_json(manifest)?;
+    let binary = env!("CARGO_PKG_VERSION");
+    match manifest.get("version").and_then(Value::as_str) {
+        Some(v) if v == binary => None,
+        Some(v) => Some(format!(
+            "  plugin version {v} differs from secondo {binary}; its commands, skills and hooks may not match this binary\n  next: {update}\n"
+        )),
+        None => Some(format!(
+            "  the installed plugin predates versioned releases and may not match secondo {binary}\n  next: {update}\n"
+        )),
+    }
 }
 
 /// Codex: plugin enabled, hooks trusted, tool approval and timeout.
@@ -307,6 +334,14 @@ pub fn render_codex(codex_home: Option<&Path>, longest_wait: u64) -> String {
         Some(true) => {
             let _ = writeln!(out, "  installed and enabled");
         }
+    }
+    if let Some(dir) = installed_plugin(home)
+        && let Some(note) = plugin_version_note(
+            &dir.join(".codex-plugin").join("plugin.json"),
+            "`codex plugin marketplace upgrade secondo` then `codex plugin add secondo@secondo`, and restart Codex",
+        )
+    {
+        out.push_str(&note);
     }
 
     // Codex runs a plugin hook only while the plugin's files hash to what
@@ -532,6 +567,68 @@ mod tests {
         let (out, ok) = render_state(Ok(&file.join("secondo")));
         assert!(
             !ok && out.contains("cannot be created:") && out.contains("is not a directory"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn an_installed_plugin_of_another_version_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let install = claude.join("plugins/cache/secondo/secondo/abc");
+        write(
+            &claude.join("plugins/installed_plugins.json"),
+            &serde_json::json!({"plugins": {"secondo@secondo": [
+                {"scope": "user", "version": "abc", "installPath": install}
+            ]}})
+            .to_string(),
+        );
+        let manifest = install.join(".claude-plugin/plugin.json");
+        let ws = dir.path();
+        let current = env!("CARGO_PKG_VERSION");
+
+        write(
+            &manifest,
+            &format!(r#"{{"name":"secondo","version":"{current}"}}"#),
+        );
+        let out = render_claude(Some(&claude), ws);
+        assert!(!out.contains("next:"), "{out}");
+
+        write(&manifest, r#"{"name":"secondo","version":"0.0.1"}"#);
+        let out = render_claude(Some(&claude), ws);
+        assert!(
+            out.contains(&format!(
+                "plugin version 0.0.1 differs from secondo {current}"
+            )),
+            "{out}"
+        );
+        assert!(
+            out.contains("claude plugin update secondo@secondo"),
+            "{out}"
+        );
+
+        write(&manifest, r#"{"name":"secondo"}"#);
+        let out = render_claude(Some(&claude), ws);
+        assert!(out.contains("predates versioned releases"), "{out}");
+
+        let codex = dir.path().join("codex");
+        write(
+            &codex.join("config.toml"),
+            "[plugins.\"secondo@secondo\"]\nenabled = true\n",
+        );
+        let plugin = codex.join("plugins/cache/secondo/secondo/local");
+        write(
+            &plugin.join(".mcp.json"),
+            r#"{"mcpServers":{"secondo":{}}}"#,
+        );
+        write(
+            &plugin.join(".codex-plugin/plugin.json"),
+            r#"{"name":"secondo","version":"0.0.1"}"#,
+        );
+        let out = render_codex(Some(&codex), 120);
+        assert!(out.contains("plugin version 0.0.1 differs"), "{out}");
+        assert!(
+            out.contains("codex plugin marketplace upgrade secondo"),
             "{out}"
         );
     }
