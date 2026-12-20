@@ -162,7 +162,10 @@ that repository moves a matching finding to `result.dismissed`, with
 count. A finding matches when it names the same file and has the same
 fingerprint, the same title (case and spacing ignored), or the same lines and
 a title that shares at least two thirds of its words; another problem at the same
-lines stays in `findings`. Only findings that name a file can be dismissed.
+lines stays in `findings`. A review also lists the earlier dismissals in the
+files under review in its prompt, with their fingerprints as IDs, and a
+finding the reviewer tags as a repeat of one (`repeats`) matches it however
+the title is worded. A native review (`native: true`) has no such list. Only findings that name a file can be dismissed.
 Dismissed findings do not count toward `max_findings`, and when every finding
 is dismissed the verdict is `approve`, with the backend's in
 `backend_verdict`. `undo: true` with a finding ID from `findings` or

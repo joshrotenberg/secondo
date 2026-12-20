@@ -582,7 +582,7 @@ async fn start_review(
     .await?;
     // Codex's read-only sandbox lets it run commands without writing;
     // Claude Code is told about its git reads in its own note.
-    let prompt = findings::review_prompt(
+    let mut prompt = findings::review_prompt(
         backend == BackendKind::Codex,
         &target.describe(),
         &prepared.diff_path.display().to_string(),
@@ -591,6 +591,18 @@ async fn start_review(
         prepared.coverage.truncated,
         input.focus.as_deref(),
         extra_context.as_deref(),
+    );
+    // So the reviewer can tag a repeat however it words it (#366).
+    findings::push_dismissals(
+        &mut prompt,
+        &crate::dismiss::lookup(app, &workspace),
+        &prepared
+            .coverage
+            .files_reviewed
+            .iter()
+            .chain(prepared.coverage.files_skipped.iter().map(|s| &s.path))
+            .cloned()
+            .collect::<Vec<_>>(),
     );
     let mut run = Run {
         kind: "review",
