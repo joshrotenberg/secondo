@@ -695,6 +695,29 @@ async fn challenge_text_with_claude_returns_a_verdict() {
         )
         .await;
     assert_eq!(envelope["error"]["code"], "invalid_argument");
+    for subject in [
+        json!({"text": "x", "base": "main"}),
+        json!({"paths": ["notes.txt"], "commit": "HEAD"}),
+    ] {
+        let (envelope, _, _) = server
+            .call("secondo_challenge", json!({"subject": subject}))
+            .await;
+        assert_eq!(envelope["error"]["code"], "invalid_argument", "{envelope}");
+        assert!(
+            envelope["error"]["message"]
+                .to_string()
+                .contains("apply only with `subject.target`"),
+            "{envelope}"
+        );
+    }
+    // Blank values are ignored, as with a target.
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_challenge",
+            json!({"subject": {"text": "Ship it.", "base": "", "commit": " "}}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
     server.close().await;
 }
 
