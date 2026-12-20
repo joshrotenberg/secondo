@@ -623,7 +623,31 @@ async fn review_outside_a_repository_is_refused() {
     let (envelope, is_error, _) = server.call("secondo_review", json!({})).await;
     assert!(is_error);
     assert_eq!(envelope["error"]["code"], "not_a_repository");
-    assert_eq!(envelope["error"]["next_step"]["tool"], "secondo_challenge");
+    // No placeholder call: the paths are the caller's to choose.
+    assert!(envelope["error"]["next_step"].is_null(), "{envelope}");
+    let message = envelope["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("secondo_challenge with subject.paths"),
+        "{message}"
+    );
+
+    // A bare repository says so.
+    let bare = dir.path().join("bare.git");
+    let out = std::process::Command::new("git")
+        .args(["init", "-q", "--bare"])
+        .arg(&bare)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let (envelope, _, _) = server
+        .call(
+            "secondo_review",
+            json!({"workspace": bare.display().to_string()}),
+        )
+        .await;
+    assert_eq!(envelope["error"]["code"], "not_a_repository");
+    let message = envelope["error"]["message"].as_str().unwrap();
+    assert!(message.contains("bare repository"), "{message}");
     server.close().await;
 }
 
@@ -946,10 +970,45 @@ async fn review_jobs_offer_no_resume() {
     let (envelope, _, _) = server
         .call(
             "secondo_challenge",
-            json!({"subject": {"text": "t"}, "continue_from": id}),
+            json!({"subject": {"text": "t"}, "continue_from": id, "focus": "f"}),
         )
         .await;
     assert_eq!(envelope["error"]["code"], "session_not_found");
+    // The next step is the same call, with the review as from_job in
+    // place of continue_from, where and on what the review ran.
+    let workspace = review["job"]["workspace"].clone();
+    assert_eq!(
+        envelope["error"]["next_step"],
+        json!({"tool": "secondo_challenge", "arguments": {
+            "subject": {"text": "t"},
+            "focus": "f",
+            "from_job": id,
+            "workspace": workspace,
+            "backend": "codex",
+        }}),
+        "{envelope}"
+    );
+    let (envelope, _, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "why?", "continue_from": id, "workspace": "work"}),
+        )
+        .await;
+    assert_eq!(envelope["error"]["code"], "session_not_found");
+    assert_eq!(
+        envelope["error"]["next_step"]["arguments"],
+        json!({"question": "why?", "from_job": id, "workspace": "work", "backend": "codex"}),
+        "the call's own workspace stays: {envelope}"
+    );
+    // A different from_job already sent leaves no complete call.
+    let (envelope, _, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "why?", "continue_from": id, "from_job": "j-other"}),
+        )
+        .await;
+    assert_eq!(envelope["error"]["code"], "session_not_found");
+    assert!(envelope["error"]["next_step"].is_null(), "{envelope}");
     server.close().await;
 }
 

@@ -14,7 +14,7 @@ use std::time::Duration;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::envelope::{ErrorCode, ErrorInfo, NextStep};
+use crate::envelope::{ErrorCode, ErrorInfo};
 
 /// Default limit on the diff handed to a reviewer.
 pub const DEFAULT_MAX_DIFF_BYTES: u64 = 1024 * 1024;
@@ -383,14 +383,22 @@ pub fn repo_root(workspace: &Path) -> Result<PathBuf, ErrorInfo> {
     git_line(workspace, &["rev-parse", "--show-toplevel"], &[])
         .map(PathBuf::from)
         .map_err(|_| {
+            // No next_step: a challenge of files needs paths only the
+            // caller knows.
+            let bare = git_line(workspace, &["rev-parse", "--is-bare-repository"], &[])
+                .is_ok_and(|b| b == "true");
+            let what = if bare {
+                "is a bare repository, with no working tree"
+            } else {
+                "is not inside a git repository"
+            };
             ErrorInfo::new(
                 ErrorCode::NotARepository,
-                format!("{} is not inside a git repository", workspace.display()),
+                format!(
+                    "{} {what}; for files outside git, use secondo_challenge with subject.paths",
+                    workspace.display()
+                ),
             )
-            .next_step(NextStep::tool(
-                "secondo_challenge",
-                serde_json::json!({"subject": {"paths": ["<files to read>"]}}),
-            ))
         })
 }
 

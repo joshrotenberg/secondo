@@ -223,7 +223,11 @@ fn continuation(
         ))
         .next_step(secondo_core::NextStep::tool(
             "secondo_delegate",
-            json!({"continue_from": null}),
+            json!({
+                "continue_from": null,
+                "workspace": workspace.display().to_string(),
+                "backend": record.info.backend,
+            }),
         )));
     }
     // A job that continued another carries the chain's start.
