@@ -294,12 +294,23 @@ pub fn render_claude(claude_dir: Option<&Path>, workspace: &Path) -> String {
             let _ = writeln!(out, "  installed ({version})");
         }
     }
+    // The update keeps the install's scope; a project install comes from
+    // the shared settings, which name the GitHub marketplace.
+    let update = match entry.get("scope").and_then(Value::as_str) {
+        Some("local") => {
+            "`secondo plugin install --host claude --scope local` in this checkout, and start a new Claude Code session"
+        }
+        Some("project") => {
+            "`claude plugin marketplace update secondo` then `claude plugin update secondo@secondo --scope project`, and start a new Claude Code session"
+        }
+        _ => "`secondo plugin install --host claude`, and start a new Claude Code session",
+    };
     if let Some(install) = entry.get("installPath").and_then(Value::as_str)
         && let Some(note) = plugin_version_note(
             &Path::new(install)
                 .join(".claude-plugin")
                 .join("plugin.json"),
-            "`secondo plugin install --host claude`, and start a new Claude Code session",
+            update,
         )
     {
         out.push_str(&note);
@@ -630,6 +641,31 @@ mod tests {
         let (out, ok) = render_state(Ok(&file.join("secondo")));
         assert!(
             !ok && out.contains("cannot be created:") && out.contains("is not a directory"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn the_update_hint_keeps_a_local_install_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let install = claude.join("plugins/cache/secondo/secondo/abc");
+        write(
+            &claude.join("plugins/installed_plugins.json"),
+            &serde_json::json!({"plugins": {"secondo@secondo": [
+                {"scope": "local", "projectPath": ws, "version": "0.0.1", "installPath": install}
+            ]}})
+            .to_string(),
+        );
+        write(
+            &install.join(".claude-plugin/plugin.json"),
+            r#"{"name":"secondo","version":"0.0.1"}"#,
+        );
+        let out = render_claude(Some(&claude), &ws);
+        assert!(
+            out.contains("secondo plugin install --host claude --scope local"),
             "{out}"
         );
     }

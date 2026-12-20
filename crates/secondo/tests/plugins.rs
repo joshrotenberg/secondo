@@ -978,9 +978,28 @@ fn plugin_install_writes_a_local_marketplace_and_uninstall_removes_it() {
     };
     let managed = state.join("plugin");
 
+    // A marketplace with options it could not restore is left to the user.
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::write(
+        codex_home.join("config.toml"),
+        "[marketplaces.secondo]\nsource_type = \"git\"\nsource = \"https://github.com/joshrotenberg/secondo.git\"\nref = \"v0.1.0\"\n",
+    )
+    .unwrap();
+    let out = bin()
+        .args(["plugin", "install", "--host", "codex"])
+        .env("SECONDO_STATE_DIR", &state)
+        .env("CODEX_HOME", &codex_home)
+        .env("SECONDO_CODEX_BIN", &fakes[0])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("has options"), "{stderr}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("$ "));
+
     // Codex has the GitHub marketplace: it is removed before the local one
     // is added.
-    std::fs::create_dir_all(&codex_home).unwrap();
     std::fs::write(
         codex_home.join("config.toml"),
         "[marketplaces.secondo]\nsource_type = \"git\"\nsource = \"https://github.com/joshrotenberg/secondo.git\"\n",
@@ -993,8 +1012,12 @@ fn plugin_install_writes_a_local_marketplace_and_uninstall_removes_it() {
         steps[0].ends_with("plugin marketplace remove secondo"),
         "{stdout}"
     );
+    // The path is printed shell-quoted where it needs it (Windows, spaces).
+    assert!(steps[1].contains("plugin marketplace add "), "{stdout}");
     assert!(
-        steps[1].ends_with(&format!("plugin marketplace add {}", managed.display())),
+        steps[1]
+            .trim_end_matches('\'')
+            .ends_with(&managed.display().to_string()),
         "{stdout}"
     );
     assert!(steps[2].ends_with("plugin add secondo@secondo"), "{stdout}");

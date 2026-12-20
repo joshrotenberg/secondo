@@ -361,6 +361,11 @@ fn act_on(
             && let Some(Some(source)) = codex_marketplace_source()
             && !same_dir(std::path::Path::new(&source), root)
         {
+            if codex_marketplace_has_options() != Some(false) {
+                return Err(format!(
+                    "codex's {MARKETPLACE_NAME} marketplace from {source} has options (a ref or sparse paths) secondo would not restore if the install failed; remove it with `codex plugin marketplace remove {MARKETPLACE_NAME}` and run the install again"
+                ));
+            }
             outln!("Replacing the {MARKETPLACE_NAME} marketplace codex has from {source}.");
             let remove = step(
                 &["plugin", "marketplace", "remove", MARKETPLACE_NAME],
@@ -594,6 +599,24 @@ fn codex_marketplace_source() -> Option<Option<String>> {
                     .unwrap_or_default()
                     .to_string()
             }),
+    )
+}
+
+/// Whether Codex's `secondo` marketplace entry has settings besides its
+/// source. `None` when that cannot be told.
+fn codex_marketplace_has_options() -> Option<bool> {
+    let path = crate::hosts::SetupPaths::from_env()
+        .codex_home?
+        .join("config.toml");
+    let table: toml::Table = toml::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+    let entry = table
+        .get("marketplaces")?
+        .get(MARKETPLACE_NAME)?
+        .as_table()?;
+    Some(
+        entry
+            .keys()
+            .any(|k| !matches!(k.as_str(), "source" | "source_type" | "last_updated")),
     )
 }
 
