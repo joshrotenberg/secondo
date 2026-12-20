@@ -655,12 +655,13 @@ pub fn router(app: Arc<App>) -> McpRouter {
             "Free, never starts a model. Marks findings from a finished review or challenge as \
              known or not relevant, so later reviews and challenges of the same repository \
              move a matching finding (same file and lines, or same title) to `dismissed` \
-             instead of `findings`. `undo: true` removes the dismissal. Call it only for \
+             instead of `findings`. Record a dismissal only for \
              findings you checked and found wrong for this repository (already known or \
              accepted, or not a problem in this code), with a one-sentence `note`. A \
              dismissal hides the finding from every later review and challenge of the \
              repository, so do not dismiss a correct finding because it is outside the \
-             question you asked.",
+             question you asked. `undo: true` removes a dismissal, such as one made by \
+             mistake.",
         )
         .idempotent()
         .output_schema_for::<crate::dismiss::DismissOutput>()

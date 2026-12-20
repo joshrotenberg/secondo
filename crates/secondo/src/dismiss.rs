@@ -273,7 +273,8 @@ mod tests {
             let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(flat.contains("every later review"), "{name}");
             assert!(
-                flat.contains("outside the question") || flat.contains("off-topic"),
+                flat.contains("never dismiss a correct finding because it is outside the question")
+                    || flat.contains("never dismiss a correct finding because it is off-topic"),
                 "{name}"
             );
         }
