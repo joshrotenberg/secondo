@@ -1545,8 +1545,11 @@ pub fn collect_delegate(
         // Unicode forms that lowercasing cannot compare (a decomposed
         // `café` staged as `CAFÉ`): the copies as the filesystem finds them
         // now, by identity.
-        let copy_ids = if ignore_case {
-            file_ids(paths.iter().map(|p| wt.join(p)))
+        let copy_ids: std::collections::HashSet<(u64, u64)> = if ignore_case {
+            paths
+                .iter()
+                .filter_map(|p| entry_id(wt, Path::new(p)))
+                .collect()
         } else {
             Default::default()
         };
@@ -2135,36 +2138,46 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Device and inode of each of `paths` that exists, not following a
-/// final symlink. Empty where there are no inodes to compare.
-fn file_ids(paths: impl Iterator<Item = PathBuf>) -> std::collections::HashSet<(u64, u64)> {
+/// Device and inode of the entry at `rel` in `wt`, reached through real
+/// directories only, if it is a directory or a file with one link: an
+/// identity no other name can share but by the filesystem folding names.
+fn entry_id(wt: &Path, rel: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        paths
-            .filter_map(|p| std::fs::symlink_metadata(p).ok())
-            .map(|m| (m.dev(), m.ino()))
-            .collect()
+        let mut at = wt.to_path_buf();
+        let parts: Vec<_> = rel.components().collect();
+        let mut meta = None;
+        for (i, part) in parts.iter().enumerate() {
+            at.push(part);
+            let m = std::fs::symlink_metadata(&at).ok()?;
+            if m.file_type().is_symlink() || (i + 1 < parts.len() && !m.is_dir()) {
+                return None;
+            }
+            meta = Some(m);
+        }
+        let m = meta?;
+        (m.is_dir() || (m.is_file() && m.nlink() == 1)).then(|| (m.dev(), m.ino()))
     }
     #[cfg(not(unix))]
     {
-        let _ = paths;
-        Default::default()
+        let _ = (wt, rel);
+        None
     }
 }
 
 /// Whether `rel` in `wt`, or a directory on the way to it, is one of
-/// `ids`, so the same entry under whatever name the filesystem folds to.
+/// `ids` ([`entry_id`]): the same entry under whatever name the filesystem
+/// folds to.
 fn within_ids(wt: &Path, rel: &Path, ids: &std::collections::HashSet<(u64, u64)>) -> bool {
     if ids.is_empty() {
         return false;
     }
-    let mut at = wt.to_path_buf();
+    let mut prefix = PathBuf::new();
     for part in rel.components() {
-        at.push(part);
-        let found = file_ids(std::iter::once(at.clone()));
-        match found.iter().next() {
-            Some(id) if ids.contains(id) => return true,
+        prefix.push(part);
+        match entry_id(wt, &prefix) {
+            Some(id) if ids.contains(&id) => return true,
             Some(_) => {}
             None => return false,
         }
@@ -4117,11 +4130,17 @@ mod tests {
     /// precomposeUnicode, is still a copy where the filesystem treats both
     /// spellings as one (#323).
     #[test]
+    #[cfg(unix)]
     fn a_copy_named_in_another_unicode_form_stays_out() {
         let repo = repo();
-        std::fs::write(repo.path().join(".gitignore"), "caf*\n").unwrap();
-        run(repo.path(), &["add", ".gitignore"]);
+        std::fs::write(repo.path().join(".gitignore"), "caf*\n.cfg\nbld/\n").unwrap();
+        std::fs::create_dir_all(repo.path().join("src/local")).unwrap();
+        std::fs::write(repo.path().join("src/local/x"), "x\n").unwrap();
+        run(repo.path(), &["add", ".gitignore", "src"]);
         run(repo.path(), &["commit", "-q", "-m", "ignore"]);
+        std::fs::write(repo.path().join(".cfg"), "c\n").unwrap();
+        std::fs::create_dir_all(repo.path().join("bld/local")).unwrap();
+        std::fs::write(repo.path().join("bld/local/y"), "y\n").unwrap();
         let decomposed = "cafe\u{301}";
         std::fs::create_dir(repo.path().join(decomposed)).unwrap();
         std::fs::write(repo.path().join(decomposed).join("k"), "short\n").unwrap();
@@ -4138,8 +4157,17 @@ mod tests {
             return;
         }
         std::fs::remove_dir(wt.join("probe-\u{e9}")).unwrap();
-        let (copied, _) = copy_ignored(&start, repo.path(), &[PathBuf::from(decomposed)], &[]);
-        assert_eq!(copied.len(), 1);
+        let (copied, _) = copy_ignored(
+            &start,
+            repo.path(),
+            &[
+                PathBuf::from(decomposed),
+                PathBuf::from(".cfg"),
+                PathBuf::from("bld/local"),
+            ],
+            &[],
+        );
+        assert_eq!(copied.len(), 3);
         let fp = copy_fingerprints(&start, &copied);
         let start = DelegateStart {
             copied,
@@ -4151,12 +4179,22 @@ mod tests {
         // The run unignores it and renames it in another case.
         std::fs::write(wt.join(".gitignore"), "").unwrap();
         std::fs::rename(wt.join(decomposed), wt.join("CAF\u{c9}")).unwrap();
+        // A tracked edit hard-linked at a copy's path, and a copy's parent
+        // turned into a link to tracked edits, are not copies.
+        std::fs::write(wt.join("a.txt"), "edited\n").unwrap();
+        std::fs::remove_file(wt.join(".cfg")).unwrap();
+        std::fs::hard_link(wt.join("a.txt"), wt.join(".cfg")).unwrap();
+        std::fs::write(wt.join("src/local/x"), "edited\n").unwrap();
+        std::fs::remove_dir_all(wt.join("bld")).unwrap();
+        std::os::unix::fs::symlink("src", wt.join("bld")).unwrap();
         std::fs::write(wt.join("b.txt"), "b\n").unwrap();
         let changes =
             collect_delegate(&start, "secondo/j-nfc", "m", &job.join("diff.patch")).unwrap();
+        let mut files = changes.changed_files.clone();
+        files.sort();
         assert_eq!(
-            changes.changed_files,
-            vec![".gitignore", "b.txt"],
+            files,
+            vec![".gitignore", "a.txt", "b.txt", "src/local/x"],
             "{changes:?}"
         );
         remove_worktree(repo.path(), &wt);
