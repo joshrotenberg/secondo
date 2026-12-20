@@ -443,7 +443,11 @@ async fn start_review(
     ctx: &Context,
     mut input: ReviewInput,
 ) -> Result<Envelope, ErrorInfo> {
-    refuse_unknown(&input.common.unknown, "", "")?;
+    refuse_unknown(
+        &input.common.unknown,
+        "",
+        crate::serve::workspace_hint(&input.common.unknown),
+    )?;
     refuse_inside_job(app)?;
     if input.common.continue_from.is_some() {
         return Err(ErrorInfo::new(
@@ -601,15 +605,19 @@ async fn start_challenge(
     mut input: ChallengeInput,
 ) -> Result<Envelope, ErrorInfo> {
     const INSIDE: &str = "; `text`, `paths`, `target`, `base` and `commit` go inside `subject`";
-    let misplaced = ["text", "paths", "target", "base", "commit"]
+    let misplaced = ["text", "paths", "path", "target", "base", "commit"]
         .iter()
         .any(|k| input.common.unknown.contains_key(*k));
-    let hint = if misplaced { INSIDE } else { "" };
+    let hint = format!(
+        "{}{}",
+        if misplaced { INSIDE } else { "" },
+        crate::serve::workspace_hint(&input.common.unknown)
+    );
     let mut names = unknown_names(&input.common.unknown, "");
     if let Some(subject) = &input.subject {
         names.extend(unknown_names(&subject.unknown, "subject."));
     }
-    refuse_unknown_names(names, hint)?;
+    refuse_unknown_names(names, &hint)?;
     let Some(subject) = input.subject.take() else {
         return Err(ErrorInfo::new(
             ErrorCode::InvalidArgument,
