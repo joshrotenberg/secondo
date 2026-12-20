@@ -263,6 +263,13 @@ The backend and workspace come from the earlier job, and `base` and
 `include_uncommitted` do not apply. Delegate jobs keep their backend
 session for this, so they show up in the CLI's own session list.
 
+A chain is linear: each job can be continued once, one continuation at a
+time. Continuing a job that was already continued is refused with the ID
+of the job that continued it, and a second continuation while the first is
+still running is refused until it finishes. To try two directions from one
+result, start a fresh delegate job for the second with `base` set to the
+earlier job's branch (`secondo/<job-id>`); it starts a new backend session.
+
 The result also lists the shell commands the backend ran: `commands` (the
 first 100, each with `command` cut to 300 characters, `exit_code` and
 `status`), `commands_total` and `commands_resource`, which has them all
