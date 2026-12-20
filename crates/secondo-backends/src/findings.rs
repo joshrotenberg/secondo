@@ -276,10 +276,36 @@ critical, needs_attention if any is high or medium, else approve. Give file path
 relative to the repository root and line numbers in the new version of the file.";
 
 /// The prompt for a review.
+/// The changed-file list, and the changed files left out of the review
+/// with why, so the backend does not report the difference as a defect.
+fn push_file_lists(p: &mut String, files: &[String], skipped: &[String]) {
+    p.push_str("Changed files:\n");
+    for f in files {
+        p.push_str("- ");
+        p.push_str(f);
+        p.push('\n');
+    }
+    if !skipped.is_empty() {
+        p.push_str(
+            "Changed files left out of the review on purpose (binary files, symlinks and \
+             submodules are not reviewed); they may still appear in the diff. Do not report \
+             them or their absence from the list above:\n",
+        );
+        for f in skipped {
+            p.push_str("- ");
+            p.push_str(f);
+            p.push('\n');
+        }
+    }
+}
+
+/// The review prompt. `skipped` names changed files left out on purpose,
+/// each as `path (reason)`.
 pub fn review_prompt(
     target: &str,
     diff_path: &str,
     files: &[String],
+    skipped: &[String],
     truncated: bool,
     focus: Option<&str>,
     context: Option<&str>,
@@ -297,12 +323,8 @@ pub fn review_prompt(
             "The diff file was cut at its size limit, so read the changed files directly for the rest.\n",
         );
     }
-    p.push_str("\nChanged files:\n");
-    for f in files {
-        p.push_str("- ");
-        p.push_str(f);
-        p.push('\n');
-    }
+    p.push('\n');
+    push_file_lists(&mut p, files, skipped);
     p.push_str(
         "\nLook for correctness bugs, security problems, data loss, race conditions, broken \
          error handling and missed edge cases. Skip style and naming. Report each problem \
@@ -338,6 +360,8 @@ pub enum Subject<'a> {
         diff_path: &'a str,
         /// Changed files.
         files: &'a [String],
+        /// Changed files left out on purpose, each as `path (reason)`.
+        skipped: &'a [String],
         /// Whether the diff was cut.
         truncated: bool,
     },
@@ -374,6 +398,7 @@ pub fn challenge_prompt(
             target,
             diff_path,
             files,
+            skipped,
             truncated,
         } => {
             p.push_str(&format!(
@@ -383,12 +408,7 @@ pub fn challenge_prompt(
             if *truncated {
                 p.push_str("The diff file was cut at its size limit; read the changed files directly for the rest.\n");
             }
-            p.push_str("Changed files:\n");
-            for f in files.iter() {
-                p.push_str("- ");
-                p.push_str(f);
-                p.push('\n');
-            }
+            push_file_lists(&mut p, files, skipped);
         }
     }
     if let Some(context) = context.filter(|c| !c.trim().is_empty()) {
@@ -410,6 +430,39 @@ pub fn challenge_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompts_name_the_files_left_out_and_why() {
+        let files = vec!["src/a.rs".to_string()];
+        let skipped = vec!["bin.dat (binary)".to_string(), "link (symlink)".to_string()];
+        let review = review_prompt(
+            "commit abc",
+            "/d.patch",
+            &files,
+            &skipped,
+            false,
+            None,
+            None,
+        );
+        let challenge = challenge_prompt(
+            &Subject::Diff {
+                target: "commit abc",
+                diff_path: "/d.patch",
+                files: &files,
+                skipped: &skipped,
+                truncated: false,
+            },
+            None,
+            None,
+        );
+        for p in [&review, &challenge] {
+            assert!(p.contains("- src/a.rs\n"), "{p}");
+            assert!(p.contains("left out of the review on purpose"), "{p}");
+            assert!(p.contains("- bin.dat (binary)\n- link (symlink)\n"), "{p}");
+        }
+        let none = review_prompt("commit abc", "/d.patch", &files, &[], false, None, None);
+        assert!(!none.contains("left out"), "{none}");
+    }
 
     #[test]
     fn schema_is_strict() {
