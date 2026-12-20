@@ -1744,10 +1744,24 @@ impl CopiedFiles {
         let Ok(meta) = meta else { return };
         if meta.is_file() {
             *seen += 1;
+            // Changed unless the worktree still has a regular file there,
+            // reached through no symlink, with the same bytes. A link or
+            // special file in its place counts as changed and is not
+            // read: a FIFO would block.
             let moved = || {
-                p.strip_prefix(root)
-                    .map(|rel| !same_bytes(&wt.join(rel), p).unwrap_or(false))
-                    .unwrap_or(true)
+                let Ok(rel) = p.strip_prefix(root) else {
+                    return true;
+                };
+                let mut at = wt.to_path_buf();
+                for c in rel.components() {
+                    at.push(c);
+                    match std::fs::symlink_metadata(&at) {
+                        Ok(m) if !m.file_type().is_symlink() => {}
+                        _ => return true,
+                    }
+                }
+                let regular = std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_file());
+                !(regular && same_bytes(&at, p).unwrap_or(false))
             };
             if meta.len() >= MIN_MATCH_BYTES || (meta.len() > 0 && moved()) {
                 self.0.entry(meta.len()).or_default().push(p.to_path_buf());
@@ -3338,6 +3352,7 @@ mod tests {
         std::fs::write(repo.path().join(".env"), "SECRET=1\r\n").unwrap();
         std::fs::create_dir_all(repo.path().join("cache")).unwrap();
         std::fs::write(repo.path().join("cache/data"), "cached\n").unwrap();
+        std::fs::write(repo.path().join("cache/flag"), "true\n").unwrap();
         std::fs::write(repo.path().join("cache/lf.conf"), "KEY=2 # a setting\n").unwrap();
         let (_s, job, wt) = scratch();
         let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
@@ -3361,7 +3376,13 @@ mod tests {
         std::fs::write(wt.join("lf-copy.conf"), "KEY=2 # a setting\r\n").unwrap();
         // New work that only shares a short copy's bytes, while that copy
         // stays where it was, is the run's own (#329).
-        std::fs::write(wt.join("other.txt"), "cached\n").unwrap();
+        std::fs::write(wt.join("other.txt"), "true\n").unwrap();
+        // A short copy moved away with a link left in its place is moved.
+        #[cfg(unix)]
+        {
+            std::fs::rename(wt.join("cache/data"), wt.join("data-moved")).unwrap();
+            std::os::unix::fs::symlink("../data-moved", wt.join("cache/data")).unwrap();
+        }
         // Where git ignores case, a file the run puts in a copied
         // directory spelled in another case is the copy's too. Only a
         // volume that keeps case apart can hold both spellings here.
@@ -3379,6 +3400,9 @@ mod tests {
         let mut elsewhere = changes.left_out_copies_elsewhere.clone();
         elsewhere.sort();
         let mut want = vec!["lf-copy.conf", "local-settings", "settings"];
+        if cfg!(unix) {
+            want.insert(0, "data-moved");
+        }
         if case_sensitive {
             want.insert(0, "CACHE/new.txt");
         }
