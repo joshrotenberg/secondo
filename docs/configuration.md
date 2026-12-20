@@ -32,6 +32,9 @@ effort = "high"
 [review]                    # per verb: ask, review, challenge, delegate
 native = true               # Codex's built-in reviewer
 max_findings = 20
+trigger = "manual"          # user file only: "manual", "auto" or "both"
+auto_min_lines = 20         # user file only: the fewest lines an automatic review needs
+report = "summary"          # "silent", "summary" or "discuss"
 [review.codex]              # overrides [codex] for reviews
 effort = "xhigh"
 
@@ -39,12 +42,13 @@ effort = "xhigh"
 [hooks]                     # session and inbox: either file
 session = true
 inbox = true
-stop_review = false         # user file only: the stop review gate (Claude Code): true, "note" or false
+stop_review = false         # user file only: the stop review gate (Claude Code): true, "note" or false; unset follows review.trigger
 stop_review_interval_seconds = 600  # user file only
 ```
 
-A repository file cannot set the user-only keys. The stop gate is user-only
-because each gate asks for a paid review. Unknown keys and bad
+A repository file cannot set the user-only keys. The stop gate and the
+review trigger are user-only because each automatic request can start a
+paid review. Unknown keys and bad
 values are errors that name the file and key, returned by every paid call.
 `secondo doctor` lists the files it found and any problem.
 

@@ -64,6 +64,15 @@ pub struct Event {
     /// blocked the last stop.
     #[serde(default)]
     pub stop_hook_active: Option<bool>,
+    /// `PostToolUse`: the tool that ran.
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    /// `PostToolUse`: the tool's input.
+    #[serde(default)]
+    pub tool_input: Option<Value>,
+    /// `PostToolUse`: what the tool returned.
+    #[serde(default)]
+    pub tool_response: Option<Value>,
 }
 
 /// What a hook event is for.
@@ -148,6 +157,46 @@ pub fn finished_line(info: &JobInfo, envelope: Option<&Envelope>) -> String {
     )
 }
 
+/// The short line shown to the user for a finished review or challenge,
+/// such as `secondo: review j-7k2q on codex (cross) completed: 1 finding`.
+pub fn user_line(info: &JobInfo, envelope: Option<&Envelope>) -> String {
+    let line = finished_line(info, envelope);
+    let line = line
+        .strip_prefix("[secondo] ")
+        .unwrap_or(&line)
+        .rsplit_once(" (secondo_job_result")
+        .map_or(line.as_str(), |(head, _)| head)
+        .to_string();
+    let mode = info
+        .resolved
+        .mode
+        .as_deref()
+        .map(|m| format!(" ({m})"))
+        .unwrap_or_default();
+    // Put the mode after the backend: "review j-1 on codex (cross) ...".
+    let on = format!(" on {}", info.backend);
+    format!("secondo: {}", line.replacen(&on, &format!("{on}{mode}"), 1))
+}
+
+/// The envelope in a `PostToolUse` response of a secondo tool: the
+/// envelope itself, its `structuredContent`, or a text block holding it.
+pub fn envelope_in(response: &Value) -> Option<Envelope> {
+    let try_value = |v: &Value| serde_json::from_value::<Envelope>(v.clone()).ok();
+    if let Some(e) = try_value(response).filter(|e| e.job.is_some() || e.error.is_some()) {
+        return Some(e);
+    }
+    if let Some(sc) = response.get("structuredContent").and_then(try_value) {
+        return Some(sc);
+    }
+    let blocks = response
+        .as_array()
+        .or_else(|| response.get("content").and_then(Value::as_array))?;
+    blocks.iter().find_map(|b| {
+        let text = b.get("text").and_then(Value::as_str)?;
+        serde_json::from_str::<Envelope>(text).ok()
+    })
+}
+
 /// One line for a job still running.
 pub fn running_line(info: &JobInfo) -> String {
     format!(
@@ -176,13 +225,66 @@ and say why you leave any others.";
 pub const STOP_REVIEW_NOTE: &str = "secondo: the last turn left uncommitted changes that were not \
 reviewed. Consider calling secondo_review (target working_tree) before going on.";
 
-/// Claude Code's block-stop response.
-pub fn stop_block(reason: &str) -> String {
-    json!({"decision": "block", "reason": reason}).to_string()
+/// What a shell command shipped, for the commit and PR trigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shipped {
+    /// `git commit`.
+    Commit,
+    /// `gh pr create`.
+    PullRequest,
+}
+
+/// Whether a `Bash` tool call made a commit or opened a pull request.
+/// Only the command's words are read; a dry run or a `--help` is not.
+pub fn shipped(tool_name: Option<&str>, tool_input: Option<&Value>) -> Option<Shipped> {
+    if tool_name != Some("Bash") {
+        return None;
+    }
+    let command = tool_input?.get("command")?.as_str()?;
+    if command.contains("--dry-run") || command.contains("--help") {
+        return None;
+    }
+    // Each simple command in a chain such as `git add -A && git commit -m x`.
+    let mut found = None;
+    for part in command.split(['&', ';', '|', '\n']) {
+        let words: Vec<&str> = part.split_whitespace().collect();
+        let at = |i: usize| words.get(i).copied();
+        // `git -C dir commit` and the like: the subcommand is the first
+        // word after `git` that is not an option or an option's value.
+        if at(0) == Some("git") {
+            let mut i = 1;
+            while let Some(w) = at(i) {
+                if w == "-C" || w == "-c" {
+                    i += 2;
+                } else if w.starts_with('-') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if at(i) == Some("commit") {
+                found = Some(Shipped::Commit);
+            }
+        }
+        if at(0) == Some("gh") && at(1) == Some("pr") && at(2) == Some("create") {
+            return Some(Shipped::PullRequest);
+        }
+    }
+    found
+}
+
+/// Claude Code's block-stop response, with a line shown to the user.
+pub fn stop_block(reason: &str, system_message: &str) -> String {
+    json!({"decision": "block", "reason": reason, "systemMessage": system_message}).to_string()
 }
 
 pub fn output(event_name: &str, lines: &[String]) -> Option<String> {
-    if lines.is_empty() {
+    output_with(event_name, lines, &[])
+}
+
+/// [`output`], plus lines shown to the user as `systemMessage`.
+pub fn output_with(event_name: &str, lines: &[String], user: &[String]) -> Option<String> {
+    if lines.is_empty() && user.is_empty() {
         return None;
     }
     let mut text = String::new();
@@ -194,13 +296,29 @@ pub fn output(event_name: &str, lines: &[String]) -> Option<String> {
         text.push_str(line);
         text.push('\n');
     }
-    let out = json!({
-        "hookSpecificOutput": {
-            "hookEventName": event_name,
-            "additionalContext": text.trim_end(),
+    let mut out = serde_json::Map::new();
+    if !text.is_empty() {
+        out.insert(
+            "hookSpecificOutput".into(),
+            json!({
+                "hookEventName": event_name,
+                "additionalContext": text.trim_end(),
+            }),
+        );
+    }
+    if !user.is_empty() {
+        let mut shown = user.join("\n");
+        if shown.len() > 1024 {
+            let mut cut = 1021;
+            while !shown.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            shown.truncate(cut);
+            shown.push_str("...");
         }
-    });
-    Some(out.to_string())
+        out.insert("systemMessage".into(), Value::String(shown));
+    }
+    Some(Value::Object(out).to_string())
 }
 
 #[cfg(test)]
@@ -331,5 +449,43 @@ mod tests {
                 .unwrap()
                 .starts_with("[secondo] line")
         );
+    }
+
+    #[test]
+    fn shipped_reads_commits_and_new_pull_requests() {
+        let bash = |c: &str| shipped(Some("Bash"), Some(&json!({"command": c})));
+        assert_eq!(bash("git commit -m x"), Some(Shipped::Commit));
+        assert_eq!(
+            bash("git add -A && git commit -qm x"),
+            Some(Shipped::Commit)
+        );
+        assert_eq!(bash("git -C ../repo commit -am x"), Some(Shipped::Commit));
+        assert_eq!(
+            bash("git -c user.name=a commit -m x"),
+            Some(Shipped::Commit)
+        );
+        assert_eq!(
+            bash("git push && gh pr create --draft"),
+            Some(Shipped::PullRequest)
+        );
+        assert_eq!(bash("git commit --dry-run"), None);
+        assert_eq!(bash("gh pr create --help"), None);
+        assert_eq!(bash("git log --grep commit"), None);
+        assert_eq!(bash("echo git commit"), None);
+        assert_eq!(bash("gh pr view"), None);
+        assert_eq!(
+            shipped(Some("Edit"), Some(&json!({"command": "git commit"}))),
+            None
+        );
+    }
+
+    #[test]
+    fn output_with_shows_a_line_to_the_user() {
+        let out: Value =
+            serde_json::from_str(&output_with("PostToolUse", &[], &["secondo: x".into()]).unwrap())
+                .unwrap();
+        assert_eq!(out["systemMessage"], "secondo: x");
+        assert!(out.get("hookSpecificOutput").is_none());
+        assert_eq!(output_with("PostToolUse", &[], &[]), None);
     }
 }

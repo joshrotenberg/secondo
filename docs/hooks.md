@@ -39,3 +39,65 @@ config with `[hooks] session = false` or `inbox = false`.
   stop is not blocked: the next prompt in that session gets one line
   suggesting `secondo_review`, under the same rules, even with the inbox
   hook off. The Codex plugin does not register it.
+
+## Review triggers
+
+`[review] trigger` (user file only) says when reviews start:
+
+- `manual` (the default): only when the user asks, with `/secondo:review` or
+  a request.
+- `auto` or `both`: the hooks ask the agent for a review at three points.
+  The user can still ask at any time.
+  - **The end of a turn.** The stop gate is on, as `stop_review = true` is.
+    `[hooks] stop_review`, when set, wins.
+  - **A commit.** A `Bash` tool call that runs `git commit` adds a request to
+    review that commit (`target commit`) to the agent's context. The turn is
+    not blocked.
+  - **A new pull request.** A `Bash` tool call that runs `gh pr create` asks
+    for a review of the branch against the pull request's base.
+
+Each automatic request needs at least `[review] auto_min_lines` changed lines
+(default 20). For the stop gate that counts the uncommitted changes against
+HEAD, with untracked files in full. For a commit it counts the commit. For a
+pull request it counts the branch since its merge base with `origin/HEAD`.
+
+The commit and pull request requests share the stop gate's limits:
+- at most one request per `stop_review_interval_seconds`;
+- none while a review for that host is running;
+- one request per commit.
+
+The commit and pull request triggers read Claude Code's `PostToolUse` event
+only. Codex support waits on a check that its TUI shows a hook's
+`systemMessage` (#390). Each request can start a paid review.
+
+## What the user sees
+
+Hooks also print a line for the user, through the host's `systemMessage`:
+
+- when a hook asks for a review:
+  `secondo: asking for a review of 34 changed lines`;
+- when a review or challenge finishes, whether announced by the inbox or
+  returned by a tool call:
+  `secondo: j-7k2q review on codex (cross) completed: 2 findings`.
+
+So the user knows secondo is in the loop even when `report = "silent"`.
+
+`[review] report` and `[challenge] report` set how much the agent says about
+findings. Each request a hook makes carries the level, and
+`secondo_backends` reports it under `reviews`. The skill follows it:
+
+- `silent`: act on the findings without comment;
+- `summary` (the default): a sentence or two on what was found and what the
+  agent does about it;
+- `discuss`: show the findings and ask before acting.
+
+## Status line
+
+`secondo statusline` prints one line about the newest review or challenge in
+the current repository, for example
+`secondo: review on codex (cross): 2 findings, 5m ago`, or nothing. It reads
+Claude Code's status line JSON from stdin, never starts a model, and exits 0.
+To show it, set Claude Code's `statusLine` to
+`{"type": "command", "command": "secondo statusline"}`. If you already have a
+status line script, add the output of `secondo statusline` to it. Codex's
+status line takes only built-in items, so there is no Codex segment yet.

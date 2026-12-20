@@ -53,6 +53,7 @@ mod plugin_files;
 mod resources;
 mod review;
 mod serve;
+mod statusline;
 
 use std::process::ExitCode;
 
@@ -77,6 +78,8 @@ enum Cmd {
         #[arg(long, value_enum, default_value = "claude")]
         host: HookHost,
     },
+    /// Print one line about the last review, for Claude Code's statusLine
+    Statusline,
     /// Install or remove the host plugin (`secondo doctor` shows its status)
     Plugin {
         #[command(subcommand)]
@@ -170,6 +173,10 @@ fn main() -> ExitCode {
         Cmd::Hook { host } => {
             // No async runtime: a hook has to be fast.
             hook::run(host.into());
+            return ExitCode::SUCCESS;
+        }
+        Cmd::Statusline => {
+            statusline::run();
             return ExitCode::SUCCESS;
         }
         Cmd::Plugin {
@@ -280,7 +287,7 @@ async fn real_main(command: Cmd) -> ExitCode {
                 ExitCode::FAILURE
             }
         }
-        Cmd::Hook { .. } | Cmd::Plugin { .. } | Cmd::Version => ExitCode::SUCCESS,
+        Cmd::Hook { .. } | Cmd::Statusline | Cmd::Plugin { .. } | Cmd::Version => ExitCode::SUCCESS,
     }
 }
 

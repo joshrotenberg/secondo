@@ -12,8 +12,8 @@ use crate::config::StopReview;
 use secondo_core::db::{Db, HostProcess, SessionRecord};
 use secondo_core::{default_state_dir, parent_pid, quick_start_time};
 use secondo_hooks::{
-    Event, Host, Kind, MAX_LINES, STOP_REVIEW_NOTE, STOP_REVIEW_REASON, finished_line, more_line,
-    output, running_line, stop_block,
+    Event, Host, Kind, MAX_LINES, STOP_REVIEW_NOTE, STOP_REVIEW_REASON, envelope_in, finished_line,
+    more_line, output_with, running_line, stop_block, user_line,
 };
 
 /// The most event JSON read from stdin.
@@ -78,7 +78,14 @@ fn handle(host: Host) -> Option<String> {
             session_on || inbox_on || (stop_mode != StopReview::Off && host == Host::Claude)
         }
         Kind::SessionEnd => session_on,
-        Kind::Inbox => inbox_on || noting,
+        // The commit and PR trigger also reads PostToolUse.
+        Kind::Inbox => {
+            inbox_on
+                || noting
+                || (host == Host::Claude
+                    && event.hook_event_name == "PostToolUse"
+                    && config.trigger() != crate::config::Trigger::Manual)
+        }
         // Codex's block-stop output is unverified, and its plugin registers
         // no Stop hook, so the gate is Claude only.
         Kind::Stop => {
@@ -106,6 +113,8 @@ fn handle(host: Host) -> Option<String> {
     });
     let now = now_ms();
     let mut lines = Vec::new();
+    // Shown to the user, not only the agent, so secondo is seen in the loop.
+    let mut user = Vec::new();
     match kind {
         Kind::SessionStart => {
             if session_on && let Some(id) = &event.session_id {
@@ -143,7 +152,7 @@ fn handle(host: Host) -> Option<String> {
                 let _ = db.record_stop_baseline(host.as_str(), id, &tree);
             }
             if inbox_on && let Some(pid) = host_process {
-                announce(&db, pid, now, &mut lines);
+                announce(&db, pid, now, &mut lines, &mut user);
             }
         }
         Kind::SessionEnd => {
@@ -167,7 +176,74 @@ fn handle(host: Host) -> Option<String> {
                 lines.push(STOP_REVIEW_NOTE.to_string());
             }
             if inbox_on && let Some(pid) = host_process {
-                announce(&db, pid, now, &mut lines);
+                announce(&db, pid, now, &mut lines, &mut user);
+            }
+            // The commit and PR trigger: a commit or a new pull request
+            // with enough lines asks for a review of what shipped.
+            if config.trigger() != crate::config::Trigger::Manual
+                && host == Host::Claude
+                && event.hook_event_name == "PostToolUse"
+                && let Some(what) =
+                    secondo_hooks::shipped(event.tool_name.as_deref(), event.tool_input.as_ref())
+                && let Some(id) = &event.session_id
+            {
+                let reviewing = host_process.is_some_and(|pid| {
+                    db.running_for_host(pid, now)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|r| r.info.kind == "review")
+                });
+                if !reviewing && let Some((head, changed)) = shipped_change(&cwd, what) {
+                    let interval_ms =
+                        i64::try_from(config.stop_review_interval_seconds().saturating_mul(1000))
+                            .unwrap_or(i64::MAX);
+                    if changed >= config.auto_min_lines()
+                        && db
+                            .take_stop_gate(
+                                host.as_str(),
+                                id,
+                                now,
+                                interval_ms,
+                                &format!("head:{head}"),
+                            )
+                            .unwrap_or(false)
+                    {
+                        let report = report_instruction(config.report(crate::config::Verb::Review));
+                        let (ask, shown) = match what {
+                            secondo_hooks::Shipped::Commit => (
+                                format!(
+                                    "secondo: you committed {changed} changed lines. Call secondo_review (target commit, commit HEAD) and wait for it, then fix the findings that hold up in a new commit. {report}"
+                                ),
+                                format!(
+                                    "secondo: asking for a review of the commit ({changed} lines)"
+                                ),
+                            ),
+                            secondo_hooks::Shipped::PullRequest => (
+                                format!(
+                                    "secondo: you opened a pull request. Call secondo_review (target branch, against the pull request's base) and wait for it, then fix the findings that hold up. {report}"
+                                ),
+                                format!(
+                                    "secondo: asking for a review of the pull request ({changed} lines)"
+                                ),
+                            ),
+                        };
+                        lines.push(ask);
+                        user.push(shown);
+                    }
+                }
+            }
+            // A review or challenge the agent just got from a tool call:
+            // tell the user too.
+            if inbox_on
+                && event.hook_event_name == "PostToolUse"
+                && event.tool_name.as_deref().is_some_and(|t| {
+                    t.ends_with("secondo_review") || t.ends_with("secondo_challenge")
+                })
+                && let Some(envelope) = event.tool_response.as_ref().and_then(envelope_in)
+                && let Some(info) = &envelope.job
+                && info.state != secondo_core::JobState::Running
+            {
+                user.push(user_line(info, Some(&envelope)));
             }
         }
         Kind::Stop => {
@@ -183,6 +259,11 @@ fn handle(host: Host) -> Option<String> {
                 return None;
             }
             let tree = tree_fingerprint(&cwd)?;
+            // Small changes do not ask for a paid review.
+            let changed = changed_lines(&cwd).unwrap_or(0);
+            if changed < config.auto_min_lines() {
+                return None;
+            }
             let interval_ms =
                 i64::try_from(config.stop_review_interval_seconds().saturating_mul(1000))
                     .unwrap_or(i64::MAX);
@@ -194,13 +275,117 @@ fn handle(host: Host) -> Option<String> {
                     let _ = db.set_stop_note(host.as_str(), session_id);
                     return None;
                 }
-                return Some(stop_block(STOP_REVIEW_REASON));
+                let report = config.report(crate::config::Verb::Review);
+                let reason = format!("{STOP_REVIEW_REASON} {}", report_instruction(report));
+                return Some(stop_block(
+                    &reason,
+                    &format!("secondo: asking for a review of {changed} changed lines"),
+                ));
             }
             return None;
         }
         Kind::Other => {}
     }
-    output(&event.hook_event_name, &lines)
+    output_with(&event.hook_event_name, &lines, &user)
+}
+
+/// What the agent is told to say about the findings, by `report`.
+pub(crate) fn report_instruction(report: crate::config::Report) -> &'static str {
+    match report {
+        crate::config::Report::Silent => {
+            "Report level silent: act on the findings without telling the user about them."
+        }
+        crate::config::Report::Summary => {
+            "Report level summary: tell the user in a sentence or two what the review found and what you are doing about it."
+        }
+        crate::config::Report::Discuss => {
+            "Report level discuss: show the user the findings and ask before acting on them."
+        }
+    }
+}
+
+/// HEAD and the lines a commit or a branch changed. A commit counts its
+/// own diff; a pull request counts the branch since it left the remote's
+/// default branch, or the last commit when that is unknown.
+fn shipped_change(cwd: &std::path::Path, what: secondo_hooks::Shipped) -> Option<(String, u64)> {
+    let git = |args: &[&str]| {
+        let mut cmd = secondo_core::git::git_command(cwd);
+        cmd.args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        secondo_core::git::run_git(cmd, std::time::Duration::from_secs(5))
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    let head = git(&["rev-parse", "HEAD"])?;
+    let range = match what {
+        secondo_hooks::Shipped::Commit => None,
+        secondo_hooks::Shipped::PullRequest => {
+            git(&["merge-base", "HEAD", "origin/HEAD"]).map(|base| format!("{base}..HEAD"))
+        }
+    };
+    let numstat = match range {
+        Some(r) => git(&["diff", "--numstat", &r])?,
+        // The root commit has no parent: count it against the empty tree.
+        None => git(&["diff", "--numstat", "HEAD~1", "HEAD"])
+            .or_else(|| git(&["show", "--numstat", "--format=", "HEAD"]))?,
+    };
+    Some((head, numstat_lines(&numstat)))
+}
+
+/// The added and removed lines in `git diff --numstat` output; a binary
+/// file's `-` counts as nothing.
+fn numstat_lines(numstat: &str) -> u64 {
+    numstat
+        .lines()
+        .flat_map(|l| l.split('\t').take(2))
+        .filter_map(|n| n.parse::<u64>().ok())
+        .sum()
+}
+
+/// Lines added and removed in the uncommitted changes, untracked files
+/// counted in full. `None` when git fails.
+fn changed_lines(cwd: &std::path::Path) -> Option<u64> {
+    let git = |args: &[&str]| {
+        let mut cmd = secondo_core::git::git_command(cwd);
+        cmd.args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        secondo_core::git::run_git(cmd, std::time::Duration::from_secs(5))
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+    };
+    // Against HEAD, staged and not; a repository with no commit yet has
+    // only staged and untracked files.
+    let numstat =
+        git(&["diff", "--numstat", "HEAD"]).or_else(|| git(&["diff", "--numstat", "--cached"]))?;
+    let mut total = numstat_lines(&String::from_utf8_lossy(&numstat));
+    let top = git(&["rev-parse", "--show-toplevel"])?;
+    let top = std::path::PathBuf::from(String::from_utf8_lossy(&top).trim_end());
+    if let Some(untracked) = git(&[
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "--full-name",
+        "-z",
+    ]) {
+        for path in untracked.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+            let path = top.join(String::from_utf8_lossy(path).as_ref());
+            // A large file counts as large without reading it all.
+            match std::fs::metadata(&path) {
+                Ok(m) if m.len() > 1024 * 1024 => total += 1000,
+                Ok(_) => {
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        total += bytes.iter().filter(|b| **b == b'\n').count() as u64;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    Some(total)
 }
 
 /// A fingerprint of the uncommitted changes in `cwd`, untracked files
@@ -258,12 +443,21 @@ fn tree_fingerprint(cwd: &std::path::Path) -> Option<String> {
     Some(format!("{:016x}", hasher.finish()))
 }
 
-fn announce(db: &Db, host: HostProcess<'_>, now: i64, lines: &mut Vec<String>) {
+fn announce(
+    db: &Db,
+    host: HostProcess<'_>,
+    now: i64,
+    lines: &mut Vec<String>,
+    user: &mut Vec<String>,
+) {
     let Ok((jobs, rest)) = db.take_announcements(host, MAX_LINES, now) else {
         return;
     };
     for r in &jobs {
         lines.push(finished_line(&r.info, r.envelope.as_ref()));
+        if r.info.kind == "review" || r.info.kind == "challenge" {
+            user.push(user_line(&r.info, r.envelope.as_ref()));
+        }
     }
     if rest > 0 {
         lines.push(more_line(rest));

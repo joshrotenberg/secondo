@@ -116,6 +116,13 @@ independent read. See
 A call waits up to `wait_seconds` (default 120). A job still running then is
 returned by ID and collected later with `secondo_job_result`.
 
+Reviews start when you ask (`/secondo:review`), or also automatically with
+`[review] trigger = "auto"`: at the end of a turn, after a commit and after
+`gh pr create`, past a size threshold (Claude Code). A line tells you when
+secondo asks for a review and when one comes back, and `[review] report`
+sets how much the agent says about the findings. Details:
+[docs/hooks.md](docs/hooks.md#review-triggers).
+
 ![secondo_challenge arguing against a plan to cache page() results by page number, returning a verdict, two findings and the assumptions it tested](https://raw.githubusercontent.com/joshrotenberg/secondo/main/docs/media/challenge.png)
 
 ### Without a plugin
@@ -166,7 +173,8 @@ environment variables are in [docs/configuration.md](docs/configuration.md).
   nothing is applied to your tree. Details: [docs/delegate.md](docs/delegate.md).
 - A repository's `.secondo.toml` cannot set `max_jobs`,
   `idle_timeout_seconds`, `allow_extra_args`, `allow_full_access`,
-  `branch_ttl_days` or the stop review gate. Those keys are user-file only.
+  `branch_ttl_days`, the stop review gate or the review trigger. Those keys
+  are user-file only.
   It can set `timeout_seconds`, models and effort.
 - Every paid tool runs a model on your account.
 

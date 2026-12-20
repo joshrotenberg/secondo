@@ -2254,7 +2254,7 @@ async fn stop_gate_sees_edits_in_new_directories_and_from_subdirectories() {
     let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
     std::fs::write(
         dir.path().join("config.toml"),
-        "[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\n",
+        "[review]\nauto_min_lines = 0\n[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\n",
     )
     .unwrap();
     let stop = |cwd: &Path| {
@@ -2302,7 +2302,7 @@ async fn stop_gate_ignores_changes_made_before_the_session() {
     let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
     std::fs::write(
         dir.path().join("config.toml"),
-        "[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\n",
+        "[review]\nauto_min_lines = 0\n[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\n",
     )
     .unwrap();
     let event = |name: &str| {
@@ -2328,7 +2328,7 @@ async fn stop_gate_ignores_changes_made_before_the_session() {
     // A huge interval still lets the first change after the baseline gate.
     std::fs::write(
         dir.path().join("config.toml"),
-        "[hooks]\nstop_review = true\nstop_review_interval_seconds = 18446744073709551615\n",
+        "[review]\nauto_min_lines = 0\n[hooks]\nstop_review = true\nstop_review_interval_seconds = 18446744073709551615\n",
     )
     .unwrap();
     let start = json!({"session_id": "s-3", "cwd": work, "hook_event_name": "SessionStart",
@@ -2343,7 +2343,7 @@ async fn stop_gate_ignores_changes_made_before_the_session() {
     );
     std::fs::write(
         dir.path().join("config.toml"),
-        "[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\n",
+        "[review]\nauto_min_lines = 0\n[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\n",
     )
     .unwrap();
 
@@ -2376,7 +2376,7 @@ async fn stop_gate_asks_for_a_review_once_and_only_when_on() {
 
     std::fs::write(
         dir.path().join("config.toml"),
-        "[hooks]\nstop_review = true\n",
+        "[review]\nauto_min_lines = 0\n[hooks]\nstop_review = true\n",
     )
     .unwrap();
     let (out, ok) = hook(dir.path(), "claude", &stop("s-1", false), &[]);
@@ -2397,7 +2397,7 @@ async fn stop_gate_asks_for_a_review_once_and_only_when_on() {
 
     std::fs::write(
         dir.path().join("config.toml"),
-        "[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\n",
+        "[review]\nauto_min_lines = 0\n[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\n",
     )
     .unwrap();
     let (out, _) = hook(dir.path(), "claude", &stop("s-1", false), &[]);
@@ -2425,6 +2425,105 @@ async fn stop_gate_asks_for_a_review_once_and_only_when_on() {
     git(&work, &["commit", "-q", "-am", "second"]);
     let (out, _) = hook(dir.path(), "claude", &stop("s-4", false), &[]);
     assert!(out.is_empty(), "nothing to review: {out}");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn trigger_auto_asks_for_reviews_past_the_size_threshold_and_tells_the_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[review]\ntrigger = \"auto\"\nauto_min_lines = 5\nreport = \"discuss\"\n\
+         [hooks]\nstop_review_interval_seconds = 0\n",
+    )
+    .unwrap();
+    let event = |name: &str, extra: Value| {
+        let mut e = json!({"session_id": "s-1", "cwd": work, "hook_event_name": name});
+        e.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        e
+    };
+    // A fresh session records the tree it started with.
+    hook(
+        dir.path(),
+        "claude",
+        &event("SessionStart", json!({"source": "startup"})),
+        &[],
+    );
+
+    std::fs::write(work.join("notes.txt"), "one line\n").unwrap();
+    let (out, ok) = hook(dir.path(), "claude", &event("Stop", json!({})), &[]);
+    assert!(ok && out.is_empty(), "under the threshold: {out}");
+
+    std::fs::write(work.join("notes.txt"), "a\nb\nc\nd\ne\nf\ng\nh\n").unwrap();
+    let (out, _) = hook(dir.path(), "claude", &event("Stop", json!({})), &[]);
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["decision"], "block", "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("discuss"), "{v}");
+    assert!(
+        v["systemMessage"]
+            .as_str()
+            .unwrap()
+            .starts_with("secondo: asking for a review"),
+        "{v}"
+    );
+
+    // A commit past the threshold asks for a review of that commit, once.
+    git(&work, &["commit", "-q", "-am", "eight lines"]);
+    let commit = event(
+        "PostToolUse",
+        json!({"tool_name": "Bash", "tool_input": {"command": "git add -A && git commit -m x"}}),
+    );
+    let (out, _) = hook(dir.path(), "claude", &commit, &[]);
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    let context = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(context.contains("target commit"), "{v}");
+    assert!(
+        v["systemMessage"].as_str().unwrap().contains("commit"),
+        "{v}"
+    );
+    let (out, _) = hook(dir.path(), "claude", &commit, &[]);
+    assert!(out.is_empty(), "the same commit asks once: {out}");
+    let (out, _) = hook(dir.path(), "codex", &commit, &[]);
+    assert!(out.is_empty(), "Claude Code only: {out}");
+
+    // Manual: no automatic review.
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[review]\nauto_min_lines = 0\n",
+    )
+    .unwrap();
+    std::fs::write(work.join("notes.txt"), "manual\n").unwrap();
+    let (out, _) = hook(dir.path(), "claude", &event("Stop", json!({})), &[]);
+    assert!(out.is_empty(), "manual by default: {out}");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn a_finished_review_from_a_tool_call_is_shown_to_the_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let envelope = json!({"ok": true,
+        "job": {"id": "j-1", "kind": "review", "state": "completed", "backend": "codex",
+            "workspace": work, "resolved": {"sandbox": "read_only", "mode": "cross"},
+            "created_at": "2026-12-20T00:00:00Z"},
+        "result": {"verdict": "needs_attention", "findings": [{"title": "t"}]}});
+    let event = json!({"session_id": "s-1", "cwd": work, "hook_event_name": "PostToolUse",
+        "tool_name": "mcp__plugin_secondo_secondo__secondo_review",
+        "tool_response": [{"type": "text", "text": envelope.to_string()}]});
+    let (out, ok) = hook(dir.path(), "claude", &event, &[]);
+    assert!(ok);
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(
+        v["systemMessage"], "secondo: j-1 review on codex (cross) completed: 1 finding",
+        "{v}"
+    );
     server.close().await;
 }
 
@@ -2613,7 +2712,7 @@ async fn stop_review_note_mode_suggests_a_review_on_the_next_prompt() {
     // The inbox is off: note mode still delivers on the next prompt.
     std::fs::write(
         dir.path().join("config.toml"),
-        "[hooks]\nstop_review = \"note\"\ninbox = false\n",
+        "[review]\nauto_min_lines = 0\n[hooks]\nstop_review = \"note\"\ninbox = false\n",
     )
     .unwrap();
     let stop = json!({"session_id": "s-1", "cwd": work, "hook_event_name": "Stop",
@@ -2738,7 +2837,7 @@ async fn stop_review_note_is_dropped_when_the_changes_are_gone() {
         std::fs::write(
             dir.path().join("config.toml"),
             format!(
-                "[hooks]\nstop_review = {mode}\nstop_review_interval_seconds = 0\ninbox = false\n"
+                "[review]\nauto_min_lines = 0\n[hooks]\nstop_review = {mode}\nstop_review_interval_seconds = 0\ninbox = false\n"
             ),
         )
         .unwrap();
@@ -2969,7 +3068,7 @@ async fn the_stop_hook_starts_no_fsmonitor() {
     let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
     std::fs::write(
         dir.path().join("config.toml"),
-        "[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\n",
+        "[review]\nauto_min_lines = 0\n[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\n",
     )
     .unwrap();
     let marker = dir.path().join("fsmonitor-ran");

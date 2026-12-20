@@ -89,5 +89,11 @@ that job's branch.
 - A review sees a snapshot of the changes, including untracked files, and
   never edits your files.
 - Report the verdict and the findings you agree with to the user; do not
-  paste the whole result.
+  paste the whole result. Follow the report level: the one a secondo hook
+  request names, else `reviews.report` (or `reviews.challenge_report`) from
+  `secondo_backends`.
+  - `silent`: act on the findings and say nothing about them.
+  - `summary` (the default): say in a sentence or two what was found and what
+    you are doing about it.
+  - `discuss`: show the findings and ask the user before acting on them.
 - If a tool returns an error with a `next_step`, follow it.
