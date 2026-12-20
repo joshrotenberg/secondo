@@ -12,7 +12,7 @@ pub fn schema(with_assumptions: bool) -> Value {
     let finding = json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["severity", "confidence", "verified", "title", "file", "line_start", "line_end", "body", "recommendation"],
+        "required": ["severity", "confidence", "verified", "title", "file", "line_start", "line_end", "body", "recommendation", "repeats"],
         "properties": {
             "severity": {"type": "string", "enum": ["critical", "high", "medium", "low"]},
             "confidence": {"type": "number", "description": "0 to 1"},
@@ -22,7 +22,8 @@ pub fn schema(with_assumptions: bool) -> Value {
             "line_start": {"type": ["integer", "null"]},
             "line_end": {"type": ["integer", "null"]},
             "body": {"type": "string"},
-            "recommendation": {"type": "string"}
+            "recommendation": {"type": "string"},
+            "repeats": {"type": ["string", "null"], "description": "The ID of an earlier dismissal this finding is the same problem as, from the list in the prompt; null otherwise"}
         }
     });
     let mut properties = json!({
@@ -120,8 +121,11 @@ fn title_words(title: &str) -> std::collections::BTreeSet<String> {
 /// name a file match. Either the fingerprint is the same, or the file is
 /// the same and the title is the same (case and spacing ignored), or the
 /// file and line range are the same and the titles share at least two
-/// thirds of their words. A different problem at the same lines, or one with a
-/// generic title elsewhere in the file, does not match.
+/// thirds of their words. A different problem at the same lines, or one
+/// with a generic title elsewhere in the file, does not match. Word counts
+/// cannot tell a reworded title from another problem ("Handle read errors",
+/// "Handle write errors"), so a reworded repeat is matched by the
+/// reviewer's `repeats` tag, in [`normalize`] (#366).
 pub fn matches_dismissal(finding: &Map<String, Value>, fp: &str, dismissal: &Value) -> bool {
     let file = finding
         .get("file")
@@ -161,6 +165,55 @@ pub fn matches_dismissal(finding: &Map<String, Value>, fp: &str, dismissal: &Val
     total > 0 && shared * 3 >= total * 2
 }
 
+/// The most earlier dismissals listed in a review prompt.
+const MAX_PROMPT_DISMISSALS: usize = 50;
+
+/// Tell the reviewer about earlier dismissals in the files under review,
+/// so it can tag a repeat with `repeats` however it words the title.
+pub fn push_dismissals(p: &mut String, dismissals: &[Value], files: &[String]) {
+    let text = |d: &Value, k: &str| d.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let listed: Vec<&Value> = dismissals
+        .iter()
+        .filter(|d| {
+            files
+                .iter()
+                .any(|f| d.get("file").and_then(Value::as_str) == Some(f))
+        })
+        .take(MAX_PROMPT_DISMISSALS)
+        .collect();
+    if listed.is_empty() {
+        return;
+    }
+    p.push_str(
+        "\nProblems in these files that were reported before and dismissed, each with its ID. \
+         Report a problem you find as usual. If it is the same problem as one of these (the \
+         same defect at the same place, however you word it), set `repeats` to that ID; for \
+         any other problem, even on the same lines, set `repeats` to null:\n",
+    );
+    for d in listed {
+        let lines = match (
+            d.get("line_start").and_then(Value::as_i64),
+            d.get("line_end").and_then(Value::as_i64),
+        ) {
+            (Some(a), Some(b)) => format!(":{a}-{b}"),
+            (Some(a), None) => format!(":{a}"),
+            _ => String::new(),
+        };
+        p.push_str(&format!(
+            "- {}: {}{} {}",
+            text(d, "fingerprint"),
+            text(d, "file"),
+            lines,
+            text(d, "title").replace('\n', " ")
+        ));
+        let note = text(d, "note");
+        if !note.is_empty() {
+            p.push_str(&format!(" (dismissed: {})", note.replace('\n', " ")));
+        }
+        p.push('\n');
+    }
+}
+
 /// Add IDs and fingerprints, move findings that match `dismissals` to
 /// `dismissed`, apply `max_findings`, and merge `extra` (such as coverage)
 /// into a structured result. Returns the result and warnings.
@@ -174,9 +227,14 @@ pub fn normalize(
     let mut dismissed: Vec<Value> = Vec::new();
     let mut none_left = false;
     if let Some(findings) = value.get_mut("findings").and_then(Value::as_array_mut) {
+        // `repeats` is for matching here; the fingerprint is taken without it.
+        let tags: Vec<Option<Value>> = findings
+            .iter_mut()
+            .map(|f| f.as_object_mut().and_then(|o| o.remove("repeats")))
+            .collect();
         if !dismissals.is_empty() {
             let all = std::mem::take(findings);
-            for mut finding in all {
+            for (mut finding, tag) in all.into_iter().zip(tags) {
                 let hit = finding.as_object().and_then(|obj| {
                     let fp = fingerprint(obj);
                     // An exact dismissal of this finding wins over a
@@ -185,9 +243,18 @@ pub fn normalize(
                         d.get("fingerprint").and_then(Value::as_str) == Some(fp.as_str())
                             && d.get("file") == obj.get("file")
                     };
+                    // The reviewer's tag, for a dismissal in the same file.
+                    let tagged = |d: &&Value| {
+                        tag.as_ref().and_then(Value::as_str).is_some_and(|id| {
+                            d.get("fingerprint").and_then(Value::as_str) == Some(id)
+                                && obj.get("file").and_then(Value::as_str).is_some()
+                                && d.get("file") == obj.get("file")
+                        })
+                    };
                     dismissals
                         .iter()
                         .find(exact)
+                        .or_else(|| dismissals.iter().find(tagged))
                         .or_else(|| dismissals.iter().find(|d| matches_dismissal(obj, &fp, d)))
                         .map(|d| (fp, d))
                 });
@@ -723,6 +790,62 @@ mod tests {
         assert_ne!(findings[0]["fingerprint"], findings[1]["fingerprint"]);
         assert_eq!(out["coverage"]["truncated"], false);
         assert_eq!(warnings.len(), 1);
+    }
+
+    /// A finding the reviewer tags as a repeat matches that dismissal in the
+    /// same file, whatever its title; the tag is not in the result.
+    #[test]
+    fn a_finding_tagged_as_a_repeat_is_dismissed() {
+        let dismissals = [json!({"file": "m.py", "line_start": 6, "line_end": 6,
+            "title": "avg adds 1 to the mean", "fingerprint": "abcdabcdabcdabcd",
+            "reason": "known"})];
+        let v = json!({"verdict": "needs_attention", "summary": "s", "findings": [
+            {"severity": "high", "title": "avg returns the mean plus 1", "file": "m.py",
+             "line_start": 6, "line_end": 6, "body": "b", "repeats": "abcdabcdabcdabcd"},
+            {"severity": "high", "title": "Mean is inflated", "file": "other.py",
+             "line_start": 6, "line_end": 6, "body": "b", "repeats": "abcdabcdabcdabcd"},
+            {"severity": "medium", "title": "avg raises ZeroDivisionError", "file": "m.py",
+             "line_start": 6, "line_end": 6, "body": "b", "repeats": null}
+        ]});
+        let (out, _) = normalize(v, None, &Map::new(), &dismissals);
+        let titles = |k: &str| -> Vec<String> {
+            out[k]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["title"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(titles("dismissed"), ["avg returns the mean plus 1"]);
+        assert_eq!(
+            titles("findings"),
+            ["Mean is inflated", "avg raises ZeroDivisionError"]
+        );
+        for k in ["findings", "dismissed"] {
+            for f in out[k].as_array().unwrap() {
+                assert!(f.get("repeats").is_none(), "{f}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_prompt_lists_dismissals_in_the_files_under_review() {
+        let dismissals = [
+            json!({"file": "m.py", "line_start": 6, "line_end": 6, "title": "avg adds 1",
+                   "fingerprint": "aaaa", "note": "tracked\nin #9"}),
+            json!({"file": "gone.py", "title": "elsewhere", "fingerprint": "bbbb"}),
+        ];
+        let mut p = String::new();
+        push_dismissals(&mut p, &dismissals, &["m.py".to_string()]);
+        assert!(
+            p.contains("- aaaa: m.py:6-6 avg adds 1 (dismissed: tracked in #9)\n"),
+            "{p}"
+        );
+        assert!(p.contains("`repeats`"));
+        assert!(!p.contains("bbbb"));
+        let mut none = String::new();
+        push_dismissals(&mut none, &dismissals, &["x.py".to_string()]);
+        assert!(none.is_empty());
     }
 
     #[test]
