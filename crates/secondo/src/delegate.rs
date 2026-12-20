@@ -486,7 +486,6 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     let worktree = match &cont {
         Some(c) => {
             let wt = sup.worktree_dir(&c.chain_root);
-            let earlier = sup.worktree_owner(&wt);
             if sup.claim_worktree(&wt, &id).is_err() {
                 let _ = std::fs::remove_dir_all(&dir);
                 return Err(ErrorInfo::new(
@@ -497,6 +496,9 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                     ),
                 ));
             }
+            // Read after claiming: the claim names, after this job, the
+            // owner found under the claim lock (#318).
+            let earlier = sup.worktree_owner(&wt);
             if wt.exists() {
                 // A leftover of a job that ended without removing it: its
                 // work is collected first, as cleanup would.
@@ -675,8 +677,14 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         .map_err(|e| e.to_string())
         .and_then(|text| std::fs::write(dir.join(COLLECT_PLAN), text).map_err(|e| e.to_string()));
     if let Err(e) = written {
-        git::remove_worktree(&start.repo_root, &start.worktree);
-        release(&claimed, &id);
+        match &claimed {
+            Some(path) => {
+                secondo_core::Supervisor::remove_claimed(path, &id, || {
+                    git::remove_worktree(&start.repo_root, &start.worktree);
+                });
+            }
+            None => git::remove_worktree(&start.repo_root, &start.worktree),
+        }
         let _ = std::fs::remove_dir_all(&dir);
         return Err(ErrorInfo::new(
             ErrorCode::Internal,
@@ -708,13 +716,15 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         let _ = std::fs::remove_dir_all(&finish_tmp);
         // A continuation whose claim another job took over (it expired
         // while this server was suspended, say) leaves that job's worktree.
-        if let Some(path) = &finish_claim
-            && !secondo_core::Supervisor::holds_claim(path, &finish_id)
-        {
-            return;
+        // The check and the removal hold the claim lock together (#318).
+        match &finish_claim {
+            Some(path) => {
+                secondo_core::Supervisor::remove_claimed(path, &finish_id, || {
+                    git::remove_worktree(&root, &wt);
+                });
+            }
+            None => git::remove_worktree(&root, &wt),
         }
-        git::remove_worktree(&root, &wt);
-        release(&finish_claim, &finish_id);
     }) as secondo_core::OnFinish;
     // While waiting for a slot, a continuation keeps its claim fresh, so
     // the claim does not expire and let another job take the worktree.

@@ -179,16 +179,47 @@ fn claim_file(worktree: &Path) -> PathBuf {
 /// lock, so a claimant that dies releases it. The file is never removed:
 /// unlinking it while another process holds or waits on it would split
 /// the lock. One empty file per worktree name is left in `claim-locks/`.
-/// Hold the claim lock for `worktree` until the returned file is dropped.
-fn lock_claim(worktree: &Path) -> Result<std::fs::File, String> {
-    let lock = std::fs::OpenOptions::new()
+fn open_claim_lock(worktree: &Path) -> Result<std::fs::File, String> {
+    let file = claim_lock_file(worktree);
+    std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(claim_lock_file(worktree))
-        .map_err(|e| e.to_string())?;
+        .open(file)
+        .map_err(|e| e.to_string())
+}
+
+/// Hold the claim lock for `worktree` until the returned file is dropped.
+#[cfg(test)]
+fn lock_claim(worktree: &Path) -> Result<std::fs::File, String> {
+    let lock = open_claim_lock(worktree)?;
     lock.lock().map_err(|e| e.to_string())?;
     Ok(lock)
+}
+
+/// [`try_lock_claim`], retried for up to 200 ms: a child process forked
+/// while the lock was held keeps it until it execs.
+fn try_lock_claim_briefly(worktree: &Path) -> Result<std::fs::File, String> {
+    let mut lock = try_lock_claim(worktree);
+    for _ in 0..20 {
+        if !lock.as_ref().is_err_and(|e| e == "in use") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        lock = try_lock_claim(worktree);
+    }
+    lock
+}
+
+/// Take the claim lock for `worktree` without waiting, held until the
+/// returned file is dropped: "in use" when it is held elsewhere.
+fn try_lock_claim(worktree: &Path) -> Result<std::fs::File, String> {
+    let lock = open_claim_lock(worktree)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => Err("in use".to_string()),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.to_string()),
+    }
 }
 
 /// In `claim-locks/` beside the worktrees directory, so nothing that
@@ -387,9 +418,20 @@ impl Supervisor {
         if let Ok(entries) = std::fs::read_dir(self.state_dir.join("worktrees")) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                // Claim files, and worktrees a live claim holds (a continued
-                // delegate job works under the earlier job's name).
-                if !path.is_dir() || self.worktree_claimed(&path) {
+                if !path.is_dir() {
+                    continue;
+                }
+                // The claim lock is held for the whole decision, from
+                // reading the owner and its record through collection,
+                // removal and the claim's release, so no claimant can come
+                // in between and nothing read here goes stale (#318). One
+                // held elsewhere means the worktree is busy.
+                let Ok(guard) = try_lock_claim(&path) else {
+                    continue;
+                };
+                // Worktrees a live claim holds (a continued delegate job
+                // works under the earlier job's name).
+                if self.worktree_claimed(&path) {
                     continue;
                 }
                 let claim = claim_file(&path);
@@ -435,7 +477,7 @@ impl Supervisor {
                         // Hold the worktree while collecting, so another
                         // server's cleanup or a continuation cannot take it.
                         let lock = format!("cleanup-{}", self.server_id);
-                        if self.claim_worktree(&path, &lock).is_err() {
+                        if self.claim_locked(&path, &lock, &guard).is_err() {
                             continue;
                         }
                         let keep = |envelope: &Envelope| {
@@ -467,6 +509,7 @@ impl Supervisor {
                 // The claim lock stays: unlinking it while a claimant holds
                 // it would let another lock a new file at the same path.
                 let _ = std::fs::remove_file(&claim);
+                drop(guard);
                 report.worktrees_removed += 1;
             }
         }
@@ -523,6 +566,17 @@ impl Supervisor {
     /// still starting, holds it. A claim left by a job that ended is taken
     /// over. Release it with [`Supervisor::release_worktree`].
     pub fn claim_worktree(&self, path: &Path, job_id: &str) -> Result<(), String> {
+        // One claimant at a time decides: without the lock, two could
+        // both find a claim stale and one replace the other's new claim.
+        // A lock held elsewhere (another claimant, or cleanup collecting
+        // the worktree) means it is in use.
+        let lock = try_lock_claim_briefly(path)?;
+        self.claim_locked(path, job_id, &lock)
+    }
+
+    /// [`Supervisor::claim_worktree`] for a caller already holding the
+    /// claim lock.
+    fn claim_locked(&self, path: &Path, job_id: &str, _lock: &std::fs::File) -> Result<(), String> {
         let claim = claim_file(path);
         if let Some(parent) = claim.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -530,9 +584,6 @@ impl Supervisor {
         // The job that worked here before stays named on the next line, so
         // its uncollected work is not lost if the new claimant goes away
         // before it is recorded.
-        // One claimant at a time decides: without the lock, two could
-        // both find a claim stale and one replace the other's new claim.
-        let _lock = lock_claim(path)?;
         if self.worktree_claimed(path) {
             return Err("in use".to_string());
         }
@@ -551,7 +602,25 @@ impl Supervisor {
                 let _ = std::fs::remove_file(&tmp);
                 e.to_string()
             })
-        // The lock is released when `lock` is dropped.
+    }
+
+    /// Run `remove` and release the claim, both under the claim lock, if
+    /// `job_id` still holds the claim on `path`. False, without running
+    /// `remove`, when another job took the claim over (#318).
+    ///
+    /// It does not wait for a lock held elsewhere: that is another
+    /// claimant, or cleanup collecting a claim that expired, so the
+    /// worktree is left to them.
+    pub fn remove_claimed(path: &Path, job_id: &str, remove: impl FnOnce()) -> bool {
+        let Ok(_lock) = try_lock_claim_briefly(path) else {
+            return false;
+        };
+        if !Self::holds_claim(path, job_id) {
+            return false;
+        }
+        remove();
+        let _ = std::fs::remove_file(claim_file(path));
+        true
     }
 
     /// Whether `job_id` still holds the claim on `path`: another job may
@@ -583,7 +652,7 @@ impl Supervisor {
     /// late or twice cannot drop it (#318).
     pub fn release_worktree(path: &Path, job_id: &str) {
         // Without the lock, leave the claim: it expires on its own.
-        if let Ok(_lock) = lock_claim(path)
+        if let Ok(_lock) = try_lock_claim_briefly(path)
             && Self::holds_claim(path, job_id)
         {
             let _ = std::fs::remove_file(claim_file(path));
@@ -1500,6 +1569,28 @@ fn pruned_envelope(record: &JobRecord, diff: &Path, deleted: bool) -> Option<Env
 #[cfg(test)]
 mod state_dir_tests {
     use super::*;
+
+    /// Removal on finish runs only for the claim's holder, and no one can
+    /// claim a worktree while its lock is held, as cleanup holds it while
+    /// collecting (#318).
+    #[test]
+    fn removal_needs_the_claim_and_a_held_lock_keeps_claimants_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let sup = Supervisor::open(SupervisorConfig::new(dir.path().join("state"))).unwrap();
+        let wt = dir.path().join("state/worktrees/j-a");
+        std::fs::create_dir_all(&wt).unwrap();
+        sup.claim_worktree(&wt, "j-new").unwrap();
+        let mut removed = false;
+        assert!(!Supervisor::remove_claimed(&wt, "j-old", || removed = true));
+        assert!(!removed && Supervisor::holds_claim(&wt, "j-new"));
+        assert!(Supervisor::remove_claimed(&wt, "j-new", || removed = true));
+        assert!(removed && !claim_file(&wt).exists());
+        let held = lock_claim(&wt).unwrap();
+        assert_eq!(sup.claim_worktree(&wt, "j-next"), Err("in use".to_string()));
+        drop(held);
+        let claimed = sup.claim_worktree(&wt, "j-next");
+        assert!(claimed.is_ok(), "{claimed:?}");
+    }
 
     /// Release and refresh act only on the caller's own claim (#318).
     #[test]
