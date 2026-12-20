@@ -200,18 +200,27 @@ impl Db {
         // Switching a new database to WAL while another process does the
         // same can return SQLITE_BUSY without waiting on the busy timeout
         // (#368), so setup is retried for as long as that timeout.
+        // Every wait, SQLite's and the pauses between tries, ends by one
+        // deadline.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut pause = Duration::from_millis(5);
         loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            conn.busy_timeout(left).map_err(err)?;
             match Self::setup(&conn) {
                 Ok(()) => break,
-                Err(e) if is_busy(&e) && std::time::Instant::now() < deadline => {
-                    std::thread::sleep(pause);
+                Err(e) if is_busy(&e) => {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return Err(err(e));
+                    }
+                    std::thread::sleep(pause.min(left));
                     pause = (pause * 2).min(Duration::from_millis(200));
                 }
                 Err(e) => return Err(err(e)),
             }
         }
+        conn.busy_timeout(Duration::from_secs(5)).map_err(err)?;
         Ok(Db {
             conn: Mutex::new(conn),
         })
@@ -989,7 +998,12 @@ mod tests {
     #[test]
     fn opening_a_new_database_from_many_processes_at_once_succeeds() {
         if let Some(path) = std::env::var_os("SECONDO_TEST_OPEN_DB") {
-            // A child: open, and report through the exit status.
+            // A child: wait for the release, open, and report through the
+            // exit status.
+            let go = Path::new(&path).with_extension("go");
+            while !go.exists() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             if let Err(e) = Db::open(Path::new(&path)) {
                 eprintln!("{e}");
                 std::process::exit(3);
@@ -1017,6 +1031,9 @@ mod tests {
                         .unwrap()
                 })
                 .collect();
+            // Released together once all are running.
+            std::thread::sleep(Duration::from_millis(200));
+            std::fs::write(path.with_extension("go"), "").unwrap();
             for child in children {
                 let out = child.wait_with_output().unwrap();
                 if !out.status.success() {
