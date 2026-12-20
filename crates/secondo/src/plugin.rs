@@ -379,9 +379,16 @@ fn act_on(
     if let Some(s @ (Scope::Project | Scope::Local)) = scope
         && claude_declared(s) != Some(false)
     {
+        // A scope whose settings are the same file (CLAUDE_CONFIG_DIR set
+        // to the project's .claude) loses its declaration with this one.
+        let file = claude_settings(s);
         let another = [Scope::User, Scope::Project, Scope::Local]
             .into_iter()
             .filter(|&o| o != s)
+            .filter(|&o| match (claude_settings(o), &file) {
+                (Some(a), Some(b)) => !same_dir(&a, b),
+                _ => true,
+            })
             .any(|o| claude_declared(o) == Some(true));
         if !others_left || another {
             marketplace_steps.push(remove(s));
@@ -431,20 +438,15 @@ fn act_on(
 /// `extraKnownMarketplaces` wins over its alias `additionalMarketplaces`.
 /// `None` when that cannot be told.
 fn claude_declared(scope: Scope) -> Option<bool> {
-    let path = match scope {
-        Scope::User => crate::hosts::SetupPaths::from_env()
-            .claude_dir?
-            .join("settings.json"),
-        Scope::Project => std::env::current_dir().ok()?.join(".claude/settings.json"),
-        Scope::Local => {
-            local_settings_dir(std::env::current_dir().ok()?).join(".claude/settings.local.json")
-        }
-    };
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
+    let path = claude_settings(scope)?;
+    // Only a regular file is read: a FIFO would block.
+    match std::fs::metadata(&path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return None,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
         Err(_) => return None,
-    };
+    }
+    let text = std::fs::read_to_string(path).ok()?;
     let value = serde_json::from_str::<serde_json::Value>(&text).ok()?;
     let table = match value.get("extraKnownMarketplaces") {
         Some(t) => t,
@@ -453,11 +455,26 @@ fn claude_declared(scope: Scope) -> Option<bool> {
     Some(table.get(MARKETPLACE_NAME).is_some())
 }
 
+/// Whether two paths name the same file or directory.
 fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     }
+}
+
+/// The settings file Claude Code uses for `scope` here; see
+/// [`claude_declared`].
+fn claude_settings(scope: Scope) -> Option<PathBuf> {
+    Some(match scope {
+        Scope::User => crate::hosts::SetupPaths::from_env()
+            .claude_dir?
+            .join("settings.json"),
+        Scope::Project => std::env::current_dir().ok()?.join(".claude/settings.json"),
+        Scope::Local => {
+            local_settings_dir(std::env::current_dir().ok()?).join(".claude/settings.local.json")
+        }
+    })
 }
 
 /// Where Claude Code keeps the local settings for `cwd`; see

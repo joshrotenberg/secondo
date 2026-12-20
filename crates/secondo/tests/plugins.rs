@@ -530,14 +530,28 @@ fn plugin_uninstall_all_hosts_and_scope() {
     // declarations go.
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(repo.join("sub")).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&repo)
+    // Fixture git, kept apart from the caller's repository, hooks and
+    // signing.
+    let git_in = |cwd: &std::path::Path, args: &[&std::ffi::OsStr]| {
+        let ok = Command::new("git")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(cwd)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
             .status()
             .unwrap()
-            .success()
-    );
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git_in(&repo, &["init".as_ref(), "-q".as_ref()]);
     // On Windows Claude Code keeps them beside the project settings.
     let local_dir = if cfg!(windows) {
         repo.join("sub")
@@ -630,33 +644,19 @@ fn plugin_uninstall_all_hosts_and_scope() {
     };
 
     // From a linked worktree the local settings are the main checkout's.
-    assert!(
-        Command::new("git")
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "i"
-            ])
-            .current_dir(&repo)
-            .status()
-            .unwrap()
-            .success()
+    git_in(
+        &repo,
+        &["commit", "-q", "--allow-empty", "-m", "i"].map(std::ffi::OsStr::new),
     );
     let wt = dir.path().join("repo-wt");
-    assert!(
-        Command::new("git")
-            .args(["worktree", "add", "-q"])
-            .arg(&wt)
-            .current_dir(&repo)
-            .status()
-            .unwrap()
-            .success()
+    git_in(
+        &repo,
+        &[
+            "worktree".as_ref(),
+            "add".as_ref(),
+            "-q".as_ref(),
+            wt.as_os_str(),
+        ],
     );
     let stdout = dry(&wt, &["--scope", "local"]);
     if cfg!(windows) {
