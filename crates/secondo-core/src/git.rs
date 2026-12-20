@@ -2016,11 +2016,13 @@ const FINGERPRINT_READ_MAX: u64 = 8 * 1024 * 1024;
 /// plus warnings: recorded when copying, so collection can recognize a
 /// copy's content elsewhere after the caller changed or removed the
 /// original (#323). A file with CRLF line endings also gets the id of its
-/// LF form, as git may store or check it out converted. The warnings name
-/// files that could not be fingerprinted.
+/// LF form, as git may store or check it out converted, and a copied
+/// symlink with a target at least as long gets the id of its target, which
+/// is its blob in git. The warnings name files that could not be
+/// fingerprinted.
 pub fn copy_fingerprints(start: &DelegateStart, copied: &[PathBuf]) -> (Vec<String>, Vec<String>) {
-    fn walk(p: &Path, out: &mut Vec<PathBuf>) {
-        if out.len() >= COPY_MAX_FILES {
+    fn walk(p: &Path, out: &mut Vec<PathBuf>, links: &mut Vec<PathBuf>) {
+        if out.len() + links.len() >= COPY_MAX_FILES {
             return;
         }
         let Ok(meta) = std::fs::symlink_metadata(p) else {
@@ -2028,17 +2030,20 @@ pub fn copy_fingerprints(start: &DelegateStart, copied: &[PathBuf]) -> (Vec<Stri
         };
         if meta.is_file() && meta.len() >= MIN_MATCH_BYTES {
             out.push(p.to_path_buf());
+        } else if meta.file_type().is_symlink() {
+            links.push(p.to_path_buf());
         } else if meta.is_dir()
             && let Ok(entries) = std::fs::read_dir(p)
         {
             for e in entries.flatten() {
-                walk(&e.path(), out);
+                walk(&e.path(), out, links);
             }
         }
     }
     let mut files = Vec::new();
+    let mut links = Vec::new();
     for rel in copied {
-        walk(&start.worktree.join(rel), &mut files);
+        walk(&start.worktree.join(rel), &mut files, &mut links);
     }
     let raw = |args: &[&str], input: Option<&[u8]>| git_raw(&start.repo_root, args, &[], input);
     let refs: Vec<&PathBuf> = files.iter().collect();
@@ -2050,7 +2055,8 @@ pub fn copy_fingerprints(start: &DelegateStart, copied: &[PathBuf]) -> (Vec<Stri
             None => missed.push(path),
         }
     }
-    // LF forms of CRLF files, written aside to hash them in one call.
+    // LF forms of CRLF files, and symlink targets, written aside to hash
+    // them in one call.
     let aside = std::env::temp_dir().join(format!("secondo-lf-{}", uuid::Uuid::new_v4()));
     let mut lf = Vec::new();
     for path in &files {
@@ -2070,6 +2076,23 @@ pub fn copy_fingerprints(start: &DelegateStart, copied: &[PathBuf]) -> (Vec<Stri
         }
         let to = aside.join(lf.len().to_string());
         if std::fs::create_dir_all(&aside).is_ok() && std::fs::write(&to, converted).is_ok() {
+            lf.push(to);
+        }
+    }
+    // Symlink targets as git stores them: the target's bytes.
+    for link in &links {
+        let Ok(target) = std::fs::read_link(link) else {
+            continue;
+        };
+        #[cfg(unix)]
+        let bytes = std::os::unix::ffi::OsStrExt::as_bytes(target.as_os_str()).to_vec();
+        #[cfg(not(unix))]
+        let bytes = target.to_string_lossy().replace('\\', "/").into_bytes();
+        if (bytes.len() as u64) < MIN_MATCH_BYTES {
+            continue;
+        }
+        let to = aside.join(lf.len().to_string());
+        if std::fs::create_dir_all(&aside).is_ok() && std::fs::write(&to, bytes).is_ok() {
             lf.push(to);
         }
     }
@@ -3832,6 +3855,41 @@ mod tests {
             "{warnings:?}"
         );
         assert!(!wt.join("cache").exists());
+        remove_worktree(repo.path(), &wt);
+    }
+
+    /// A copied symlink moved out of its ignored directory stays out of
+    /// the result, matched by its target (#323).
+    #[cfg(unix)]
+    #[test]
+    fn a_moved_copied_symlink_stays_out_of_the_result() {
+        let repo = repo();
+        std::fs::write(repo.path().join(".gitignore"), "cache/\n").unwrap();
+        run(repo.path(), &["add", ".gitignore"]);
+        run(repo.path(), &["commit", "-q", "-m", "ignore"]);
+        std::fs::create_dir(repo.path().join("cache")).unwrap();
+        std::os::unix::fs::symlink(
+            "some/relative/target-path.txt",
+            repo.path().join("cache/link"),
+        )
+        .unwrap();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        let (copied, _) = copy_ignored(&start, repo.path(), &[PathBuf::from("cache")], &[]);
+        let (copied_blobs, warnings) = copy_fingerprints(&start, &copied);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(copied_blobs.len(), 1, "{copied_blobs:?}");
+        let start = DelegateStart {
+            copied,
+            copied_blobs,
+            ..start
+        };
+        std::fs::rename(wt.join("cache/link"), wt.join("moved-link")).unwrap();
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+        let changes =
+            collect_delegate(&start, "secondo/j-link", "m", &job.join("diff.patch")).unwrap();
+        assert_eq!(changes.left_out_copies_elsewhere, vec!["moved-link"]);
+        assert_eq!(changes.changed_files, vec!["b.txt"]);
         remove_worktree(repo.path(), &wt);
     }
 
