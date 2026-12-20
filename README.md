@@ -46,7 +46,6 @@ Then check the setup:
 secondo doctor
 ```
 
-If the releases page lists no release yet, use the source install.
 
 `secondo doctor` reports which backend CLIs are installed, their versions and
 whether they are signed in. It runs only each CLI's `--version` and status
@@ -328,8 +327,7 @@ config with `[hooks] session = false` or `inbox = false`.
   again for the same uncommitted changes. With `stop_review = "note"` the
   stop is not blocked: the next prompt in that session gets one line
   suggesting `secondo_review`, under the same rules, even with the inbox
-  hook off. The Codex plugin does not register it until Codex's block-stop
-  output is verified.
+  hook off. The Codex plugin does not register it.
 
 ## Configuration
 
