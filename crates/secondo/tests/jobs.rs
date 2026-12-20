@@ -2735,6 +2735,46 @@ async fn delegate_copies_ignored_paths_into_the_worktree() {
     assert!(warnings.contains("`absent` does not exist"), "{warnings}");
     // The run emptied .gitignore; the copies still stay out of the commit.
     assert!(files.contains(".gitignore"), "{envelope}");
+    assert_eq!(
+        envelope["result"]["worktree_copy"],
+        json!([".env", "node_modules", "notes.txt", "absent"]),
+        "{envelope}"
+    );
+
+    // A continuation copies the same paths again without being told. (The
+    // job above unignored .env, so start one that keeps .gitignore.)
+    std::fs::write(
+        dir.path().join("secondo-fake-codex.script"),
+        format!("#version codex-cli 0.177.4\n#write notes.txt=first\n{CODEX_FIXTURE}"),
+    )
+    .unwrap();
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "first", "workspace": work, "worktree_copy": [".env"]}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    let first_id = envelope["job"]["id"].as_str().unwrap().to_string();
+    std::fs::write(
+        dir.path().join("secondo-fake-codex.script"),
+        format!("#version codex-cli 0.177.4\n#copy .env=seen-again.txt\n{CODEX_FIXTURE}"),
+    )
+    .unwrap();
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "again", "continue_from": first_id}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    let branch = envelope["result"]["branch"].as_str().unwrap();
+    assert_eq!(
+        git(&work, &["show", &format!("{branch}:seen-again.txt")]),
+        "TOKEN=fake\n"
+    );
+    let stdin = server.file("secondo-fake-codex.stdin").unwrap();
+    assert!(stdin.contains("were copied again"), "{stdin}");
 
     // From a base whose .gitignore does not ignore .env, it is not copied.
     let first = git(&work, &["rev-list", "--max-parents=0", "HEAD"]);

@@ -141,6 +141,8 @@ struct Continuation {
     /// The earlier job's own start, for `take`.
     origin_base: String,
     origin_includes_uncommitted: bool,
+    /// The `worktree_copy` paths the earlier job asked for, copied again.
+    worktree_copy: Vec<String>,
 }
 
 fn continuation(
@@ -249,18 +251,30 @@ fn continuation(
         origin_base,
         origin_includes_uncommitted,
         commit,
+        worktree_copy: result["worktree_copy"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.as_str().map(str::to_string))
+            .collect(),
     })
 }
 
 /// The prompt for a continuation, which runs at `dir`: the chain's first
 /// worktree path, which the earlier job's ID does not name.
-fn continue_prompt(dir: &Path, task: &str, context: Option<&str>) -> String {
+fn continue_prompt(dir: &Path, task: &str, context: Option<&str>, copied: bool) -> String {
+    let ignored = if copied {
+        "Ignored files you made earlier are not here; the ignored paths copied in for the \
+         earlier run were copied again from the workspace."
+    } else {
+        "Ignored files you made earlier are not here."
+    };
     let mut p = format!(
         "This continues your earlier work on this task. You are in a fresh temporary git \
          worktree; your working directory is {}, the same path as before, and it holds your \
-         earlier changes as committed. Ignored files you made earlier \
-         are not here. Make the change described below. Do not commit, push or create \
-         branches. End with a short summary of what you changed and what you checked.\n\n\
+         earlier changes as committed. {ignored} Make the change described below. Do not \
+         commit, push or create branches. End with a short summary of what you changed and \
+         what you checked.\n\n\
          ## Task\n\n",
         dir.display()
     );
@@ -354,8 +368,16 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         check_sandbox_version(backend, &program).await?;
     }
     let defaults = config.backend_defaults(Verb::Delegate, backend);
-    let mut copy_paths = config.worktree_copy();
-    for p in input.worktree_copy.unwrap_or_default() {
+    // A continuation copies again what the earlier job asked for.
+    let mut copy_paths: Vec<String> = Vec::new();
+    for p in cont
+        .as_ref()
+        .map(|c| c.worktree_copy.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .chain(config.worktree_copy())
+        .chain(input.worktree_copy.unwrap_or_default())
+    {
         if !copy_paths.contains(&p) {
             copy_paths.push(p);
         }
@@ -462,6 +484,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                 &run_dir,
                 &input.task,
                 packed.with_context(input.context.as_deref()).as_deref(),
+                !start.copied.is_empty(),
             ),
             None => prompt(
                 &input.task,
@@ -508,6 +531,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     });
     let diff_path = dir.join("diff.patch");
     let job_id = id.clone();
+    let result_copy = copy_paths.clone();
     let after_run = Box::new(move |envelope: &mut Envelope| {
         if let Some(job_dir) = diff_path.parent() {
             record_commands(backend, job_dir, &job_id, envelope);
@@ -515,6 +539,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         collect(
             &collect_start,
             origin.as_ref(),
+            &result_copy,
             &branch,
             &job_id,
             &diff_path,
@@ -611,6 +636,7 @@ fn record_commands(backend: BackendKind, job_dir: &Path, job_id: &str, envelope:
 fn collect(
     start: &DelegateStart,
     origin: Option<&Origin>,
+    worktree_copy: &[String],
     branch: &str,
     job_id: &str,
     diff_path: &Path,
@@ -680,6 +706,8 @@ fn collect(
                 "chain_root": origin.map(|o| &o.chain_root),
                 "chain_base": origin.map(|o| &o.base),
                 "chain_includes_uncommitted": origin.map(|o| o.includes_uncommitted),
+                // As asked, so a continuation copies them again.
+                "worktree_copy": (!worktree_copy.is_empty()).then_some(worktree_copy),
             })
         }
         Err(e) => {

@@ -242,7 +242,10 @@ workspace or names `.git` is refused. A path that the job's base commit does
 not ignore, that has tracked files, or whose place in the worktree is taken
 is skipped with a warning. Copies never go in the job's commit, even if the
 run edits `.gitignore`. Inside a copied directory only files, directories
-and, on Unix, symlinks are copied.
+and, on Unix, symlinks are copied. The result lists the paths asked for as
+`worktree_copy`, and a `continue_from` job copies them again (plus any it
+adds), checked against the earlier job's result: a path that result no
+longer ignores is skipped with a warning.
 
 When the job ends, secondo commits what is left in the worktree to the branch
 `secondo/<job-id>`, removes the worktree and keeps the branch. The result adds
