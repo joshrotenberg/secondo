@@ -237,43 +237,95 @@ pub enum Shipped {
     },
 }
 
-/// Whether a `Bash` tool call made a commit or opened a pull request,
-/// from the command's words. A dry run, `--help`, `gh pr create --web`, a
-/// `--head` or `--repo` elsewhere, and `git -C` (another checkout) are not
-/// counted; the caller still checks that a commit or a pull request was
-/// made.
-pub fn shipped(tool_name: Option<&str>, tool_input: Option<&Value>) -> Option<Shipped> {
-    if tool_name != Some("Bash") {
-        return None;
+/// The simple commands in a shell line, as words: quotes group words and
+/// hide separators, and `&`, `;`, `|` and newlines split commands. Lines
+/// after a heredoc start are its body, not commands, and are dropped.
+fn simple_commands(line: &str) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut heredoc = false;
+    let mut chars = line.chars().peekable();
+    let end_word = |words: &mut Vec<String>, word: &mut String, in_word: &mut bool| {
+        if *in_word {
+            words.push(std::mem::take(word));
+            *in_word = false;
+        }
+    };
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => word.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                in_word = true;
+            }
+            (None, '\\') => {
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                    in_word = true;
+                }
+            }
+            (None, '&' | ';' | '|' | '\n') => {
+                end_word(&mut words, &mut word, &mut in_word);
+                if !words.is_empty() {
+                    heredoc |= words.iter().any(|w| w.starts_with("<<"));
+                    commands.push(std::mem::take(&mut words));
+                }
+                if c == '\n' && heredoc {
+                    return commands;
+                }
+            }
+            (None, c) if c.is_whitespace() => end_word(&mut words, &mut word, &mut in_word),
+            (None, c) => {
+                word.push(c);
+                in_word = true;
+            }
+        }
     }
-    let command = tool_input?.get("command")?.as_str()?;
-    if [
-        "--dry-run",
-        "--help",
-        "--web",
-        "--head",
-        "--repo",
-        " -H ",
-        " -R ",
-        " -w ",
-    ]
-    .iter()
-    .any(|w| command.contains(w))
-    {
-        return None;
+    end_word(&mut words, &mut word, &mut in_word);
+    if !words.is_empty() {
+        commands.push(words);
     }
-    // Each simple command in a chain such as `git add -A && git commit -m x`.
-    let mut found = None;
-    for part in command.split(['&', ';', '|', '\n']) {
-        let words: Vec<&str> = part.split_whitespace().collect();
-        let at = |i: usize| words.get(i).copied();
-        // `git -C dir commit` and the like: the subcommand is the first
-        // word after `git` that is not an option or an option's value.
+    commands
+}
+
+/// What a `Bash` tool call may have shipped: each `git commit` and
+/// `gh pr create` in it, from the command's words. Not counted: a dry run
+/// or `--help`; `git -C` (another checkout); `gh pr create` with `--web`,
+/// `--head` or `--repo`, since the branch may not be this one. The caller
+/// still checks that a commit or a pull request was made.
+pub fn shipped(tool_name: Option<&str>, tool_input: Option<&Value>) -> Vec<Shipped> {
+    let Some(command) = tool_input
+        .and_then(|i| i.get("command"))
+        .and_then(Value::as_str)
+        .filter(|_| tool_name == Some("Bash"))
+    else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for words in simple_commands(command) {
+        let at = |i: usize| words.get(i).map(String::as_str);
+        let has = |flags: &[&str]| {
+            words.iter().any(|w| {
+                flags
+                    .iter()
+                    .any(|f| w == f || (f.starts_with("--") && w.starts_with(&format!("{f}="))))
+            })
+        };
+        if has(&["--dry-run", "--help", "-h"]) {
+            continue;
+        }
+        // The subcommand is the first word after `git` that is not an
+        // option or an option's value.
         if at(0) == Some("git") {
             let mut i = 1;
             while let Some(w) = at(i) {
                 if w == "-C" {
                     // Another checkout: its HEAD is not this one's.
+                    i = usize::MAX;
                     break;
                 } else if w == "-c" {
                     i += 2;
@@ -283,18 +335,25 @@ pub fn shipped(tool_name: Option<&str>, tool_input: Option<&Value>) -> Option<Sh
                     break;
                 }
             }
-            if at(i) == Some("commit") {
-                found = Some(Shipped::Commit);
+            if at(i) == Some("commit") && !found.contains(&Shipped::Commit) {
+                found.push(Shipped::Commit);
             }
         }
-        if at(0) == Some("gh") && at(1) == Some("pr") && at(2) == Some("create") {
+        if at(0) == Some("gh")
+            && at(1) == Some("pr")
+            && at(2) == Some("create")
+            && !has(&["--web", "-w", "--head", "-H", "--repo", "-R"])
+        {
             let base = words
                 .iter()
-                .position(|w| *w == "--base" || *w == "-B")
-                .and_then(|i| at(i + 1))
-                .or_else(|| words.iter().find_map(|w| w.strip_prefix("--base=")))
-                .map(|b| b.trim_matches(['"', '\'']).to_string());
-            return Some(Shipped::PullRequest { base });
+                .position(|w| w == "--base" || w == "-B")
+                .and_then(|i| at(i + 1).map(str::to_string))
+                .or_else(|| {
+                    words
+                        .iter()
+                        .find_map(|w| w.strip_prefix("--base=").map(str::to_string))
+                });
+            found.push(Shipped::PullRequest { base });
         }
     }
     found
@@ -481,36 +540,46 @@ mod tests {
     #[test]
     fn shipped_reads_commits_and_new_pull_requests() {
         let bash = |c: &str| shipped(Some("Bash"), Some(&json!({"command": c})));
-        assert_eq!(bash("git commit -m x"), Some(Shipped::Commit));
-        assert_eq!(
-            bash("git add -A && git commit -qm x"),
-            Some(Shipped::Commit)
-        );
-        assert_eq!(bash("git -C ../repo commit -am x"), None);
-        assert_eq!(
-            bash("git -c user.name=a commit -m x"),
-            Some(Shipped::Commit)
-        );
-        assert_eq!(
-            bash("git push && gh pr create --draft"),
-            Some(Shipped::PullRequest { base: None })
-        );
+        let commit = vec![Shipped::Commit];
+        let pr = |base: Option<&str>| Shipped::PullRequest {
+            base: base.map(str::to_string),
+        };
+        assert_eq!(bash("git commit -m x"), commit);
+        assert_eq!(bash("git add -A && git commit -qm x"), commit);
+        assert_eq!(bash("git -c user.name=a commit -m x"), commit);
+        assert_eq!(bash("git -C ../repo commit -am x"), vec![]);
+        assert_eq!(bash("git push && gh pr create --draft"), vec![pr(None)]);
         assert_eq!(
             bash("gh pr create --base release -t x"),
-            Some(Shipped::PullRequest {
-                base: Some("release".into())
-            })
+            vec![pr(Some("release"))]
         );
-        assert_eq!(bash("gh pr create --web"), None);
-        assert_eq!(bash("gh pr create --head other"), None);
-        assert_eq!(bash("git commit --dry-run"), None);
-        assert_eq!(bash("gh pr create --help"), None);
-        assert_eq!(bash("git log --grep commit"), None);
-        assert_eq!(bash("echo git commit"), None);
-        assert_eq!(bash("gh pr view"), None);
+        assert_eq!(
+            bash("gh pr create --base=release"),
+            vec![pr(Some("release"))]
+        );
+        // Both, so each is weighed on its own.
+        assert_eq!(
+            bash("git commit -m x && git push && gh pr create -t y"),
+            vec![Shipped::Commit, pr(None)]
+        );
+        // Flags inside a message or body are text, not options.
+        assert_eq!(bash("git commit -m 'fix: document --help output'"), commit);
+        assert_eq!(
+            bash("gh pr create -t x --body \"see --head and --repo; ok\""),
+            vec![pr(None)]
+        );
+        assert_eq!(bash("git commit --dry-run"), vec![]);
+        assert_eq!(bash("gh pr create --help"), vec![]);
+        assert_eq!(bash("gh pr create --web"), vec![]);
+        assert_eq!(bash("gh pr create --head other"), vec![]);
+        assert_eq!(bash("git log --grep commit"), vec![]);
+        assert_eq!(bash("echo git commit"), vec![]);
+        assert_eq!(bash("gh pr view"), vec![]);
+        // A heredoc body is not a command.
+        assert_eq!(bash("cat <<'EOF' > notes\ngit commit -m x\nEOF"), vec![]);
         assert_eq!(
             shipped(Some("Edit"), Some(&json!({"command": "git commit"}))),
-            None
+            vec![]
         );
     }
 

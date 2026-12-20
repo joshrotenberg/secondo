@@ -2473,10 +2473,26 @@ async fn trigger_auto_asks_for_reviews_past_the_size_threshold_and_tells_the_use
 
     // A commit past the threshold asks for a review of that commit, once.
     git(&work, &["commit", "-q", "-am", "eight lines"]);
-    let commit = event(
-        "PostToolUse",
-        json!({"tool_name": "Bash", "tool_input": {"command": "git add -A && git commit -m x"}}),
-    );
+    let short = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"])
+            .current_dir(&work)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let commit_with = |stdout: &str| {
+        event(
+            "PostToolUse",
+            json!({"tool_name": "Bash",
+                "tool_input": {"command": "git add -A && git commit -m x"},
+                "tool_response": {"stdout": stdout, "stderr": ""}}),
+        )
+    };
+    let (out, _) = hook(dir.path(), "claude", &commit_with("nothing to commit"), &[]);
+    assert!(out.is_empty(), "no commit made: {out}");
+    let commit = commit_with(&format!("[main {}] x\n 1 file changed", short.trim()));
     let (out, _) = hook(dir.path(), "claude", &commit, &[]);
     let v: Value = serde_json::from_str(out.trim()).unwrap();
     let context = v["hookSpecificOutput"]["additionalContext"]

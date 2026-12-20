@@ -50,14 +50,19 @@ config with `[hooks] session = false` or `inbox = false`.
   The user can still ask at any time.
   - **The end of a turn.** The stop gate is on, as `stop_review = true` is.
     `[hooks] stop_review`, when set, wins.
-  - **A commit.** A `Bash` tool call that runs `git commit` and leaves a
-    HEAD committed in the last two minutes adds a request to review that
-    commit (`target commit`) to the agent's context. The turn is not
-    blocked. `git -C <dir> commit` (another checkout) is not counted.
+  - **A commit.** A `Bash` tool call that runs `git commit` and prints
+    HEAD's short ID (as `git commit` does unless `-q`) adds a request to
+    review that commit (`target commit`) to the agent's context. The turn is
+    not blocked. `git -C <dir> commit` (another checkout) is not counted.
   - **A new pull request.** A `Bash` tool call that runs `gh pr create` and
     prints the pull request's URL asks for a review of the branch against
-    `origin/<base>` (from `--base`, else `origin/HEAD`). `--web`, `--head`
-    and `--repo` are not counted, since the branch may not be this one.
+    `origin/<base>`: `--base`, else the branch's `gh-merge-base` setting
+    (as `gh` uses it), else `origin/HEAD`. `--web`, `--head` and `--repo`
+    are not counted, since the branch may not be this one.
+
+  A command that commits and opens a pull request is weighed for each. Words
+  inside quotes (a commit message, a pull request body) and heredoc bodies
+  are not read as commands or options.
 
 Each automatic request needs at least `[review] auto_min_lines` changed lines
 (default 20). For the stop gate that counts the uncommitted changes against

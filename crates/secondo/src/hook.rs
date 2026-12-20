@@ -179,42 +179,45 @@ fn handle(host: Host) -> Option<String> {
                 announce(&db, pid, now, &mut lines, &mut user);
             }
             // The commit and PR trigger: a commit or a new pull request
-            // with enough lines asks for a review of what shipped.
+            // with enough lines asks for a review of what shipped. Each is
+            // weighed on its own.
             if config.trigger() != crate::config::Trigger::Manual
                 && host == Host::Claude
                 && event.hook_event_name == "PostToolUse"
-                && let Some(what) =
-                    secondo_hooks::shipped(event.tool_name.as_deref(), event.tool_input.as_ref())
-                // A pull request needs its URL in the output; a commit, a
-                // HEAD made in the last two minutes (checked below).
-                && (what == secondo_hooks::Shipped::Commit
-                    || event
-                        .tool_response
-                        .as_ref()
-                        .is_some_and(|r| r.to_string().contains("/pull/")))
                 && let Some(id) = &event.session_id
             {
-                let reviewing = host_process.is_some_and(|pid| {
-                    db.running_for_host(pid, now)
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|r| r.info.kind == "review")
-                });
-                if !reviewing && let Some((head, changed)) = shipped_change(&cwd, &what, now) {
+                let output = event
+                    .tool_response
+                    .as_ref()
+                    .map(serde_json::Value::to_string)
+                    .unwrap_or_default();
+                let shipped =
+                    secondo_hooks::shipped(event.tool_name.as_deref(), event.tool_input.as_ref());
+                let reviewing = !shipped.is_empty()
+                    && host_process.is_some_and(|pid| {
+                        db.running_for_host(pid, now)
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|r| r.info.kind == "review")
+                    });
+                for what in shipped.iter().filter(|_| !reviewing) {
+                    let Some(change) = shipped_change(&cwd, what, &output) else {
+                        continue;
+                    };
                     let interval_ms =
                         i64::try_from(config.stop_review_interval_seconds().saturating_mul(1000))
                             .unwrap_or(i64::MAX);
                     // Commits and pull requests each keep their own record,
                     // apart from the stop gate's: a commit review does not
                     // hold back the review of the pull request it opens.
-                    let (slot, key) = match &what {
-                        secondo_hooks::Shipped::Commit => ("commit", format!("commit:{head}")),
-                        secondo_hooks::Shipped::PullRequest { base } => {
-                            ("pr", format!("pr:{head}:{}", base.as_deref().unwrap_or("")))
+                    let (slot, key) = match what {
+                        secondo_hooks::Shipped::Commit => ("commit", change.head.clone()),
+                        secondo_hooks::Shipped::PullRequest { .. } => {
+                            ("pr", format!("{}:{}", change.head, change.base))
                         }
                     };
-                    if changed >= config.auto_min_lines()
-                        && db
+                    if change.lines < config.auto_min_lines()
+                        || !db
                             .take_stop_gate(
                                 host.as_str(),
                                 &format!("{id}#{slot}"),
@@ -224,32 +227,28 @@ fn handle(host: Host) -> Option<String> {
                             )
                             .unwrap_or(false)
                     {
-                        let report = report_instruction(config.report(crate::config::Verb::Review));
-                        let (ask, shown) = match what {
-                            secondo_hooks::Shipped::Commit => (
-                                format!(
-                                    "secondo: you committed {changed} changed lines. Call secondo_review (target commit, commit HEAD) and wait for it, then fix the findings that hold up in a new commit. {report}"
-                                ),
-                                format!(
-                                    "secondo: asking for a review of the commit ({changed} lines)"
-                                ),
-                            ),
-                            secondo_hooks::Shipped::PullRequest { base } => (
-                                format!(
-                                    "secondo: you opened a pull request. Call secondo_review (target branch, base {}) and wait for it, then fix the findings that hold up. {report}",
-                                    base.as_deref()
-                                        .map_or("origin/HEAD".to_string(), |b| format!(
-                                            "origin/{b}"
-                                        ))
-                                ),
-                                format!(
-                                    "secondo: asking for a review of the pull request ({changed} lines)"
-                                ),
-                            ),
-                        };
-                        lines.push(ask);
-                        user.push(shown);
+                        continue;
                     }
+                    let report = report_instruction(config.report(crate::config::Verb::Review));
+                    let n = change.lines;
+                    let (ask, shown) = match what {
+                        secondo_hooks::Shipped::Commit => (
+                            format!(
+                                "secondo: you committed {n} changed lines. Call secondo_review (target commit, commit {}) and wait for it, then fix the findings that hold up in a new commit. {report}",
+                                change.head
+                            ),
+                            format!("secondo: asking for a review of the commit ({n} lines)"),
+                        ),
+                        secondo_hooks::Shipped::PullRequest { .. } => (
+                            format!(
+                                "secondo: you opened a pull request. Call secondo_review (target branch, base {}) and wait for it, then fix the findings that hold up. {report}",
+                                change.base
+                            ),
+                            format!("secondo: asking for a review of the pull request ({n} lines)"),
+                        ),
+                    };
+                    lines.push(ask);
+                    user.push(shown);
                 }
             }
             // A review or challenge the agent just got from a tool call:
@@ -327,15 +326,30 @@ pub(crate) fn report_instruction(report: crate::config::Report) -> &'static str 
     }
 }
 
-/// HEAD and the lines a commit or a branch changed. A commit counts its
-/// own diff, and only a HEAD committed in the last two minutes counts; a
-/// pull request counts the branch since its merge base with the named base
-/// on `origin`, else `origin/HEAD`. `None` when that cannot be told.
+/// What a commit or a pull request changed.
+struct Change {
+    /// The commit: HEAD.
+    head: String,
+    /// For a pull request, the base it is measured against.
+    base: String,
+    /// Lines added and removed.
+    lines: u64,
+}
+
+/// What a commit or a pull request changed, or `None` when it cannot be
+/// told or nothing shipped.
+///
+/// A commit counts only when the command's output names HEAD's short ID,
+/// as `git commit` prints it (a quiet commit is not counted), and is
+/// measured by its own diff. A pull request counts only when the output
+/// shows its URL, and is measured from its merge base with
+/// `origin/<base>`: `--base`, else the branch's `gh-merge-base` setting
+/// (as `gh` uses it), else `origin/HEAD`.
 fn shipped_change(
     cwd: &std::path::Path,
     what: &secondo_hooks::Shipped,
-    now_ms: i64,
-) -> Option<(String, u64)> {
+    output: &str,
+) -> Option<Change> {
     let git = |args: &[&str]| {
         let mut cmd = secondo_core::git::git_command(cwd);
         cmd.args(args)
@@ -347,29 +361,44 @@ fn shipped_change(
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
     };
     let head = git(&["rev-parse", "HEAD"])?;
-    let range = match what {
+    match what {
         secondo_hooks::Shipped::Commit => {
-            let at: i64 = git(&["log", "-1", "--format=%ct", "HEAD"])?.parse().ok()?;
-            if now_ms / 1000 - at > 120 {
+            let short = git(&["rev-parse", "--short", "HEAD"])?;
+            if !output.contains(&format!(" {short}]")) {
                 return None;
             }
-            None
+            // The root commit has no parent: count it against the empty tree.
+            let numstat = git(&["diff", "--numstat", "HEAD~1", "HEAD"])
+                .or_else(|| git(&["show", "--numstat", "--format=", "HEAD"]))?;
+            Some(Change {
+                head,
+                base: String::new(),
+                lines: numstat_lines(&numstat),
+            })
         }
         secondo_hooks::Shipped::PullRequest { base } => {
-            let base = base
-                .as_deref()
-                .map_or("origin/HEAD".to_string(), |b| format!("origin/{b}"));
+            if !output.contains("/pull/") {
+                return None;
+            }
+            let base = match base {
+                Some(b) => b.clone(),
+                None => {
+                    let branch = git(&["symbolic-ref", "--short", "HEAD"]);
+                    branch
+                        .and_then(|b| git(&["config", &format!("branch.{b}.gh-merge-base")]))
+                        .unwrap_or_else(|| "HEAD".into())
+                }
+            };
+            let base = format!("origin/{base}");
             let merge_base = git(&["merge-base", "HEAD", &base])?;
-            Some(format!("{merge_base}..HEAD"))
+            let numstat = git(&["diff", "--numstat", &format!("{merge_base}..HEAD")])?;
+            Some(Change {
+                head,
+                base,
+                lines: numstat_lines(&numstat),
+            })
         }
-    };
-    let numstat = match range {
-        Some(r) => git(&["diff", "--numstat", &r])?,
-        // The root commit has no parent: count it against the empty tree.
-        None => git(&["diff", "--numstat", "HEAD~1", "HEAD"])
-            .or_else(|| git(&["show", "--numstat", "--format=", "HEAD"]))?,
-    };
-    Some((head, numstat_lines(&numstat)))
+    }
 }
 
 /// The added and removed lines in `git diff --numstat` output; a binary
