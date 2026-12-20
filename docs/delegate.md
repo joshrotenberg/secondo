@@ -23,7 +23,10 @@ write anywhere in the worktree.
   its own temporary directory, `/tmp/claude-<uid>` (it sets `TMPDIR` there),
   which other Claude Code sessions on the machine share; secondo cannot
   narrow that. On Windows, where that sandbox does not exist, Bash is not
-  allowed and the result says so.
+  allowed and the result says so. The job is shown only Read, Grep, Glob,
+  Edit, Write, NotebookEdit and Bash: no subagents, no web tools, and none
+  of the tools that schedule or start work outside the worktree. Extra
+  arguments that set the tools or the permission mode lift that list.
 
 Neither agent can stage or commit in the worktree; secondo commits the
 changes to the job branch. `sandbox: "inherit"` leaves sandboxing to the
