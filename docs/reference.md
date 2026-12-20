@@ -129,6 +129,14 @@ up: a call can hold for `wait_for_slot_seconds` and then `wait_seconds`.
 A call cancelled by the client, or a server that is shutting down, stops
 waiting and starts nothing.
 
+Each result reports the model in `job.resolved.model` and the tokens in
+`usage` (`input_tokens`, `output_tokens`, `cached_input_tokens`, and
+`cost_usd` when the CLI reports it). Secondo sets no default model: with no
+`model` argument or setting, the CLI's own default runs. That is the model
+Claude Code reports when it starts, or for Codex the model its
+`config.toml` names (the profile's, then the top-level one); it is absent
+when Codex's config names none.
+
 ## Reviews
 
 A review reads a snapshot, not the live tree. Secondo records the changes as a

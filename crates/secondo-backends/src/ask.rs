@@ -524,7 +524,10 @@ pub(crate) fn codex_native_review(req: NativeReviewRequest) -> AskJob {
         drop_pairs(&mut args, &CODEX_READ_ONLY);
     }
     let resolved = Resolved {
-        model: req.model.clone(),
+        model: req
+            .model
+            .clone()
+            .or_else(|| codex_configured_model(req.codex_home.as_deref(), req.profile.as_deref())),
         effort: req.effort.clone(),
         profile: req.profile.clone(),
         sandbox: sandbox_name(req.inherit_sandbox),
@@ -645,8 +648,16 @@ pub fn ask_job(req: AskRequest) -> AskJob {
 /// What every ask job starts from: the resolved settings, the result shape
 /// and the warnings so far.
 fn common(req: &AskRequest) -> (Resolved, Shape, Vec<String>) {
+    // Claude Code reports its model when it starts; Codex does not, so a
+    // Codex job records the model its config names.
+    let model = req.model.clone().or_else(|| match req.backend {
+        BackendKind::Codex => {
+            codex_configured_model(req.codex_home.as_deref(), req.profile.as_deref())
+        }
+        BackendKind::Claude => None,
+    });
     let resolved = Resolved {
-        model: req.model.clone(),
+        model,
         effort: req.effort.clone(),
         profile: req.profile.clone(),
         sandbox: req
@@ -934,6 +945,41 @@ pub(crate) fn codex_resume_args(
     args.push(thread_id.into());
     args.push("-".into());
     args
+}
+
+/// The model Codex's `config.toml` names for a run with `profile`: the
+/// profile's `model`, else the top-level `model`. With no profile given,
+/// the config's own `profile` key picks one. `None` when the config names
+/// none (Codex's built-in default) or cannot be read.
+pub(crate) fn codex_configured_model(
+    codex_home: Option<&Path>,
+    profile: Option<&str>,
+) -> Option<String> {
+    let home = codex_home.map(Path::to_path_buf).or_else(|| {
+        std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| secondo_core::home_dir().map(|h| h.join(".codex")))
+    })?;
+    let text = std::fs::read_to_string(home.join("config.toml")).ok()?;
+    configured_model_in(&text, profile)
+}
+
+pub(crate) fn configured_model_in(config: &str, profile: Option<&str>) -> Option<String> {
+    let value = config.parse::<toml::Table>().ok()?;
+    let profile = profile
+        .map(str::to_string)
+        .or_else(|| value.get("profile")?.as_str().map(str::to_string));
+    profile
+        .and_then(|p| {
+            value
+                .get("profiles")?
+                .get(&p)?
+                .get("model")?
+                .as_str()
+                .map(str::to_string)
+        })
+        .or_else(|| value.get("model")?.as_str().map(str::to_string))
 }
 
 /// Names of MCP entries in Codex's `config.toml` that run secondo. Codex
@@ -1481,6 +1527,21 @@ impl OutputParser for CodexParser {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn codex_model_comes_from_the_profile_then_the_top_level() {
+        let config = "model = \"top\"\nprofile = \"work\"\n[profiles.work]\nmodel = \"work-model\"\n[profiles.fast]\neffort = \"low\"\n";
+        assert_eq!(
+            configured_model_in(config, None).as_deref(),
+            Some("work-model")
+        );
+        assert_eq!(
+            configured_model_in(config, Some("fast")).as_deref(),
+            Some("top")
+        );
+        assert_eq!(configured_model_in("", None), None);
+        assert_eq!(configured_model_in("not toml [", None), None);
+    }
     use super::*;
 
     const CLAUDE: &str = include_str!("../fixtures/claude-2.1.353-ask.jsonl");
@@ -1934,15 +1995,24 @@ command = 'C:\tools\secondo.exe'
         assert!(claude.contains("--add-dir"));
         assert!(claude.ends_with("--no-session-persistence"));
 
-        let codex = ask_job(AskRequest {
+        // A Codex job records the model its config names; Claude Code
+        // reports its own when it starts.
+        std::fs::create_dir_all(dir.path().join("codex-home")).unwrap();
+        std::fs::write(
+            dir.path().join("codex-home/config.toml"),
+            "model = \"from-config\"\n",
+        )
+        .unwrap();
+        assert_eq!(ask_job(base.clone()).resolved.model, None);
+        let job = ask_job(AskRequest {
             protect: Vec::new(),
             write_root: None,
             tmp_dir: None,
             backend: BackendKind::Codex,
             ..base
-        })
-        .spec
-        .args;
+        });
+        assert_eq!(job.resolved.model.as_deref(), Some("from-config"));
+        let codex = job.spec.args;
         let joined = codex.join(" ");
         assert!(joined.contains("--output-schema"));
         assert!(joined.contains("--ephemeral"));
