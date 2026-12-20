@@ -2911,15 +2911,26 @@ async fn delegate_copies_what_worktreeinclude_lists() {
         .await;
     assert!(!is_error, "{envelope}");
     let branch = envelope["result"]["branch"].as_str().unwrap();
-    for (file, want) in [
-        ("seen-env.txt", "TOKEN=fake\n"),
-        ("seen-pkg.txt", "x\n"),
-        ("seen-log.txt", "log\n"),
-        ("cache1.dat", "made by the run\n"),
-    ] {
-        assert_eq!(git(&work, &["show", &format!("{branch}:{file}")]), want);
-    }
+    assert_eq!(
+        git(&work, &["show", &format!("{branch}:cache1.dat")]),
+        "made by the run\n"
+    );
+    // The run saw the copies: it wrote their content to new names, which
+    // are put back to the base because they hold a copy's content (#307).
     let files = envelope["result"]["changed_files"].to_string();
+    let put_back = envelope["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w.as_str())
+        .find(|w| w.starts_with("put back to the base"))
+        .unwrap_or_default()
+        .to_string();
+    for seen in ["seen-env.txt", "seen-pkg.txt", "seen-log.txt"] {
+        assert!(put_back.contains(seen), "{envelope}");
+        assert!(!files.contains(seen), "{envelope}");
+    }
+    assert!(!put_back.contains("seen-top"), "{envelope}");
     assert!(
         !files.contains("node_modules") && !files.contains("top.log"),
         "{envelope}"
@@ -3015,21 +3026,23 @@ async fn delegate_copies_ignored_paths_into_the_worktree() {
         .await;
     assert!(!is_error, "{envelope}");
     let files = envelope["result"]["changed_files"].to_string();
-    assert!(
-        files.contains("seen-env.txt") && files.contains("seen-pkg.txt"),
-        "{envelope}"
-    );
-    // Copies of ignored paths never reach the branch.
+    // Copies of ignored paths never reach the branch, under their own
+    // names or, holding the same content, under others (#307).
     assert!(
         !files.contains(".env\"") && !files.contains("node_modules"),
         "{envelope}"
     );
-    let branch = envelope["result"]["branch"].as_str().unwrap();
-    assert_eq!(
-        git(&work, &["show", &format!("{branch}:seen-env.txt")]),
-        "TOKEN=fake\n"
+    assert!(
+        !files.contains("seen-env.txt") && !files.contains("seen-pkg.txt"),
+        "{envelope}"
     );
     let warnings = envelope["warnings"].to_string();
+    assert!(
+        warnings.contains("put back to the base 2 file(s)")
+            && warnings.contains("seen-env.txt")
+            && warnings.contains("seen-pkg.txt"),
+        "{warnings}"
+    );
     assert!(
         warnings.contains("`notes.txt` is not ignored"),
         "{warnings}"
@@ -3088,10 +3101,11 @@ async fn delegate_copies_ignored_paths_into_the_worktree() {
         )
         .await;
     assert!(!is_error, "{envelope}");
-    let branch = envelope["result"]["branch"].as_str().unwrap();
-    assert_eq!(
-        git(&work, &["show", &format!("{branch}:seen-again.txt")]),
-        "TOKEN=fake\n"
+    // The copy was there: the run wrote its content to a new name, which
+    // is put back to the base (#307).
+    assert!(
+        envelope["warnings"].to_string().contains("seen-again.txt"),
+        "{envelope}"
     );
     let stdin = server.file("secondo-fake-codex.stdin").unwrap();
     assert!(

@@ -893,6 +893,10 @@ pub struct DelegateChanges {
     /// and that would otherwise have been committed, left out because
     /// copies never go in the commit. Relative to the repository root.
     pub left_out_under_copies: Vec<String>,
+    /// Staged files outside the `worktree_copy` paths that held a copied
+    /// file's content, or that a case-insensitive volume names like a copy,
+    /// put back to the base. Relative to the repository root.
+    pub left_out_copies_elsewhere: Vec<String>,
 }
 
 /// Remove every `.git` file or directory below `wt` except its own. A run
@@ -1418,6 +1422,7 @@ pub fn collect_delegate(
     // Copies from worktree_copy never go in the commit, even if the run
     // changed .gitignore. Nothing under them was tracked at the base.
     let mut left_out_under_copies = Vec::new();
+    let mut left_out_copies_elsewhere = Vec::new();
     if !start.copied.is_empty() {
         // Copied names are paths, not patterns: `cache[1].dat` must not
         // match a `cache1.dat` the run made. They go in batches, so a long
@@ -1457,6 +1462,60 @@ pub fn collect_delegate(
             args.extend(batch.iter().map(String::as_str));
             run_wt(&args, &literal).map_err(|e| fail("git rm --cached failed", e))?;
         }
+        // A copy can also reach the tree under another name: moved by the
+        // run, or spelled in another case on a volume that ignores case.
+        // Staged files holding a copied file's content, or named like a
+        // copy but for case where git ignores it, go back to the base.
+        let raw = |args: &[&str], input: Option<&[u8]>| {
+            let envs = in_wt(&literal);
+            let envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            git_raw(wt, args, &envs, input)
+        };
+        let ignore_case =
+            run_wt(&["config", "--bool", "core.ignoreCase"], &[]).is_ok_and(|v| v.trim() == "true");
+        let lower: Vec<String> = paths.iter().map(|p| p.to_lowercase()).collect();
+        let staged = raw(
+            &[
+                "diff",
+                "--cached",
+                "--raw",
+                "--no-abbrev",
+                "-z",
+                "--no-renames",
+                &start.base,
+            ],
+            None,
+        )
+        .map_err(|e| fail("git diff --cached failed", e))?;
+        let mut entries = Vec::new();
+        let mut fields = staged.split(|&b| b == 0);
+        while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
+            let meta = String::from_utf8_lossy(meta);
+            let blob = meta.split_whitespace().nth(3).unwrap_or("").to_string();
+            entries.push((String::from_utf8_lossy(path).into_owned(), blob));
+        }
+        let copied_blobs = copied_blob_ids(root, &start.copied, &entries, &raw);
+        let mut moved = Vec::new();
+        for (path, new_blob) in entries {
+            let by_content = new_blob != EMPTY_BLOB && copied_blobs.contains(&new_blob);
+            let by_case = ignore_case && {
+                let p = path.to_lowercase();
+                lower.iter().any(|c| {
+                    p == *c
+                        || p.strip_prefix(c.as_str())
+                            .is_some_and(|r| r.starts_with('/'))
+                })
+            };
+            if by_content || by_case {
+                moved.push(path);
+            }
+        }
+        for chunk in moved.chunks(200) {
+            let mut args = vec!["reset", "-q", &start.base, "--"];
+            args.extend(chunk.iter().map(String::as_str));
+            run_wt(&args, &literal).map_err(|e| fail("git reset failed", e))?;
+        }
+        left_out_copies_elsewhere = moved;
     }
     // Leave out links into the caller's .git, home directory and so on, so
     // taking the result cannot create them: a new one is unstaged, a
@@ -1559,6 +1618,7 @@ pub fn collect_delegate(
             removed_symlinks,
             unresolved_links,
             left_out_under_copies,
+            left_out_copies_elsewhere,
             ..DelegateChanges::default()
         });
     }
@@ -1578,6 +1638,7 @@ pub fn collect_delegate(
         unresolved_links,
         squashed: own_commits_touch_links || own_history,
         left_out_under_copies,
+        left_out_copies_elsewhere,
     })
 }
 
@@ -1598,6 +1659,79 @@ fn git_spelling(p: &Path) -> String {
     } else {
         s.into_owned()
     }
+}
+
+/// git's id of the empty blob: an empty copied file matches every empty
+/// file, so it is not used to recognize copies.
+const EMPTY_BLOB: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+
+/// Runs git in the worktree with raw input and output.
+type RawGit<'a> = dyn Fn(&[&str], Option<&[u8]>) -> Result<Vec<u8>, String> + 'a;
+
+/// git's blob ids of the regular files under `copied` in the caller's tree
+/// at `root` (what was copied, if the caller has not changed them since)
+/// that could equal a staged blob: only files of a staged blob's size are
+/// hashed, so a large copied tree costs a walk, not a hash of every file.
+/// At most [`COPY_MAX_FILES`] files are looked at.
+fn copied_blob_ids(
+    root: &Path,
+    copied: &[PathBuf],
+    staged: &[(String, String)],
+    raw: &RawGit,
+) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    let mut input = Vec::new();
+    for (_, blob) in staged {
+        if blob.len() >= 40 && blob.bytes().any(|b| b != b'0') && blob != EMPTY_BLOB {
+            input.extend_from_slice(blob.as_bytes());
+            input.push(b'\n');
+        }
+    }
+    if input.is_empty() {
+        return ids;
+    }
+    let Ok(out) = raw(&["cat-file", "--batch-check=%(objectsize)"], Some(&input)) else {
+        return ids;
+    };
+    let sizes: std::collections::HashSet<u64> = String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect();
+    let mut seen = 0;
+    let mut files = Vec::new();
+    let mut stack: Vec<PathBuf> = copied.iter().map(|p| root.join(p)).collect();
+    while let Some(p) = stack.pop() {
+        if seen >= COPY_MAX_FILES {
+            break;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.is_file() {
+            seen += 1;
+            if sizes.contains(&meta.len()) {
+                files.push(p);
+            }
+        } else if meta.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&p)
+        {
+            stack.extend(entries.flatten().map(|e| e.path()));
+        }
+    }
+    for chunk in files.chunks(1000) {
+        let mut input = Vec::new();
+        for f in chunk {
+            input.extend_from_slice(f.to_string_lossy().as_bytes());
+            input.push(b'\n');
+        }
+        if let Ok(out) = raw(
+            &["hash-object", "--no-filters", "--stdin-paths"],
+            Some(&input),
+        ) {
+            ids.extend(String::from_utf8_lossy(&out).lines().map(str::to_string));
+        }
+    }
+    ids
 }
 
 /// Bytes of copied paths per git call at collection, well under Windows'
@@ -3101,6 +3235,48 @@ mod tests {
             2,
             "one parent: {parents}"
         );
+        remove_worktree(repo.path(), &wt);
+    }
+
+    #[test]
+    fn a_copy_moved_or_renamed_in_case_stays_out_of_the_result() {
+        let repo = repo();
+        std::fs::write(repo.path().join(".gitignore"), ".env\ncache/\n").unwrap();
+        run(repo.path(), &["add", ".gitignore"]);
+        run(repo.path(), &["commit", "-q", "-m", "ignore"]);
+        std::fs::write(repo.path().join(".env"), "SECRET=1\n").unwrap();
+        std::fs::create_dir_all(repo.path().join("cache")).unwrap();
+        std::fs::write(repo.path().join("cache/data"), "cached\n").unwrap();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
+        let (copied, _) = copy_ignored(&start, &[PathBuf::from(".env"), PathBuf::from("cache")]);
+        assert_eq!(copied.len(), 2, "{copied:?}");
+        let start = DelegateStart { copied, ..start };
+        // The run moves the copy to a tracked name and makes its own change.
+        std::fs::rename(wt.join(".env"), wt.join("local-settings")).unwrap();
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+        // Where git ignores case, a file the run puts in a copied
+        // directory spelled in another case is the copy's too. Only a
+        // volume that keeps case apart can hold both spellings here.
+        run(&wt, &["config", "core.ignoreCase", "true"]);
+        let case_sensitive = !wt.join("CACHE").exists();
+        if case_sensitive {
+            std::fs::create_dir(wt.join("CACHE")).unwrap();
+            std::fs::write(wt.join("CACHE/new.txt"), "made by the run\n").unwrap();
+        }
+
+        let changes =
+            collect_delegate(&start, "secondo/j-moved", "m", &job.join("diff.patch")).unwrap();
+        let mut elsewhere = changes.left_out_copies_elsewhere.clone();
+        elsewhere.sort();
+        let mut want = vec!["local-settings"];
+        if case_sensitive {
+            want.insert(0, "CACHE/new.txt");
+        }
+        assert_eq!(elsewhere, want);
+        assert_eq!(changes.changed_files, vec!["b.txt"]);
+        let patch = std::fs::read_to_string(job.join("diff.patch")).unwrap();
+        assert!(!patch.contains("SECRET"), "{patch}");
         remove_worktree(repo.path(), &wt);
     }
 

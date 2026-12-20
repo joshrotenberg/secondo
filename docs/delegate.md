@@ -45,7 +45,11 @@ is skipped with a warning. Copies never go in the job's commit, even if the
 run edits `.gitignore`. Files the run creates or changes under a copied
 path are left out too: those that would otherwise have been committed
 (the run unignored or force-added them) are named in a warning, and those
-that stay ignored are dropped like any ignored file. Inside a copied
+that stay ignored are dropped like any ignored file. A file elsewhere that
+holds a copied file's content (the run moved or copied it), or, where git
+ignores case, a copied path spelled in another case, goes back to its base
+version, named in a warning. Content is matched against the copies as they
+are in the workspace at collection. Inside a copied
 directory only files, directories and, on Unix, symlinks are copied. The
 result lists the paths the call asked for as `worktree_copy`, and a
 `continue_from` job copies them again (plus any it adds, and the config's
