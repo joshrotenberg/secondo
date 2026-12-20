@@ -269,6 +269,39 @@ fn parent_map() -> impl Fn(u32) -> Option<u32> {
     |_| None
 }
 
+/// Stop the process group led by `pid` as a backend's guard does: SIGTERM,
+/// then SIGKILL if the group is still there 5 s later. The wait runs in a
+/// detached shell, so it outlives this process. SIGKILL at once would let a
+/// backend die before it stops the commands it started in their own process
+/// groups (#344).
+#[cfg(unix)]
+pub fn stop_group(pid: u32) {
+    use std::os::unix::process::CommandExt;
+    // As the guard's script in process.rs, after its wait for EOF.
+    const STOP_SCRIPT: &str = "trap '' INT HUP TERM; \
+        kill -TERM \"-$1\" 2>/dev/null || exit 0; i=0; \
+        while [ $i -lt 10 ]; do kill -0 \"-$1\" 2>/dev/null || exit 0; sleep 0.5; i=$((i+1)); done; \
+        kill -KILL \"-$1\" 2>/dev/null";
+    let spawned = std::process::Command::new("/bin/sh")
+        .args(["-c", STOP_SCRIPT, "secondo-stop", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn();
+    match spawned {
+        // Reaped here while this process lives; init reaps it after.
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(_) => kill_group(pid),
+    }
+}
+
+/// Nothing to do elsewhere.
+#[cfg(not(unix))]
+pub fn stop_group(_pid: u32) {}
+
 /// Kill the process group led by `pid`.
 #[cfg(unix)]
 pub fn kill_group(pid: u32) {
@@ -292,6 +325,42 @@ pub fn parent_pid() -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    /// A group is asked to stop with SIGTERM, so it can clean up, and is
+    /// killed only if it ignores that (#344).
+    #[cfg(unix)]
+    #[test]
+    fn stop_group_terms_first_and_kills_a_group_that_ignores_it() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("termed");
+        let polite = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "trap 'touch \"$0\"; exit 0' TERM; while :; do sleep 0.1; done",
+                marker.to_str().unwrap(),
+            ])
+            .process_group(0)
+            .spawn();
+        let mut polite = polite.unwrap();
+        let mut stubborn = std::process::Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; while :; do sleep 0.1; done"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        super::stop_group(polite.id());
+        super::stop_group(stubborn.id());
+        polite.wait().unwrap();
+        assert!(marker.exists(), "the group did not get SIGTERM");
+        let started = std::time::Instant::now();
+        let status = stubborn.wait().unwrap();
+        assert!(
+            std::os::unix::process::ExitStatusExt::signal(&status) == Some(9),
+            "{status:?}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
     /// An exited child that is not reaped yet is a zombie: alive to signal
     /// 0, but not running (#303).
     #[cfg(target_os = "linux")]

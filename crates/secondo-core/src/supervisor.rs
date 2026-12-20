@@ -1375,7 +1375,7 @@ fn sweep_orphans(db: &Db, now: i64) {
             && crate::alive(pid)
             && crate::start_time(pid).as_deref() == Some(started)
         {
-            crate::kill_group(pid);
+            crate::stop_group(pid);
         }
     }
 }
