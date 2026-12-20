@@ -233,6 +233,12 @@ const CLAUDE_READ_ONLY: [(&str, &str); 2] = [
     ("--allowedTools", "Read,Grep,Glob"),
 ];
 
+/// Put before a read-only Claude Code prompt, so the model does not spend a
+/// turn on a shell it does not have and report the denial as a result.
+const CLAUDE_READ_ONLY_NOTE: &str = "You have the Read, Grep and Glob tools only: there is no \
+     shell, so do not try to run commands (git included); read files instead. Do not mention \
+     the missing shell in your answer.\n\n";
+
 /// An ask job to build.
 #[derive(Debug, Clone)]
 pub struct AskRequest {
@@ -666,6 +672,11 @@ pub(crate) fn claude_job(req: AskRequest) -> AskJob {
         );
     }
     args.extend(req.extra_args.iter().cloned());
+    let prompt = if req.write == Write::None && !req.inherit_sandbox {
+        format!("{CLAUDE_READ_ONLY_NOTE}{}", req.prompt)
+    } else {
+        req.prompt
+    };
     AskJob {
         spec: ProcessSpec {
             program: req.program.clone(),
@@ -674,7 +685,7 @@ pub(crate) fn claude_job(req: AskRequest) -> AskJob {
             // allows `/tmp/claude-<uid>`; see docs/delegate.md.
             env: Vec::new(),
             cwd: req.workspace.clone(),
-            stdin: Some(req.prompt),
+            stdin: Some(prompt),
         },
         parser: keep_session_if(
             req.persist_session,
@@ -1805,6 +1816,53 @@ command = 'C:\tools\secondo.exe'
         assert!(joined.contains("--ephemeral"));
         assert_eq!(codex.last().map(String::as_str), Some("-"));
         assert!(dir.path().join("schema.json").is_file());
+    }
+
+    #[test]
+    fn only_read_only_claude_prompts_say_there_is_no_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = AskRequest {
+            protect: Vec::new(),
+            write_root: None,
+            tmp_dir: None,
+            backend: BackendKind::Claude,
+            program: PathBuf::from("claude"),
+            workspace: dir.path().to_path_buf(),
+            prompt: "the task".into(),
+            model: None,
+            effort: None,
+            profile: None,
+            codex_home: Some(dir.path().join("codex-home")),
+            cli_version: None,
+            structured: None,
+            persist_session: false,
+            resume: None,
+            warnings: vec![],
+            extra_args: vec![],
+            inherit_sandbox: false,
+            write: Write::None,
+        };
+        let stdin = |req: AskRequest| ask_job(req).spec.stdin.unwrap();
+        let read_only = stdin(base.clone());
+        assert!(read_only.starts_with("You have the Read, Grep and Glob tools only"));
+        assert!(read_only.ends_with("the task"));
+        for other in [
+            AskRequest {
+                backend: BackendKind::Codex,
+                program: PathBuf::from("codex"),
+                ..base.clone()
+            },
+            AskRequest {
+                write: Write::Workspace,
+                ..base.clone()
+            },
+            AskRequest {
+                inherit_sandbox: true,
+                ..base.clone()
+            },
+        ] {
+            assert_eq!(stdin(other), "the task");
+        }
     }
 
     #[test]
