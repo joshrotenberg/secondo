@@ -342,7 +342,11 @@ async fn check_sandbox_version(backend: BackendKind, program: &Path) -> Result<(
 }
 
 async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelope, ErrorInfo> {
-    refuse_unknown(&input.unknown, "", "")?;
+    refuse_unknown(
+        &input.unknown,
+        "",
+        crate::serve::workspace_hint(&input.unknown),
+    )?;
     refuse_inside_job(app)?;
     if input.task.trim().is_empty() {
         return Err(ErrorInfo::new(

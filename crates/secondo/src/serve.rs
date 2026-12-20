@@ -213,6 +213,22 @@ pub(crate) fn refuse_unknown(unknown: &Unknown, prefix: &str, hint: &str) -> Res
     refuse_unknown_names(unknown_names(unknown, prefix), hint)
 }
 
+/// For a tool that takes `workspace`: a hint when an unknown argument is
+/// another tool's name for the directory to work in.
+pub(crate) fn workspace_hint(unknown: &Unknown) -> &'static str {
+    let directory = unknown.keys().any(|k| {
+        matches!(
+            k.as_str(),
+            "cwd" | "dir" | "directory" | "repo" | "repository" | "root" | "project"
+        )
+    });
+    if directory {
+        "; the directory to work in is `workspace`, an absolute path (default: the server's working directory)"
+    } else {
+        ""
+    }
+}
+
 /// The names of unknown arguments, each with `prefix`.
 pub(crate) fn unknown_names(unknown: &Unknown, prefix: &str) -> Vec<String> {
     unknown.keys().map(|k| format!("`{prefix}{k}`")).collect()
@@ -224,24 +240,9 @@ pub(crate) fn refuse_unknown_names(names: Vec<String>, hint: &str) -> Result<(),
         return Ok(());
     }
     let plural = if names.len() == 1 { "" } else { "s" };
-    // Names other tools use for the directory to work in.
-    let directory = names.iter().any(|n| {
-        matches!(
-            n.trim_matches('`'),
-            "cwd" | "dir" | "directory" | "path" | "repo" | "repository" | "root" | "project"
-        )
-    });
-    let workspace_hint = if directory {
-        "; the directory to work in is `workspace`, an absolute path (default: the server's working directory)"
-    } else {
-        ""
-    };
     Err(ErrorInfo::new(
         ErrorCode::InvalidArgument,
-        format!(
-            "unknown argument{plural} {}{workspace_hint}{hint}",
-            names.join(", ")
-        ),
+        format!("unknown argument{plural} {}{hint}", names.join(", ")),
     ))
 }
 
@@ -603,14 +604,18 @@ pub fn router(app: Arc<App>) -> McpRouter {
                     let input = take_args!(args);
                     // A server inside a job reads config but never changes it:
                     // a backend could otherwise turn on allow_full_access.
-                    let workspace = refuse_unknown(&input.unknown, "", "")
-                        .and_then(|()| match input.set {
-                            Some(_) => refuse_inside_job_to(&app, "change config"),
-                            None => Ok(()),
-                        })
-                        .and_then(|()| {
-                            resolve_workspace(input.workspace.as_deref(), &app.default_workspace)
-                        });
+                    let workspace =
+                        refuse_unknown(&input.unknown, "", workspace_hint(&input.unknown))
+                            .and_then(|()| match input.set {
+                                Some(_) => refuse_inside_job_to(&app, "change config"),
+                                None => Ok(()),
+                            })
+                            .and_then(|()| {
+                                resolve_workspace(
+                                    input.workspace.as_deref(),
+                                    &app.default_workspace,
+                                )
+                            });
                     let output = match workspace {
                         Ok(ws) => crate::config_tool::run_locked(
                             app.user_config.as_deref(),
@@ -784,7 +789,7 @@ pub(crate) fn refuse_inside_job_to(app: &App, action: &str) -> Result<(), ErrorI
 }
 
 async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope, ErrorInfo> {
-    refuse_unknown(&input.unknown, "", "")?;
+    refuse_unknown(&input.unknown, "", workspace_hint(&input.unknown))?;
     refuse_inside_job(app)?;
     if input.question.trim().is_empty() {
         return Err(ErrorInfo::new(
@@ -1706,6 +1711,12 @@ mod tests {
         let (code, message) = code_and_message(result.structured_content.unwrap());
         assert_eq!(code, "invalid_argument");
         assert!(message.contains("is `workspace`"), "{message}");
+        // A tool without `workspace` does not suggest it.
+        let result = client
+            .call_tool("secondo_job_status", json!({"cwd": "/tmp"}))
+            .await;
+        let (_, message) = code_and_message(result.structured_content.unwrap());
+        assert!(!message.contains("workspace"), "{message}");
     }
 
     #[tokio::test]
