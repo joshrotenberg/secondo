@@ -275,7 +275,6 @@ minor issue worth fixing). Confidence is 0 to 1. Verdict: block if any finding i
 critical, needs_attention if any is high or medium, else approve. Give file paths \
 relative to the repository root and line numbers in the new version of the file.";
 
-/// The prompt for a review.
 /// The changed-file list, and the changed files left out of the review
 /// with why, so the backend does not report the difference as a defect.
 fn push_file_lists(p: &mut String, files: &[String], skipped: &[String]) {
@@ -287,9 +286,10 @@ fn push_file_lists(p: &mut String, files: &[String], skipped: &[String]) {
     }
     if !skipped.is_empty() {
         p.push_str(
-            "Changed files left out of the review on purpose (binary files, symlinks and \
-             submodules are not reviewed); they may still appear in the diff. Do not report \
-             them or their absence from the list above:\n",
+            "Changed files left out of the list above on purpose (binary files, symlinks and \
+             submodules); they may still appear in the diff. Their absence from the list is \
+             not a defect, but you may still report a problem you see in them, such as a \
+             symlink pointing outside the repository or a source file treated as binary:\n",
         );
         for f in skipped {
             p.push_str("- ");
@@ -457,7 +457,9 @@ mod tests {
         );
         for p in [&review, &challenge] {
             assert!(p.contains("- src/a.rs\n"), "{p}");
-            assert!(p.contains("left out of the review on purpose"), "{p}");
+            assert!(p.contains("left out of the list above on purpose"), "{p}");
+            assert!(p.contains("absence from the list is not a defect"), "{p}");
+            assert!(!p.contains("Do not report them"), "{p}");
             assert!(p.contains("- bin.dat (binary)\n- link (symlink)\n"), "{p}");
         }
         let none = review_prompt("commit abc", "/d.patch", &files, &[], false, None, None);
