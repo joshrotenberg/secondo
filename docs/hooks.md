@@ -53,8 +53,9 @@ config with `[hooks] session = false` or `inbox = false`.
   - **A commit.** A `Bash` tool call that runs `git commit` adds a request
     to review that commit (`target commit`) to the agent's context when it
     prints HEAD's short ID, as `git commit` does, or, for `git commit -q`,
-    when HEAD's newest reflog entry is a commit made in the last two
-    minutes and the output does not say the commit failed. The turn is
+    when HEAD moved during the call to a commit `git commit` made. The
+    `PreToolUse` hook records HEAD before each such call; a plugin installed
+    before it was added counts only commits that print their ID. The turn is
     not blocked. `git -C <dir> commit` (another checkout) is not counted.
   - **A new pull request.** A `Bash` tool call that runs `gh pr create` and
     prints the pull request's URL asks for a review of the branch against
@@ -78,8 +79,8 @@ the stop gate's limits:
 - none while a review for that host is running;
 - one request per commit (or per head and base for a pull request).
 
-The commit and pull request triggers read Claude Code's `PostToolUse` event
-only. Codex support waits on a check that its TUI shows a hook's
+The commit and pull request triggers read Claude Code's `PreToolUse` (for
+`Bash` only) and `PostToolUse` events. Codex support waits on a check that its TUI shows a hook's
 `systemMessage` (#390). Each request can start a paid review.
 
 ## What the user sees

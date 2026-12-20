@@ -129,6 +129,8 @@ fn hooks_name_their_host_and_handled_events() {
         let mut handled = common.to_vec();
         if host == "claude" {
             handled.push("Stop");
+            // The commit trigger records HEAD before a `Bash` call (#400).
+            handled.push("PreToolUse");
         }
         let h = json(&format!("crates/secondo/plugins/{host}/hooks/hooks.json"));
         let events = h["hooks"].as_object().unwrap();
@@ -136,6 +138,9 @@ fn hooks_name_their_host_and_handled_events() {
         for (event, groups) in events {
             assert!(handled.contains(&event.as_str()), "{event}");
             for group in groups.as_array().unwrap() {
+                if event == "PreToolUse" {
+                    assert_eq!(group["matcher"], "Bash", "only Bash calls");
+                }
                 for hook in group["hooks"].as_array().unwrap() {
                     // `exec` keeps the hook a direct child of the host, which
                     // is how it finds its server.

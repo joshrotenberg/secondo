@@ -94,6 +94,14 @@ fn handle(host: Host) -> Option<String> {
                 && event.stop_hook_active != Some(true)
                 && event.session_id.is_some()
         }
+        // Only a `Bash` call that commits, for the commit trigger.
+        Kind::BeforeTool => {
+            host == Host::Claude
+                && config.trigger() != crate::config::Trigger::Manual
+                && event.session_id.is_some()
+                && secondo_hooks::shipped(event.tool_name.as_deref(), event.tool_input.as_ref())
+                    .contains(&secondo_hooks::Shipped::Commit)
+        }
         Kind::Other => false,
     };
     if !wanted {
@@ -116,6 +124,15 @@ fn handle(host: Host) -> Option<String> {
     // Shown to the user, not only the agent, so secondo is seen in the loop.
     let mut user = Vec::new();
     match kind {
+        Kind::BeforeTool => {
+            // HEAD before the call, so the call after it can tell whether
+            // it made a commit, even a quiet one (#400).
+            if let (Some(path), Some(head)) = (head_record(&event), current_head(&cwd)) {
+                let _ = std::fs::create_dir_all(path.parent()?);
+                let _ = std::fs::write(&path, head);
+            }
+            return None;
+        }
         Kind::SessionStart => {
             if session_on && let Some(id) = &event.session_id {
                 let _ = db.record_session(
@@ -200,8 +217,15 @@ fn handle(host: Host) -> Option<String> {
                             .iter()
                             .any(|r| r.info.kind == "review")
                     });
+                // HEAD before this call, recorded by PreToolUse.
+                let before = head_record(&event).and_then(|path| {
+                    let head = std::fs::read_to_string(&path).ok();
+                    let _ = std::fs::remove_file(&path);
+                    head
+                });
                 for what in shipped.iter().filter(|_| !reviewing) {
-                    let Some(change) = shipped_change(&cwd, what, &output) else {
+                    let Some(change) = shipped_change(&cwd, what, &output, before.as_deref())
+                    else {
                         continue;
                     };
                     let interval_ms =
@@ -340,10 +364,11 @@ struct Change {
 /// told or nothing shipped.
 ///
 /// A commit counts when the command's output names HEAD's short ID, as
-/// `git commit` prints it, or when HEAD's newest reflog entry is a commit
-/// made in the last [`RECENT_COMMIT_SECONDS`] (`git commit -q` prints
-/// nothing, and is how Claude Code commits, #400). It is measured by its
-/// own diff. A pull request counts only when the output
+/// `git commit` prints it, or when HEAD moved during the call (`before`,
+/// recorded by `PreToolUse`) and HEAD's newest reflog entry is that
+/// commit, made by `git commit`: `git commit -q` prints nothing, and is how
+/// Claude Code commits (#400). It is measured by its own diff. A pull
+/// request counts only when the output
 /// shows its URL, and is measured from its merge base with
 /// `origin/<base>`: `--base`, else the branch's `gh-merge-base` setting
 /// (as `gh` uses it), else `origin/HEAD`.
@@ -351,6 +376,7 @@ fn shipped_change(
     cwd: &std::path::Path,
     what: &secondo_hooks::Shipped,
     output: &str,
+    before: Option<&str>,
 ) -> Option<Change> {
     let git = |args: &[&str]| {
         let mut cmd = secondo_core::git::git_command(cwd);
@@ -367,28 +393,13 @@ fn shipped_change(
         secondo_hooks::Shipped::Commit => {
             let short = git(&["rev-parse", "--short", "HEAD"])?;
             let printed = output.contains(&format!(" {short}]"));
-            let recent = || {
-                git(&[
-                    "log",
-                    "-g",
-                    "-1",
-                    "--date=unix",
-                    "--format=%gd%x09%gs",
-                    "HEAD",
-                ])
-                .is_some_and(|line| recent_commit(&line, unix_now()))
+            // HEAD moved during the call, to a commit `git commit` made.
+            let made = || {
+                before.is_some_and(|b| b.trim() != head)
+                    && git(&["log", "-g", "-1", "--format=%H%x09%gs", "HEAD"])
+                        .is_some_and(|line| reflog_commit(&line, &head))
             };
-            // git's own words for a commit that was not made: then a
-            // recent commit is an earlier one.
-            let failed = [
-                "nothing to commit",
-                "nothing added to commit",
-                "no changes added to commit",
-                "fatal:",
-            ]
-            .iter()
-            .any(|m| output.contains(m));
-            if !printed && (failed || !recent()) {
+            if !printed && !made() {
                 return None;
             }
             // The root commit has no parent: count it against the empty tree.
@@ -425,32 +436,48 @@ fn shipped_change(
     }
 }
 
-/// How recent HEAD's reflog entry must be for a quiet commit to count: the
-/// hook runs right after the command.
-const RECENT_COMMIT_SECONDS: u64 = 120;
-
-/// Seconds since the epoch.
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default()
+/// Whether a reflog line from `git log -g -1 --format=%H%x09%gs` is
+/// `head`, made by `git commit` (`commit:`, `commit (amend):`,
+/// `commit (initial):`, `commit (merge):`).
+fn reflog_commit(line: &str, head: &str) -> bool {
+    line.split_once('\t').is_some_and(|(id, subject)| {
+        id == head && (subject.starts_with("commit:") || subject.starts_with("commit ("))
+    })
 }
 
-/// Whether a reflog line from `git log -g -1 --date=unix
-/// --format=%gd%x09%gs` is a commit (`commit:`, `commit (amend):`,
-/// `commit (initial):`, `commit (merge):`) made within
-/// [`RECENT_COMMIT_SECONDS`] of `now`.
-fn recent_commit(line: &str, now: u64) -> bool {
-    let Some((selector, subject)) = line.split_once('\t') else {
-        return false;
+/// Where `PreToolUse` leaves HEAD for the `PostToolUse` of the same call:
+/// in the state directory, by session and call.
+fn head_record(event: &secondo_hooks::Event) -> Option<PathBuf> {
+    let safe = |s: &str| {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>()
     };
-    let when = selector
-        .rsplit_once("@{")
-        .and_then(|(_, t)| t.strip_suffix('}'))
-        .and_then(|t| t.parse::<u64>().ok());
-    let commit = subject.starts_with("commit:") || subject.starts_with("commit (");
-    commit && when.is_some_and(|t| now.saturating_sub(t) <= RECENT_COMMIT_SECONDS)
+    let session = event.session_id.as_deref()?;
+    let call = event.tool_use_id.as_deref()?;
+    Some(default_state_dir().ok()?.join("hook-heads").join(format!(
+        "{}-{}",
+        safe(session),
+        safe(call)
+    )))
+}
+
+/// HEAD's commit ID in `cwd`.
+fn current_head(cwd: &std::path::Path) -> Option<String> {
+    let mut cmd = secondo_core::git::git_command(cwd);
+    cmd.args(["rev-parse", "HEAD"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    secondo_core::git::run_git(cmd, std::time::Duration::from_secs(5))
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
 /// The added and removed lines in `git diff --numstat` output; a binary
@@ -595,14 +622,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_recent_commit_reflog_entry_counts() {
-        let now = 1_000_000;
-        assert!(recent_commit("HEAD@{999990}\tcommit: x", now));
-        assert!(recent_commit("HEAD@{999990}\tcommit (amend): x", now));
-        assert!(recent_commit("HEAD@{999990}\tcommit (initial): x", now));
-        assert!(!recent_commit("HEAD@{999000}\tcommit: x", now), "too old");
-        assert!(!recent_commit("HEAD@{999990}\tcheckout: moving", now));
-        assert!(!recent_commit("HEAD@{999990}\treset: moving", now));
-        assert!(!recent_commit("garbage", now));
+    fn a_reflog_entry_counts_when_git_commit_made_head() {
+        assert!(reflog_commit("abc\tcommit: x", "abc"));
+        assert!(reflog_commit("abc\tcommit (amend): x", "abc"));
+        assert!(reflog_commit("abc\tcommit (initial): x", "abc"));
+        assert!(!reflog_commit("abd\tcommit: x", "abc"), "another commit");
+        assert!(!reflog_commit("abc\tcheckout: moving", "abc"));
+        assert!(!reflog_commit("abc\treset: moving", "abc"));
+        assert!(!reflog_commit("garbage", "abc"));
     }
 }

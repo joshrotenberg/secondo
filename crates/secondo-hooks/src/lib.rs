@@ -73,6 +73,9 @@ pub struct Event {
     /// `PostToolUse`: what the tool returned.
     #[serde(default)]
     pub tool_response: Option<Value>,
+    /// `PreToolUse` and `PostToolUse`: the call, the same in both.
+    #[serde(default)]
+    pub tool_use_id: Option<String>,
 }
 
 /// What a hook event is for.
@@ -86,6 +89,8 @@ pub enum Kind {
     Inbox,
     /// The stop review gate.
     Stop,
+    /// Before a tool call: the commit trigger records HEAD.
+    BeforeTool,
     /// Not an event secondo handles.
     Other,
 }
@@ -103,6 +108,7 @@ impl Event {
             "SessionEnd" => Kind::SessionEnd,
             "UserPromptSubmit" | "PostToolUse" => Kind::Inbox,
             "Stop" => Kind::Stop,
+            "PreToolUse" => Kind::BeforeTool,
             _ => Kind::Other,
         }
     }

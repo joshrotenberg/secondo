@@ -2508,17 +2508,28 @@ async fn trigger_auto_asks_for_reviews_past_the_size_threshold_and_tells_the_use
     let (out, _) = hook(dir.path(), "codex", &commit, &[]);
     assert!(out.is_empty(), "Claude Code only: {out}");
 
-    // A quiet commit prints no ID; HEAD's fresh reflog entry counts it
-    // (#400). A failed commit right after does not.
+    // A quiet commit prints no ID: HEAD recorded before the call, and its
+    // reflog entry after, show the call made it (#400). The output can say
+    // anything, even `git status`'s "nothing to commit".
+    let call = |id: &str, name: &str, stdout: &str| {
+        event(
+            name,
+            json!({"tool_name": "Bash", "tool_use_id": id,
+                "tool_input": {"command": "git add -A && git commit -q -m quiet && git status"},
+                "tool_response": {"stdout": stdout, "stderr": ""}}),
+        )
+    };
+    let quiet_out = "nothing to commit, working tree clean\n";
+    let (out, _) = hook(dir.path(), "claude", &call("t-1", "PreToolUse", ""), &[]);
+    assert!(out.is_empty(), "PreToolUse prints nothing: {out}");
     std::fs::write(work.join("notes.txt"), "1\n2\n3\n4\n5\n6\n7\n8\n9\n").unwrap();
     git(&work, &["commit", "-q", "-am", "quiet"]);
-    let quiet = event(
-        "PostToolUse",
-        json!({"tool_name": "Bash",
-            "tool_input": {"command": "git add -A && git commit -q -m quiet && git log --oneline -1"},
-            "tool_response": {"stdout": "abc1234 quiet\n", "stderr": ""}}),
+    let (out, _) = hook(
+        dir.path(),
+        "claude",
+        &call("t-1", "PostToolUse", quiet_out),
+        &[],
     );
-    let (out, _) = hook(dir.path(), "claude", &quiet, &[]);
     let v: Value = serde_json::from_str(out.trim()).expect(&out);
     assert!(
         v["hookSpecificOutput"]["additionalContext"]
@@ -2527,10 +2538,19 @@ async fn trigger_auto_asks_for_reviews_past_the_size_threshold_and_tells_the_use
             .contains("target commit"),
         "{v}"
     );
+    // A commit made before the call, which then commits nothing (`git diff
+    // --cached --quiet || git commit -q`), is not this call's.
     std::fs::write(work.join("notes.txt"), "x\n".repeat(20)).unwrap();
-    git(&work, &["commit", "-q", "-am", "unannounced"]);
-    let (out, _) = hook(dir.path(), "claude", &commit_with("nothing to commit"), &[]);
-    assert!(out.is_empty(), "a failed commit: {out}");
+    git(&work, &["commit", "-q", "-am", "earlier"]);
+    let (out, _) = hook(dir.path(), "claude", &call("t-2", "PreToolUse", ""), &[]);
+    assert!(out.is_empty(), "{out}");
+    let (out, _) = hook(dir.path(), "claude", &call("t-2", "PostToolUse", ""), &[]);
+    assert!(out.is_empty(), "HEAD did not move: {out}");
+    // Without the record (an older plugin), a quiet commit is not counted.
+    std::fs::write(work.join("notes.txt"), "y\n".repeat(20)).unwrap();
+    git(&work, &["commit", "-q", "-am", "unrecorded"]);
+    let (out, _) = hook(dir.path(), "claude", &call("t-3", "PostToolUse", ""), &[]);
+    assert!(out.is_empty(), "no record: {out}");
 
     // A pull request is reviewed apart from the commit, against its base,
     // only when the output shows it was made.
