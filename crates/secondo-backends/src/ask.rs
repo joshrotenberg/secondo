@@ -86,6 +86,20 @@ fn set_pair(args: &mut Vec<String>, flag: &str, value: &str) {
 /// the caller's tree. `Edit(...)` rules cover every file-editing tool.
 const CLAUDE_EDIT_WORKSPACE: &str = "Edit(./**)";
 
+/// The tools a workspace-write Claude Code job is shown, Bash aside. Left
+/// out: subagents (`Task`), the network (`WebSearch`, `WebFetch`), and the
+/// tools that schedule or start work outside the worktree that outlives
+/// the job (`CronCreate`, `RemoteTrigger`, `ScheduleWakeup` and the like).
+const CLAUDE_WRITE_TOOLS: &str = "Read,Grep,Glob,Edit,Write,NotebookEdit";
+
+/// Remove a flag and its value, whatever the value.
+fn drop_flag(args: &mut Vec<String>, flag: &str) {
+    if let Some(i) = args.iter().position(|a| a == flag) {
+        let end = (i + 2).min(args.len());
+        args.drain(i..end);
+    }
+}
+
 /// Give a Claude Code job write access.
 fn claude_write(
     args: &mut Vec<String>,
@@ -94,9 +108,10 @@ fn claude_write(
     write_root: Option<&Path>,
     warnings: &mut Vec<String>,
 ) {
-    // A write job keeps Claude Code's whole tool set, as before.
+    // A write job lists the tools a code change needs (set below); a full
+    // job keeps Claude Code's whole tool set.
     if write != Write::None {
-        drop_pairs(args, &[CLAUDE_READ_ONLY_TOOLS]);
+        drop_flag(args, "--tools");
     }
     match write {
         Write::None => {}
@@ -113,6 +128,7 @@ fn claude_write(
                     "--allowedTools",
                     &format!("Read,Grep,Glob,{edit},Bash"),
                 );
+                set_pair(args, "--tools", &format!("{CLAUDE_WRITE_TOOLS},Bash"));
                 args.extend([
                     "--settings".to_string(),
                     claude_write_settings(protect, write_root),
@@ -130,6 +146,7 @@ fn claude_write(
                     "--allowedTools",
                     &format!("Read,Grep,Glob,{CLAUDE_EDIT_WORKSPACE}"),
                 );
+                set_pair(args, "--tools", CLAUDE_WRITE_TOOLS);
                 warnings.push(
                     "Claude Code has no Bash sandbox on this platform, so Bash was not allowed: \
                      the run could edit files but not run commands or tests"
@@ -697,7 +714,7 @@ pub(crate) fn claude_job(req: AskRequest) -> AskJob {
         )
     });
     if tools_changed {
-        drop_pairs(&mut args, &[CLAUDE_READ_ONLY_TOOLS]);
+        drop_flag(&mut args, "--tools");
     }
     args.extend(req.extra_args.iter().cloned());
     let read_only = req.write == Write::None && !req.inherit_sandbox && !tools_changed;
@@ -1903,11 +1920,39 @@ command = 'C:\tools\secondo.exe'
                 .collect::<Vec<_>>()
         };
         assert_eq!(tools(base.clone()), ["Read,Grep,Glob"]);
-        for wide in [
-            AskRequest {
+        // A workspace-write job lists what a code change needs.
+        let write = tools(AskRequest {
+            write: Write::Workspace,
+            ..base.clone()
+        });
+        assert_eq!(write.len(), 1);
+        assert!(
+            write[0].starts_with("Read,Grep,Glob,Edit,Write,NotebookEdit"),
+            "{write:?}"
+        );
+        assert_eq!(
+            write[0].ends_with(",Bash"),
+            CLAUDE_SANDBOX_AVAILABLE,
+            "{write:?}"
+        );
+        for scheduler in [
+            "Task",
+            "WebSearch",
+            "WebFetch",
+            "CronCreate",
+            "RemoteTrigger",
+        ] {
+            assert!(!write[0].split(',').any(|t| t == scheduler), "{write:?}");
+        }
+        assert!(
+            tools(AskRequest {
                 write: Write::Workspace,
+                extra_args: vec!["--allowedTools".into(), "WebFetch".into()],
                 ..base.clone()
-            },
+            })
+            .is_empty()
+        );
+        for wide in [
             AskRequest {
                 write: Write::Full,
                 ..base.clone()
