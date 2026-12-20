@@ -2774,7 +2774,10 @@ async fn delegate_copies_ignored_paths_into_the_worktree() {
         "TOKEN=fake\n"
     );
     let stdin = server.file("secondo-fake-codex.stdin").unwrap();
-    assert!(stdin.contains("were copied again"), "{stdin}");
+    assert!(
+        stdin.contains("These ignored paths were copied in from the workspace: .env."),
+        "{stdin}"
+    );
 
     // From a base whose .gitignore does not ignore .env, it is not copied.
     let first = git(&work, &["rev-list", "--max-parents=0", "HEAD"]);

@@ -262,13 +262,20 @@ fn continuation(
 
 /// The prompt for a continuation, which runs at `dir`: the chain's first
 /// worktree path, which the earlier job's ID does not name.
-fn continue_prompt(dir: &Path, task: &str, context: Option<&str>, copied: bool) -> String {
-    let ignored = if copied {
-        "Ignored files you made earlier are not here; the ignored paths copied in for the \
-         earlier run were copied again from the workspace."
-    } else {
-        "Ignored files you made earlier are not here."
-    };
+fn continue_prompt(
+    dir: &Path,
+    task: &str,
+    context: Option<&str>,
+    copied: &[std::path::PathBuf],
+) -> String {
+    let mut ignored = String::from("Ignored files you made earlier are not here.");
+    if !copied.is_empty() {
+        let list: Vec<String> = copied.iter().map(|p| p.display().to_string()).collect();
+        ignored.push_str(&format!(
+            " These ignored paths were copied in from the workspace: {}.",
+            list.join(", ")
+        ));
+    }
     let mut p = format!(
         "This continues your earlier work on this task. You are in a fresh temporary git \
          worktree; your working directory is {}, the same path as before, and it holds your \
@@ -368,18 +375,35 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         check_sandbox_version(backend, &program).await?;
     }
     let defaults = config.backend_defaults(Verb::Delegate, backend);
-    // A continuation copies again what the earlier job asked for.
-    let mut copy_paths: Vec<String> = Vec::new();
+    // A continuation copies again what the chain's calls asked for; the
+    // config is read anew, so a path taken out of it is not copied. An
+    // inherited path that no longer passes the checks is skipped with a
+    // warning rather than refusing the continuation.
+    let mut asked: Vec<String> = Vec::new();
+    let mut inherited_warnings = Vec::new();
     for p in cont
         .as_ref()
         .map(|c| c.worktree_copy.clone())
         .unwrap_or_default()
-        .into_iter()
-        .chain(config.worktree_copy())
-        .chain(input.worktree_copy.unwrap_or_default())
     {
-        if !copy_paths.contains(&p) {
-            copy_paths.push(p);
+        match git::check_worktree_copy(&workspace, std::slice::from_ref(&p)) {
+            Ok(_) if !asked.contains(&p) => asked.push(p),
+            Ok(_) => {}
+            Err(e) => inherited_warnings.push(format!(
+                "worktree_copy `{p}` from the earlier job was not copied: {}",
+                e.message
+            )),
+        }
+    }
+    for p in input.worktree_copy.unwrap_or_default() {
+        if !asked.contains(&p) {
+            asked.push(p);
+        }
+    }
+    let mut copy_paths = config.worktree_copy();
+    for p in &asked {
+        if !copy_paths.contains(p) {
+            copy_paths.push(p.clone());
         }
     }
     let (copy, missing) = git::check_worktree_copy(&workspace, &copy_paths)?;
@@ -484,7 +508,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                 &run_dir,
                 &input.task,
                 packed.with_context(input.context.as_deref()).as_deref(),
-                !start.copied.is_empty(),
+                &start.copied,
             ),
             None => prompt(
                 &input.task,
@@ -501,6 +525,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                     .map(|p| format!("worktree_copy `{p}` does not exist")),
             )
             .chain(copy_warnings)
+            .chain(inherited_warnings)
             .collect(),
         model: input.model.or(defaults.model),
         effort: input.effort.or(defaults.effort),
@@ -531,7 +556,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     });
     let diff_path = dir.join("diff.patch");
     let job_id = id.clone();
-    let result_copy = copy_paths.clone();
+    let result_copy = asked.clone();
     let after_run = Box::new(move |envelope: &mut Envelope| {
         if let Some(job_dir) = diff_path.parent() {
             record_commands(backend, job_dir, &job_id, envelope);
