@@ -1131,9 +1131,17 @@ fn render_findings(out: &mut String, result: &serde_json::Value) {
             .map_or(0, Vec::len);
         let noun = if reviewed == 1 { "file" } else { "files" };
         let _ = write!(out, "\nCoverage: {reviewed} {noun} reviewed");
-        if let Some(skipped) = coverage.get("files_skipped").and_then(|f| f.as_array())
-            && !skipped.is_empty()
-        {
+        let skipped = coverage
+            .get("files_skipped")
+            .and_then(|f| f.as_array())
+            .cloned()
+            .unwrap_or_default();
+        // Files cut out by the size limit can number in the thousands:
+        // count them rather than list them.
+        let (cut, skipped): (Vec<_>, Vec<_>) = skipped
+            .into_iter()
+            .partition(|s| str_of(s, "reason").as_deref() == Some("size_limit"));
+        if !skipped.is_empty() {
             let list: Vec<String> = skipped
                 .iter()
                 .map(|s| {
@@ -1148,6 +1156,14 @@ fn render_findings(out: &mut String, result: &serde_json::Value) {
         }
         if coverage.get("truncated").and_then(|t| t.as_bool()) == Some(true) {
             let _ = write!(out, "; the diff was cut at its size limit");
+            if !cut.is_empty() {
+                let noun = if cut.len() == 1 { "file" } else { "files" };
+                let _ = write!(
+                    out,
+                    ", which left out {} more {noun} (coverage.files_skipped, reason size_limit)",
+                    cut.len()
+                );
+            }
         }
         let _ = writeln!(out, ".");
     }
@@ -1181,6 +1197,32 @@ fn job_status(app: &App, input: JobStatusInput) -> Result<JobStatusOutput, Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_text_counts_files_cut_by_the_size_limit() {
+        let result = json!({
+            "coverage": {
+                "files_reviewed": ["big.txt"],
+                "files_skipped": [
+                    {"path": "logo.png", "reason": "binary"},
+                    {"path": "gen/0.txt", "reason": "size_limit"},
+                    {"path": "gen/1.txt", "reason": "size_limit"}
+                ],
+                "truncated": true,
+                "diff_bytes": 2_000_000
+            }
+        });
+        let mut out = String::new();
+        render_findings(&mut out, &result);
+        assert!(
+            out.contains(
+                "Coverage: 1 file reviewed; skipped logo.png (binary); the diff was cut at its \
+                 size limit, which left out 2 more files (coverage.files_skipped, reason size_limit)."
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("gen/0.txt"), "{out}");
+    }
     use serde_json::json;
     use tower_mcp::TestClient;
 

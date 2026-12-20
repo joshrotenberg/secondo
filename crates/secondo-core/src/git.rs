@@ -78,7 +78,8 @@ impl Target {
 /// What a review read and what it skipped.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Coverage {
-    /// Files whose changes are in the diff.
+    /// Files whose changes are in the diff. When it was cut, the last one
+    /// may be in it only in part.
     pub files_reviewed: Vec<String>,
     /// Changed files left out, with the reason.
     pub files_skipped: Vec<SkippedFile>,
@@ -93,7 +94,8 @@ pub struct Coverage {
 pub struct SkippedFile {
     /// Path relative to the repository root.
     pub path: String,
-    /// `binary`, `symlink` or `submodule`.
+    /// `binary`, `symlink`, `submodule`, or `size_limit` for a file the
+    /// diff was cut before.
     pub reason: String,
 }
 
@@ -509,7 +511,8 @@ pub fn prepare(
         }
     };
 
-    let coverage = coverage(&root, &from, &snapshot)?;
+    let (raw, numstat) = changed_files(&root, &from, &snapshot)?;
+    let mut coverage = coverage_from(&raw, &numstat, None);
     if coverage.files_reviewed.is_empty() && coverage.files_skipped.is_empty() {
         return Err(ErrorInfo::new(
             ErrorCode::NothingToReview,
@@ -527,6 +530,12 @@ pub fn prepare(
             .map_err(|e| internal(format!("could not open the diff: {e}")))?;
         file.set_len(max_diff_bytes)
             .map_err(|e| internal(format!("could not cut the diff: {e}")))?;
+        drop(file);
+        // The diff lists files in the same order as `--raw`, so the files
+        // whose header survived the cut are the first ones.
+        let cut = std::fs::read(&diff_path)
+            .map_err(|e| internal(format!("could not read the diff: {e}")))?;
+        coverage = coverage_from(&raw, &numstat, Some(diff_headers(&cut)));
     }
 
     add_worktree(&root, worktree, &snapshot)?;
@@ -583,8 +592,19 @@ fn write_diff(
         .map_err(|e| internal(format!("could not read the diff file: {e}")))
 }
 
-/// Which changed files the diff covers, and which are skipped.
-fn coverage(root: &Path, from: &str, to: &str) -> Result<Coverage, ErrorInfo> {
+/// How many file headers (`diff --git `) a diff holds.
+fn diff_headers(diff: &[u8]) -> usize {
+    let header = b"diff --git ";
+    let at_start = usize::from(diff.starts_with(header));
+    at_start
+        + diff
+            .windows(header.len() + 1)
+            .filter(|w| w[0] == b'\n' && &w[1..] == header)
+            .count()
+}
+
+/// `git diff --raw -z` and `--numstat -z` between two commits.
+fn changed_files(root: &Path, from: &str, to: &str) -> Result<(String, String), ErrorInfo> {
     let raw = git(
         root,
         &["diff", "--raw", "-z", "--no-renames", from, to],
@@ -597,10 +617,13 @@ fn coverage(root: &Path, from: &str, to: &str) -> Result<Coverage, ErrorInfo> {
         &[],
     )
     .map_err(|e| internal(format!("git diff --numstat failed: {e}")))?;
-    Ok(coverage_from(&raw, &numstat))
+    Ok((raw, numstat))
 }
 
-pub(crate) fn coverage_from(raw: &str, numstat: &str) -> Coverage {
+/// Which changed files the diff covers, and which are skipped. `in_diff`,
+/// for a cut diff, is how many files it still holds, in `raw` order; the
+/// rest are skipped as `size_limit`.
+pub(crate) fn coverage_from(raw: &str, numstat: &str, in_diff: Option<usize>) -> Coverage {
     let mut binary = std::collections::HashSet::new();
     for entry in numstat.split('\0').filter(|e| !e.is_empty()) {
         let mut parts = entry.splitn(3, '\t');
@@ -615,11 +638,14 @@ pub(crate) fn coverage_from(raw: &str, numstat: &str) -> Coverage {
 
     let mut coverage = Coverage::default();
     let mut fields = raw.split('\0');
+    let mut index = 0;
     while let Some(meta) = fields.next() {
         if meta.is_empty() {
             continue;
         }
         let Some(path) = fields.next() else { break };
+        let cut_off = in_diff.is_some_and(|n| index >= n);
+        index += 1;
         // ":<old mode> <new mode> <old sha> <new sha> <status>"
         let mut parts = meta.trim_start_matches(':').split(' ');
         let old_mode = parts.next().unwrap_or_default();
@@ -631,6 +657,8 @@ pub(crate) fn coverage_from(raw: &str, numstat: &str) -> Coverage {
             Some("symlink")
         } else if binary.contains(path) {
             Some("binary")
+        } else if cut_off {
+            Some("size_limit")
         } else {
             None
         };
@@ -2887,9 +2915,58 @@ mod tests {
     }
 
     #[test]
+    fn files_after_the_cut_are_skipped_as_size_limit() {
+        let repo = repo();
+        std::fs::write(repo.path().join("a-big.txt"), "x\n".repeat(5000)).unwrap();
+        std::fs::create_dir(repo.path().join("gen")).unwrap();
+        for i in 0..3 {
+            std::fs::write(repo.path().join(format!("gen/{i}.txt")), "y\n").unwrap();
+        }
+        let (_s, job, wt) = scratch();
+        let p = prepare(repo.path(), &Target::WorkingTree, &job, &wt, 1000).unwrap();
+        assert!(p.coverage.truncated);
+        assert_eq!(p.coverage.files_reviewed, vec!["a-big.txt"]);
+        let skipped: Vec<_> = p
+            .coverage
+            .files_skipped
+            .iter()
+            .map(|s| (s.path.as_str(), s.reason.as_str()))
+            .collect();
+        assert_eq!(
+            skipped,
+            vec![
+                ("gen/0.txt", "size_limit"),
+                ("gen/1.txt", "size_limit"),
+                ("gen/2.txt", "size_limit")
+            ]
+        );
+        remove_worktree(&p.repo_root, &wt);
+
+        // A cut that keeps every header leaves every file reviewed.
+        let (_s, job, wt) = scratch();
+        let p = prepare(repo.path(), &Target::WorkingTree, &job, &wt, 1 << 20).unwrap();
+        assert!(!p.coverage.truncated);
+        assert_eq!(p.coverage.files_reviewed.len(), 4);
+        remove_worktree(&p.repo_root, &wt);
+    }
+
+    #[test]
+    fn diff_headers_counts_file_headers() {
+        assert_eq!(diff_headers(b""), 0);
+        assert_eq!(
+            diff_headers(b"diff --git a/x b/x\n+1\ndiff --git a/y b/y\n"),
+            2
+        );
+        assert_eq!(
+            diff_headers(b"diff --git a/x b/x\n+diff --git in a line\ndiff --g"),
+            1
+        );
+    }
+
+    #[test]
     fn symlinks_and_submodules_are_skipped() {
         let raw = ":000000 120000 0000000 1111111 A\0link\0:000000 160000 0000000 2222222 A\0vendor/sub\0:100644 100644 3333333 4444444 M\0src/main.rs\0:120000 000000 5555555 0000000 D\0old-link\0";
-        let c = coverage_from(raw, "");
+        let c = coverage_from(raw, "", None);
         assert_eq!(c.files_reviewed, vec!["src/main.rs"]);
         let skipped: Vec<_> = c
             .files_skipped

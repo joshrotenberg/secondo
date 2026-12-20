@@ -49,8 +49,9 @@ pub struct ReviewInput {
     /// cannot be passed to it.
     #[serde(default)]
     pub native: Option<bool>,
-    /// Diff size limit in bytes (default 1 MiB). Past it the diff is cut and
-    /// `coverage.truncated` is set.
+    /// Diff size limit in bytes (default 1 MiB). Past it the diff is cut,
+    /// `coverage.truncated` is set, and files the cut left out are skipped
+    /// with reason `size_limit`.
     #[serde(default)]
     pub max_diff_bytes: Option<u64>,
     #[serde(flatten)]
