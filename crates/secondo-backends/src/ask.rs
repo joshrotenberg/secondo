@@ -999,7 +999,10 @@ const SESSION_NOT_FOUND: [&str; 2] = [
 /// codex-cli 0.179.0 "Error: Not logged in. Run `codex login` ...". A
 /// rejected API key needs the key fixed, not a login; codex-cli reports a
 /// rejected key or token as "unexpected status 401 Unauthorized: ...", which
-/// either fixes. Only a line that
+/// either fixes. A token refresh that codex-cli 0.172 rejects ("Your access
+/// token could not be refreshed because ... Please sign in again.") needs a
+/// login; a refresh that failed for another reason, such as a timeout,
+/// does not say to sign in again and stays as it was. Only a line that
 /// starts with the message counts, so a warning or panic that mentions it
 /// elsewhere does not relabel an unrelated failure.
 fn signed_out_fix(text: &str, login: &str, key_var: &str) -> Option<String> {
@@ -1017,7 +1020,10 @@ fn signed_out_fix(text: &str, login: &str, key_var: &str) -> Option<String> {
                 "the credentials were rejected: check {key_var} or the configured \
                  provider's key, or run `{login}`"
             ))
-        } else if line.starts_with("Not logged in") {
+        } else if line.starts_with("Not logged in")
+            || (line.starts_with("Your access token could not be refreshed")
+                && line.to_lowercase().contains("sign in again"))
+        {
             Some(format!("run `{login}`"))
         } else {
             None
@@ -1573,6 +1579,40 @@ mod tests {
         };
         let e = Box::new(p).finish(&exit).error.unwrap();
         assert_eq!(e.code, ErrorCode::BackendSignedOut, "{e:?}");
+
+        // A refresh rejected for a sign-out, from a turn.failed event and
+        // from stderr (#301).
+        let refresh = "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.";
+        let mut p = CodexParser::new(vec![], Shape::Answer);
+        p.line(
+            &serde_json::json!({"type": "turn.failed", "error": {"message": refresh}}).to_string(),
+        );
+        let exit = Exit {
+            code: Some(1),
+            ..ok_exit()
+        };
+        let e = Box::new(p).finish(&exit).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendSignedOut, "{e:?}");
+        assert!(!e.retryable);
+        assert!(e.message.contains("run `codex login`"), "{}", e.message);
+        let p = CodexParser::new(vec![], Shape::Answer);
+        let exit = Exit {
+            code: Some(1),
+            stderr_tail: format!("ERROR: {refresh}\n"),
+            ..ok_exit()
+        };
+        let e = Box::new(p).finish(&exit).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendSignedOut, "{e:?}");
+        // A refresh that timed out stays backend_failed.
+        let p = CodexParser::new(vec![], Shape::Answer);
+        let exit = Exit {
+            code: Some(1),
+            stderr_tail: "ERROR: Your access token could not be refreshed: request timed out\n"
+                .into(),
+            ..ok_exit()
+        };
+        let e = Box::new(p).finish(&exit).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendFailed, "{e:?}");
 
         // Another status stays backend_failed.
         let p = CodexParser::new(vec![], Shape::Answer);
