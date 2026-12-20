@@ -305,15 +305,30 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
         resume,
     } = run;
     // A review reads a snapshot, so it may run git reads in it (issue 153).
-    let git_reads = (kind == "review" && cleanup.is_some())
-        .then(|| std::env::current_exe().ok())
-        .flatten()
-        .map(|program| GitReads {
+    let git_reads = match (kind == "review" && cleanup.is_some())
+        .then(std::env::current_exe)
+        .transpose()
+    {
+        Ok(program) => program.map(|program| GitReads {
             program,
             // The review's diff, which the prompt names (written by
             // `git::prepare` into the job directory).
             files: vec![slot.dir.join("diff.patch")],
-        });
+        }),
+        // Without it a Claude review would fall back to the built-in file
+        // tools, which read outside the snapshot (#363).
+        Err(e) if backend == BackendKind::Claude => {
+            if let Some((root, wt)) = &cleanup {
+                git::remove_worktree(root, wt);
+            }
+            let _ = std::fs::remove_dir_all(&slot.dir);
+            return Err(ErrorInfo::new(
+                ErrorCode::Internal,
+                format!("could not find the secondo binary to serve the review's reads: {e}"),
+            ));
+        }
+        Err(_) => None,
+    };
     let checked = app
         .config(&workspace)
         .and_then(|config| check_sandbox(&config, common.sandbox, cleanup.is_some()));

@@ -762,6 +762,9 @@ pub(crate) fn claude_job(req: AskRequest) -> AskJob {
             "--disallowedTools".to_string(),
             CLAUDE_FILE_TOOLS.to_string(),
         ]);
+        // The snapshot's own settings (its hooks above all) are not loaded:
+        // they come from the code under review.
+        args.extend(["--setting-sources".to_string(), "user".to_string()]);
     }
     let git_reads = git_reads.is_some();
     if req.inherit_sandbox {
@@ -2070,6 +2073,7 @@ command = 'C:\tools\secondo.exe'
         assert_eq!(value("--allowedTools"), ["mcp__secondo_git"]);
         assert_eq!(value("--disallowedTools"), ["Read,Grep,Glob"]);
         assert!(value("--add-dir").is_empty());
+        assert_eq!(value("--setting-sources"), ["user"], "no project hooks");
         assert!(args.iter().any(|a| a == "--strict-mcp-config"));
         let mcp = value("--mcp-config");
         assert_eq!(mcp.len(), 1);

@@ -267,6 +267,11 @@ const SCRUBBED_ENV: [&str; 15] = [
 /// backend; a timeout or output past the cap kills it. Output is capped
 /// while it is read.
 async fn git(root: &Path, args: &[String]) -> Result<Vec<u8>, String> {
+    git_capped(root, args, MAX_OUTPUT).await
+}
+
+/// [`git`] with its own output cap.
+async fn git_capped(root: &Path, args: &[String], cap: usize) -> Result<Vec<u8>, String> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.args([
         "--no-pager",
@@ -326,7 +331,7 @@ async fn git(root: &Path, args: &[String]) -> Result<Vec<u8>, String> {
                 break;
             }
             buf.extend_from_slice(&chunk[..n]);
-            if buf.len() > MAX_OUTPUT {
+            if buf.len() > cap {
                 break;
             }
         }
@@ -346,7 +351,7 @@ async fn git(root: &Path, args: &[String]) -> Result<Vec<u8>, String> {
             ));
         }
     };
-    if out.len() > MAX_OUTPUT {
+    if out.len() > cap {
         let _ = child.kill().await;
         return Ok(out);
     }
@@ -449,9 +454,6 @@ pub struct GlobArgs {
     pub path: Option<String>,
 }
 
-/// The largest file `read` opens.
-const MAX_READ_FILE: u64 = 16 * 1024 * 1024;
-
 /// What `read` may open: a file in the snapshot, or one of `files` (the
 /// review's diff), after symlinks are resolved. Anything else is refused,
 /// existing or not.
@@ -471,7 +473,6 @@ fn confine(root: &Path, files: &[PathBuf], value: &str) -> Result<PathBuf, Strin
     } else {
         root.join(given)
     };
-    let real_root = std::fs::canonicalize(root).map_err(|e| format!("the snapshot: {e}"))?;
     let Ok(real) = std::fs::canonicalize(&candidate) else {
         // Say a file is missing only where it would be readable.
         return Err(if !given.is_absolute() && path(value).is_ok() {
@@ -480,10 +481,8 @@ fn confine(root: &Path, files: &[PathBuf], value: &str) -> Result<PathBuf, Strin
             refused()
         });
     };
-    let allowed = real.starts_with(&real_root)
-        || files
-            .iter()
-            .any(|f| std::fs::canonicalize(f).is_ok_and(|f| f == real));
+    // `root` and `files` were resolved once, when the server started.
+    let allowed = real.starts_with(root) || files.contains(&real);
     if allowed { Ok(real) } else { Err(refused()) }
 }
 
@@ -493,45 +492,52 @@ fn read_file(root: &Path, files: &[PathBuf], a: &ReadArgs) -> CallToolResult {
         Ok(f) => f,
         Err(e) => return CallToolResult::error(e),
     };
-    match std::fs::metadata(&file) {
-        Ok(m) if !m.is_file() => {
+    // The file is opened once, and checked and read through that handle.
+    let opened = std::fs::File::open(&file).and_then(|f| f.metadata().map(|m| (f, m)));
+    let handle = match opened {
+        Ok((_, m)) if !m.is_file() => {
             return CallToolResult::error(format!("`{}` is not a file", a.path));
         }
-        Ok(m) if m.len() > MAX_READ_FILE => {
-            return CallToolResult::error(format!(
-                "`{}` is over {} MiB: use grep",
-                a.path,
-                MAX_READ_FILE / 1024 / 1024
-            ));
-        }
-        Ok(_) => {}
-        Err(e) => return CallToolResult::error(format!("`{}`: {e}", a.path)),
-    }
-    let bytes = match std::fs::read(&file) {
-        Ok(b) => b,
+        Ok((f, _)) => f,
         Err(e) => return CallToolResult::error(format!("`{}`: {e}", a.path)),
     };
-    let text = String::from_utf8_lossy(&bytes);
+    // Read line by line, so a large file (a big diff) can be paged.
+    use std::io::BufRead;
     let start = a.offset.unwrap_or(1).max(1);
     let limit = a.limit.unwrap_or(2000).max(1);
     let mut out = String::new();
     let mut shown = 0;
-    for (i, line) in text.lines().enumerate().skip(start - 1).take(limit) {
+    let mut lines = 0;
+    let mut reader = std::io::BufReader::new(handle);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => return CallToolResult::error(format!("`{}`: {e}", a.path)),
+        }
+        lines += 1;
+        if lines < start {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim_end_matches(['\n', '\r']);
         if out.len() + line.len() > MAX_OUTPUT {
             out.push_str(&format!(
                 "[output cut at {MAX_OUTPUT} bytes, after line {}: read on with offset]\n",
-                i
+                lines - 1
             ));
             break;
         }
-        out.push_str(&format!("{:>6}\t{line}\n", i + 1));
+        out.push_str(&format!("{lines:>6}\t{line}\n"));
         shown += 1;
+        if shown == limit {
+            break;
+        }
     }
     if shown == 0 && out.is_empty() {
-        out = format!(
-            "(no lines from line {start}; the file has {})\n",
-            text.lines().count()
-        );
+        out = format!("(no lines from line {start}; the file has {lines})\n");
     }
     CallToolResult::text(out)
 }
@@ -542,6 +548,9 @@ pub fn grep_args(a: &GrepArgs) -> Result<Vec<String>, String> {
     }
     let mut out: Vec<String> = [
         "grep",
+        // `submodule.recurse` would turn recursion on, which git refuses
+        // with `--untracked`.
+        "--no-recurse-submodules",
         "--untracked",
         "--line-number",
         "-I",
@@ -585,42 +594,75 @@ async fn grep(root: PathBuf, a: GrepArgs) -> CallToolResult {
 }
 
 /// Whether `name` matches the glob `pat`: `*` and `?` within a directory,
-/// `**` across them.
+/// `**` across them (`**/` also matches no directory). Dynamic
+/// programming over pattern and name positions, so the work is bounded
+/// by their product.
 pub fn glob_match(pat: &[u8], name: &[u8]) -> bool {
-    match pat {
-        [] => name.is_empty(),
-        [b'*', b'*', rest @ ..] => {
-            let rest = rest.strip_prefix(b"/").unwrap_or(rest);
-            if rest.is_empty() {
-                return true;
+    // ok[j]: the pattern so far matches name[..j].
+    let mut ok = vec![false; name.len() + 1];
+    ok[0] = true;
+    let mut i = 0;
+    while i < pat.len() {
+        let mut next = vec![false; name.len() + 1];
+        if pat[i] == b'*' && pat.get(i + 1) == Some(&b'*') {
+            // `**` spans anything; `**/` also matches nothing.
+            let slash = pat.get(i + 2) == Some(&b'/');
+            let mut any = false;
+            for j in 0..=name.len() {
+                any |= ok[j];
+                next[j] = any;
             }
-            (0..=name.len())
-                .filter(|&i| i == 0 || name[i - 1] == b'/')
-                .any(|i| glob_match(rest, &name[i..]))
-        }
-        [b'*', rest @ ..] => {
-            for i in 0..=name.len() {
-                if glob_match(rest, &name[i..]) {
-                    return true;
+            if slash {
+                // `**/` as a whole: nothing, or anything ending in `/`.
+                let mut after = vec![false; name.len() + 1];
+                for j in 0..=name.len() {
+                    after[j] = ok[j] || (j > 0 && name[j - 1] == b'/' && next[j - 1]);
                 }
-                if i < name.len() && name[i] == b'/' {
-                    break;
-                }
+                next = after;
+                i += 3;
+            } else {
+                i += 2;
             }
-            false
+        } else if pat[i] == b'*' {
+            let mut run = false;
+            for j in 0..=name.len() {
+                run = ok[j] || (run && j > 0 && name[j - 1] != b'/');
+                next[j] = run;
+            }
+            i += 1;
+        } else {
+            for j in 1..=name.len() {
+                let c = name[j - 1];
+                next[j] = ok[j - 1]
+                    && (if pat[i] == b'?' {
+                        c != b'/'
+                    } else {
+                        c == pat[i]
+                    });
+            }
+            i += 1;
         }
-        [b'?', rest @ ..] => !name.is_empty() && name[0] != b'/' && glob_match(rest, &name[1..]),
-        [c, rest @ ..] => name.first() == Some(c) && glob_match(rest, &name[1..]),
+        ok = next;
     }
+    ok[name.len()]
 }
 
 /// The most paths `glob` lists.
 const MAX_GLOB: usize = 2000;
 
+/// The most of git's file list `glob` searches.
+const MAX_LIST: usize = 64 * 1024 * 1024;
+
+/// The longest glob pattern.
+const MAX_PATTERN: usize = 1024;
+
 /// `glob`: the snapshot's files whose paths match, one per line.
 async fn glob(root: PathBuf, a: GlobArgs) -> CallToolResult {
     if a.pattern.is_empty() || a.pattern.contains('\0') {
         return CallToolResult::error("give a pattern");
+    }
+    if a.pattern.len() > MAX_PATTERN {
+        return CallToolResult::error(format!("give a pattern of at most {MAX_PATTERN} bytes"));
     }
     let mut args: Vec<String> = [
         "ls-files",
@@ -639,11 +681,16 @@ async fn glob(root: PathBuf, a: GlobArgs) -> CallToolResult {
             Err(e) => return CallToolResult::error(e),
         }
     }
-    let out = match git(&root, &args).await {
+    let mut out = match git_capped(&root, &args, MAX_LIST).await {
         Ok(o) => o,
         Err(e) => return CallToolResult::error(format!("could not list files: {e}")),
     };
-    let cut = out.len() > MAX_OUTPUT;
+    let cut = out.len() > MAX_LIST;
+    if cut {
+        // The last record may be part of a path.
+        let end = out.iter().rposition(|b| *b == 0).unwrap_or(0);
+        out.truncate(end);
+    }
     let pat = a.pattern.trim_start_matches("./").as_bytes();
     let by_name = !pat.contains(&b'/');
     let mut seen = std::collections::BTreeSet::new();
@@ -669,7 +716,10 @@ async fn glob(root: PathBuf, a: GlobArgs) -> CallToolResult {
         ));
     }
     if cut {
-        text.push_str("[the file list was cut: give a path]\n");
+        text.push_str(&format!(
+            "[only the first {} MiB of the file list was searched: give a path]\n",
+            MAX_LIST / 1024 / 1024
+        ));
     }
     CallToolResult::text(text)
 }
@@ -717,8 +767,14 @@ const NOTE: &str = "in the repository under review and returns its output. Reads
 
 /// The server's tools, each reading `root`; `read` may also open `files`.
 pub fn router(root: PathBuf, files: Vec<PathBuf>) -> McpRouter {
+    // Resolved once, so a later rename cannot widen what `read` allows.
+    let real_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let files: Vec<PathBuf> = files
+        .iter()
+        .filter_map(|f| std::fs::canonicalize(f).ok())
+        .collect();
     let read = {
-        let root = root.clone();
+        let root = real_root;
         ToolBuilder::new("read")
             .description(
                 "Reads a file in the snapshot under review (path relative to the repository \
@@ -954,6 +1010,11 @@ mod tests {
         assert!(m("**", "any/thing"));
         assert!(m("a?c", "abc"));
         assert!(!m("a?c", "a/c"));
+        assert!(m("**/x", "x"));
+        assert!(!m("**/x", "ax"));
+        // Bounded work on a pattern that fails late.
+        let long = "a".repeat(5000);
+        assert!(!m(&"*a".repeat(500), &format!("{long}b")));
     }
 
     /// The file tools read the snapshot and the diff, and nothing else:
@@ -963,6 +1024,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("snap");
         std::fs::create_dir_all(root.join("src")).unwrap();
+        // As `router` resolves them.
+        let root = std::fs::canonicalize(&root).unwrap();
         let outside = dir.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(outside.join("canary.txt"), "CANARY-outside\n").unwrap();
@@ -980,6 +1043,8 @@ mod tests {
             assert!(out.status.success(), "{out:?}");
         };
         git(&["init", "-q", "-b", "main"]);
+        // Would turn on recursion, which git refuses with --untracked.
+        git(&["config", "submodule.recurse", "true"]);
         std::fs::write(root.join("src/a.rs"), "fn a() {}\n// CANARY-inside\n").unwrap();
         std::fs::write(root.join("new.txt"), "CANARY-untracked\n").unwrap();
         git(&["add", "src/a.rs"]);
@@ -988,7 +1053,7 @@ mod tests {
             std::os::unix::fs::symlink(&outside, root.join("out-dir")).unwrap();
             std::os::unix::fs::symlink(outside.join("canary.txt"), root.join("out-file")).unwrap();
         }
-        let files = vec![diff.clone()];
+        let files = vec![std::fs::canonicalize(&diff).unwrap()];
         let read = |p: &str| {
             read_file(
                 &root,
@@ -1004,6 +1069,17 @@ mod tests {
         assert!(text(&ok).contains("     1\tfn a() {}"), "{}", text(&ok));
         let d = read(&diff.display().to_string());
         assert!(text(&d).contains("+change"), "{d:?}");
+        // Paged by line.
+        let second = read_file(
+            &root,
+            &files,
+            &ReadArgs {
+                path: "src/a.rs".into(),
+                offset: Some(2),
+                limit: Some(1),
+            },
+        );
+        assert_eq!(text(&second), "     2\t// CANARY-inside\n");
         let canary = outside.join("canary.txt").display().to_string();
         let mut refused = vec![canary.clone(), "../outside/canary.txt".to_string()];
         if let Some(home) = std::env::var_os("HOME") {
