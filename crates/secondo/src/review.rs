@@ -621,7 +621,9 @@ async fn start_challenge(
             "`subject` needs exactly one of `text`, `paths` or `target`",
         ));
     }
-    if subject.target.is_none() && (subject.base.is_some() || subject.commit.is_some()) {
+    // Blank values are ignored, as `target_from` ignores them.
+    let set = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if subject.target.is_none() && (set(&subject.base) || set(&subject.commit)) {
         return Err(ErrorInfo::new(
             ErrorCode::InvalidArgument,
             "`subject.base` and `subject.commit` apply only with `subject.target`",
@@ -719,28 +721,36 @@ async fn start_challenge(
     result
 }
 
-/// Whether a directory holds a file at any depth. Gives up, answering yes,
-/// after a few thousand entries, so a large tree costs little.
-fn dir_has_file(dir: &Path) -> bool {
+/// Whether a directory holds a readable file at any depth: a regular
+/// file, or a symlink to one. Gives up, answering yes, after a few
+/// thousand entries, so a large tree costs little. Symlinked directories
+/// are not followed. An error when the top directory cannot be read.
+fn dir_has_file(dir: &Path) -> std::io::Result<bool> {
     let mut queue = vec![dir.to_path_buf()];
     let mut seen = 0;
+    let mut top = true;
     while let Some(d) = queue.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else {
-            continue;
+        let entries = match std::fs::read_dir(&d) {
+            Ok(e) => e,
+            Err(e) if top => return Err(e),
+            Err(_) => continue,
         };
+        top = false;
         for entry in entries.flatten() {
             seen += 1;
             if seen > 5000 {
-                return true;
+                return Ok(true);
             }
             match entry.file_type() {
                 Ok(t) if t.is_dir() => queue.push(entry.path()),
-                Ok(_) => return true,
-                Err(_) => {}
+                Ok(t) if t.is_file() => return Ok(true),
+                // A symlink counts when it leads to a file.
+                Ok(t) if t.is_symlink() && entry.path().is_file() => return Ok(true),
+                _ => {}
             }
         }
     }
-    false
+    Ok(false)
 }
 
 /// Paths must exist, and a directory must hold a file. Relative paths are
@@ -753,6 +763,7 @@ fn check_paths(workspace: &Path, paths: &[String]) -> Result<Vec<String>, ErrorI
         ));
     }
     let mut missing = Vec::new();
+    let mut empty = Vec::new();
     for p in paths {
         let full = if Path::new(p).is_absolute() {
             PathBuf::from(p)
@@ -760,24 +771,32 @@ fn check_paths(workspace: &Path, paths: &[String]) -> Result<Vec<String>, ErrorI
             workspace.join(p)
         };
         if !full.exists() {
-            missing.push(p.as_str());
-        } else if full.is_dir() && !dir_has_file(&full) {
-            return Err(ErrorInfo::new(
-                ErrorCode::InvalidArgument,
-                format!("`subject.paths`: {p} is a directory with no files to read"),
-            ));
+            missing.push(p.clone());
+        } else if full.is_dir() {
+            match dir_has_file(&full) {
+                Ok(true) => {}
+                Ok(false) => empty.push(format!("{p} is a directory with no files to read")),
+                Err(e) => empty.push(format!("{p} could not be read: {e}")),
+            }
         }
     }
-    if missing.is_empty() {
+    let mut problems = Vec::new();
+    if !missing.is_empty() {
+        problems.push(format!(
+            "not found in {}: {}",
+            workspace.display(),
+            missing.join(", ")
+        ));
+    }
+    if !empty.is_empty() {
+        problems.push(format!("`subject.paths`: {}", empty.join("; ")));
+    }
+    if problems.is_empty() {
         Ok(paths.to_vec())
     } else {
         Err(ErrorInfo::new(
             ErrorCode::InvalidArgument,
-            format!(
-                "not found in {}: {}",
-                workspace.display(),
-                missing.join(", ")
-            ),
+            problems.join("; "),
         ))
     }
 }
@@ -800,6 +819,26 @@ mod target_tests {
         );
         assert!(check_paths(dir.path(), &["full".into()]).is_ok());
         assert!(check_paths(dir.path(), &["full/nested/a.rs".into()]).is_ok());
+        // Both problems at once.
+        let err = check_paths(dir.path(), &["gone.rs".into(), "empty".into()]).unwrap_err();
+        assert!(
+            err.message.contains("not found")
+                && err.message.contains("gone.rs")
+                && err.message.contains("empty is a directory"),
+            "{}",
+            err.message
+        );
+        #[cfg(unix)]
+        {
+            // A dangling link is not a file to read; a link to a file is.
+            let links = dir.path().join("links");
+            std::fs::create_dir(&links).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("nowhere"), links.join("dead")).unwrap();
+            assert!(check_paths(dir.path(), &["links".into()]).is_err());
+            std::os::unix::fs::symlink(dir.path().join("full/nested/a.rs"), links.join("ok"))
+                .unwrap();
+            assert!(check_paths(dir.path(), &["links".into()]).is_ok());
+        }
     }
 
     #[test]
