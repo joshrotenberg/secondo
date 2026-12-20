@@ -224,9 +224,24 @@ pub(crate) fn refuse_unknown_names(names: Vec<String>, hint: &str) -> Result<(),
         return Ok(());
     }
     let plural = if names.len() == 1 { "" } else { "s" };
+    // Names other tools use for the directory to work in.
+    let directory = names.iter().any(|n| {
+        matches!(
+            n.trim_matches('`'),
+            "cwd" | "dir" | "directory" | "path" | "repo" | "repository" | "root" | "project"
+        )
+    });
+    let workspace_hint = if directory {
+        "; the directory to work in is `workspace`, an absolute path (default: the server's working directory)"
+    } else {
+        ""
+    };
     Err(ErrorInfo::new(
         ErrorCode::InvalidArgument,
-        format!("unknown argument{plural} {}{hint}", names.join(", ")),
+        format!(
+            "unknown argument{plural} {}{workspace_hint}{hint}",
+            names.join(", ")
+        ),
     ))
 }
 
@@ -1684,6 +1699,13 @@ mod tests {
                 "{tool}: {message}"
             );
         }
+        // Another tool's name for the working directory points at `workspace`.
+        let result = client
+            .call_tool("secondo_ask", json!({"question": "q", "cwd": "/tmp"}))
+            .await;
+        let (code, message) = code_and_message(result.structured_content.unwrap());
+        assert_eq!(code, "invalid_argument");
+        assert!(message.contains("is `workspace`"), "{message}");
     }
 
     #[tokio::test]

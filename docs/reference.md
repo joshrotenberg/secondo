@@ -78,6 +78,13 @@ verb table such as `[review]` for that tool only), for example with
 
 ## Jobs
 
+Every paid tool, and `secondo_config`, takes `workspace`: the absolute path
+of the repository or directory to work in. Without it, the workspace is the
+server's working directory, which the plugins set to the session's
+directory. A client that works across several repositories passes
+`workspace` on each call, or runs one `secondo serve` per repository. The
+result reports the workspace used as `job.workspace`.
+
 A call holds for up to `wait_seconds` (default 120, at most 600). If the job
 is still running then, the result names it, and `secondo_job_result`
 collects it later. Every job runs in its own process group (a Job Object on
