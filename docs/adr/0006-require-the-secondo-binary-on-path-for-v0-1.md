@@ -6,6 +6,8 @@ Date: 2026-12-19
 
 Accepted
 
+Relates to [11. Install the host plugin from files embedded in the binary](0011-install-the-host-plugin-from-files-embedded-in-the-binary.md)
+
 ## Context
 
 The Claude Code and Codex plugins start `secondo serve` and `secondo hook`, so they need to find the binary. Options considered:
