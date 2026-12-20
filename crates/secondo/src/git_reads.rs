@@ -281,6 +281,9 @@ async fn git(root: &Path, args: &[String]) -> Result<Vec<u8>, String> {
     .env("GIT_OPTIONAL_LOCKS", "0")
     .env("GIT_TERMINAL_PROMPT", "0")
     .env("GIT_NO_LAZY_FETCH", "1")
+    // An empty list allows no transport, on Git versions that ignore
+    // GIT_NO_LAZY_FETCH and over any per-protocol config.
+    .env("GIT_ALLOW_PROTOCOL", "")
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped())
