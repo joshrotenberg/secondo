@@ -840,6 +840,11 @@ pub struct DelegateStart {
     /// one of them even if the caller changed the original meanwhile.
     #[serde(default)]
     pub copied_blobs: Vec<String>,
+    /// The symlinks among the copies ([`copy_fingerprints`]): a staged
+    /// symlink with one's target is left out once that copy is gone from
+    /// its own path.
+    #[serde(default)]
+    pub copied_links: Vec<CopiedLink>,
 }
 
 /// Prepare a delegate worktree. With no `base` the worktree starts at
@@ -912,6 +917,7 @@ pub fn prepare_delegate(
         includes_uncommitted,
         copied: Vec::new(),
         copied_blobs: Vec::new(),
+        copied_links: Vec::new(),
     })
 }
 
@@ -1551,18 +1557,27 @@ pub fn collect_delegate(
         while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
             let meta = String::from_utf8_lossy(meta);
             let parts: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
-            if let [old_mode, _, old_id, new_id, ..] = parts.as_slice() {
+            if let [old_mode, new_mode, old_id, new_id, ..] = parts.as_slice() {
                 entries.push((
                     path,
                     old_mode.to_string(),
                     old_id.to_string(),
                     new_id.to_string(),
+                    *new_mode == "120000",
                 ));
             }
         }
         // Staging can change bytes (line endings), so the staged blob is
         // checked against the copies' blobs too.
         let copied_blobs = copies.blob_ids(entries.iter().map(|e| e.3.as_str()), &raw);
+        // Targets of copied symlinks no longer at their own path, as they
+        // were copied: a staged symlink with one is that copy moved.
+        let moved_links: std::collections::HashSet<&str> = start
+            .copied_links
+            .iter()
+            .filter(|l| std::fs::read_link(wt.join(&l.path)).ok().as_ref() != Some(&l.target))
+            .map(|l| l.blob.as_str())
+            .collect();
         // Fingerprints taken when copying, sorted for search: they match the
         // staged blob, or the file's own bytes where staging changed them.
         let mut fingerprints = start.copied_blobs.clone();
@@ -1574,7 +1589,7 @@ pub fn collect_delegate(
         };
         let mut unfiltered: Vec<(usize, PathBuf)> = Vec::new();
         let mut moved: Vec<(&[u8], String)> = Vec::new();
-        for (i, (path, old_mode, old_id, new_id)) in entries.iter().enumerate() {
+        for (i, (path, old_mode, old_id, new_id, link)) in entries.iter().enumerate() {
             let path: &[u8] = path;
             let shown = String::from_utf8_lossy(path);
             let by_case = ignore_case && {
@@ -1586,13 +1601,15 @@ pub fn collect_delegate(
                 })
             };
             let on_disk = wt.join(path_from_bytes(path));
-            if by_case
-                || copied_blobs.contains(new_id)
-                || fingerprinted(new_id)
-                || copies.holds(&on_disk)
-            {
+            let matched = if *link {
+                moved_links.contains(new_id.as_str())
+            } else {
+                copied_blobs.contains(new_id) || fingerprinted(new_id) || copies.holds(&on_disk)
+            };
+            if by_case || matched {
                 moved.push((path, format!("{old_mode} {old_id}")));
-            } else if !fingerprints.is_empty()
+            } else if !*link
+                && !fingerprints.is_empty()
                 && std::fs::symlink_metadata(&on_disk)
                     .is_ok_and(|m| m.is_file() && m.len() >= MIN_MATCH_BYTES)
             {
@@ -1604,7 +1621,7 @@ pub fn collect_delegate(
             let ids = hash_files(&paths, &raw);
             for ((i, _), id) in unfiltered.iter().zip(ids) {
                 if id.is_some_and(|id| fingerprinted(&id)) {
-                    let (path, old_mode, old_id, _) = &entries[*i];
+                    let (path, old_mode, old_id, _, _) = &entries[*i];
                     moved.push((path, format!("{old_mode} {old_id}")));
                 }
             }
@@ -2011,32 +2028,53 @@ fn c_quote(path: &Path) -> Vec<u8> {
 /// Largest copied file read for line endings when fingerprinting.
 const FINGERPRINT_READ_MAX: u64 = 8 * 1024 * 1024;
 
-/// git's blob ids, unfiltered, of the regular files `copy_ignored` wrote
-/// for `copied` in `start`'s worktree, at least 16 bytes long,
-/// plus warnings: recorded when copying, so collection can recognize a
-/// copy's content elsewhere after the caller changed or removed the
-/// original (#323). A file with CRLF line endings also gets the id of its
-/// LF form, as git may store or check it out converted, and a copied
-/// symlink with a target at least as long gets the id of its target, which
-/// is its blob in git. The warnings name files that could not be
-/// fingerprinted.
-pub fn copy_fingerprints(start: &DelegateStart, copied: &[PathBuf]) -> (Vec<String>, Vec<String>) {
-    fn walk(p: &Path, out: &mut Vec<PathBuf>, links: &mut Vec<PathBuf>) {
-        if out.len() + links.len() >= COPY_MAX_FILES {
-            return;
-        }
+/// A symlink `copy_ignored` copied.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CopiedLink {
+    /// Where, relative to the worktree, with `/`.
+    pub path: String,
+    /// Its target.
+    pub target: PathBuf,
+    /// The blob id of its target, which is how git stores it.
+    pub blob: String,
+}
+
+/// What [`copy_fingerprints`] records of the copies.
+#[derive(Debug, Default)]
+pub struct CopyFingerprints {
+    /// git's blob ids, unfiltered, of the copied regular files.
+    pub blobs: Vec<String>,
+    /// Each copied symlink.
+    pub links: Vec<CopiedLink>,
+    /// Copies that could not be fingerprinted.
+    pub warnings: Vec<String>,
+}
+
+/// Fingerprints of what `copy_ignored` wrote for `copied` in `start`'s
+/// worktree, taken when copying, so collection can recognize a copy's
+/// content elsewhere after the caller changed or removed the original
+/// (#323). Regular files at least [`MIN_MATCH_BYTES`] long get their blob
+/// id, and a CRLF file also that of its LF form, as git may store or check
+/// it out converted. Symlinks get their target's blob id, used only for a
+/// staged symlink, and only once the copy at its own path is gone.
+pub fn copy_fingerprints(start: &DelegateStart, copied: &[PathBuf]) -> CopyFingerprints {
+    fn walk(p: &Path, files: &mut Vec<PathBuf>, links: &mut Vec<PathBuf>) {
         let Ok(meta) = std::fs::symlink_metadata(p) else {
             return;
         };
-        if meta.is_file() && meta.len() >= MIN_MATCH_BYTES {
-            out.push(p.to_path_buf());
-        } else if meta.file_type().is_symlink() {
-            links.push(p.to_path_buf());
+        if meta.file_type().is_symlink() {
+            if links.len() < COPY_MAX_FILES {
+                links.push(p.to_path_buf());
+            }
+        } else if meta.is_file() {
+            if meta.len() >= MIN_MATCH_BYTES && files.len() < COPY_MAX_FILES {
+                files.push(p.to_path_buf());
+            }
         } else if meta.is_dir()
             && let Ok(entries) = std::fs::read_dir(p)
         {
             for e in entries.flatten() {
-                walk(&e.path(), out, links);
+                walk(&e.path(), files, links);
             }
         }
     }
@@ -2046,19 +2084,33 @@ pub fn copy_fingerprints(start: &DelegateStart, copied: &[PathBuf]) -> (Vec<Stri
         walk(&start.worktree.join(rel), &mut files, &mut links);
     }
     let raw = |args: &[&str], input: Option<&[u8]>| git_raw(&start.repo_root, args, &[], input);
+    let mut out = CopyFingerprints::default();
+    let mut missed: Vec<&PathBuf> = Vec::new();
     let refs: Vec<&PathBuf> = files.iter().collect();
-    let mut ids = Vec::new();
-    let mut missed = Vec::new();
     for (path, id) in files.iter().zip(hash_files(&refs, &raw)) {
         match id {
-            Some(id) => ids.push(id),
+            Some(id) => out.blobs.push(id),
             None => missed.push(path),
         }
     }
-    // LF forms of CRLF files, and symlink targets, written aside to hash
-    // them in one call.
-    let aside = std::env::temp_dir().join(format!("secondo-lf-{}", uuid::Uuid::new_v4()));
-    let mut lf = Vec::new();
+    // LF forms and symlink targets are written aside to hash them in one
+    // call, in a directory only this user can read: they can hold secrets.
+    let aside = std::env::temp_dir().join(format!("secondo-fp-{}", uuid::Uuid::new_v4()));
+    let made = {
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(&aside).is_ok()
+    };
+    let mut aside_files: Vec<PathBuf> = Vec::new();
+    let mut put = |bytes: &[u8]| -> Option<usize> {
+        let to = aside.join(aside_files.len().to_string());
+        (made && std::fs::write(&to, bytes).is_ok()).then(|| {
+            aside_files.push(to);
+            aside_files.len() - 1
+        })
+    };
+    let mut lf_count = 0;
     for path in &files {
         let small = std::fs::symlink_metadata(path).is_ok_and(|m| m.len() <= FINGERPRINT_READ_MAX);
         let Some(bytes) = small.then(|| std::fs::read(path).ok()).flatten() else {
@@ -2074,34 +2126,44 @@ pub fn copy_fingerprints(start: &DelegateStart, copied: &[PathBuf]) -> (Vec<Stri
                 converted.push(b);
             }
         }
-        let to = aside.join(lf.len().to_string());
-        if std::fs::create_dir_all(&aside).is_ok() && std::fs::write(&to, converted).is_ok() {
-            lf.push(to);
+        if put(&converted).is_some() {
+            lf_count += 1;
         }
     }
-    // Symlink targets as git stores them: the target's bytes.
+    // Each link with the index of its target's bytes aside, if written.
+    let mut link_slots: Vec<(&PathBuf, Option<usize>)> = Vec::new();
     for link in &links {
-        let Ok(target) = std::fs::read_link(link) else {
-            continue;
-        };
-        #[cfg(unix)]
-        let bytes = std::os::unix::ffi::OsStrExt::as_bytes(target.as_os_str()).to_vec();
-        #[cfg(not(unix))]
-        let bytes = target.to_string_lossy().replace('\\', "/").into_bytes();
-        if (bytes.len() as u64) < MIN_MATCH_BYTES {
-            continue;
-        }
-        let to = aside.join(lf.len().to_string());
-        if std::fs::create_dir_all(&aside).is_ok() && std::fs::write(&to, bytes).is_ok() {
-            lf.push(to);
+        let slot = std::fs::read_link(link).ok().and_then(|target| {
+            #[cfg(unix)]
+            let bytes = std::os::unix::ffi::OsStrExt::as_bytes(target.as_os_str()).to_vec();
+            #[cfg(not(unix))]
+            let bytes = target.to_string_lossy().into_owned().into_bytes();
+            put(&bytes)
+        });
+        link_slots.push((link, slot));
+    }
+    let aside_refs: Vec<&PathBuf> = aside_files.iter().collect();
+    let aside_ids = hash_files(&aside_refs, &raw);
+    let _ = std::fs::remove_dir_all(&aside);
+    out.blobs
+        .extend(aside_ids.iter().take(lf_count).flatten().cloned());
+    for (link, slot) in link_slots {
+        let id = slot.and_then(|i| aside_ids.get(i).cloned().flatten());
+        let rel = link
+            .strip_prefix(&start.worktree)
+            .ok()
+            .and_then(Path::to_str);
+        match (id, rel, std::fs::read_link(link)) {
+            (Some(blob), Some(rel), Ok(target)) => out.links.push(CopiedLink {
+                path: rel.replace('\\', "/"),
+                target,
+                blob,
+            }),
+            _ => missed.push(link),
         }
     }
-    let lf_refs: Vec<&PathBuf> = lf.iter().collect();
-    ids.extend(hash_files(&lf_refs, &raw).into_iter().flatten());
-    let _ = std::fs::remove_dir_all(&aside);
-    ids.sort();
-    ids.dedup();
-    let mut warnings = Vec::new();
+    out.blobs.sort();
+    out.blobs.dedup();
     if !missed.is_empty() {
         let shown: Vec<String> = missed
             .iter()
@@ -2112,8 +2174,8 @@ pub fn copy_fingerprints(start: &DelegateStart, copied: &[PathBuf]) -> (Vec<Stri
             })
             .collect();
         let more = missed.len().saturating_sub(20);
-        warnings.push(format!(
-            "{} copied files could not be fingerprinted, so their content is recognized \
+        out.warnings.push(format!(
+            "{} copied entries could not be fingerprinted, so their content is recognized \
              elsewhere in the result only while the originals are unchanged: {}{}",
             missed.len(),
             shown.join(", "),
@@ -2124,7 +2186,7 @@ pub fn copy_fingerprints(start: &DelegateStart, copied: &[PathBuf]) -> (Vec<Stri
             }
         ));
     }
-    (ids, warnings)
+    out
 }
 
 /// Bytes of copied paths per git call at collection, well under Windows'
@@ -3873,23 +3935,38 @@ mod tests {
             repo.path().join("cache/link"),
         )
         .unwrap();
+        std::os::unix::fs::symlink("a.txt", repo.path().join("cache/short")).unwrap();
+        std::os::unix::fs::symlink(
+            "kept/relative/target-path.txt",
+            repo.path().join("cache/kept"),
+        )
+        .unwrap();
         let (_s, job, wt) = scratch();
         let start = prepare_delegate(repo.path(), None, false, &job, &wt).unwrap();
         let (copied, _) = copy_ignored(&start, repo.path(), &[PathBuf::from("cache")], &[]);
-        let (copied_blobs, warnings) = copy_fingerprints(&start, &copied);
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(copied_blobs.len(), 1, "{copied_blobs:?}");
+        let fp = copy_fingerprints(&start, &copied);
+        assert!(fp.warnings.is_empty(), "{:?}", fp.warnings);
+        assert_eq!(fp.links.len(), 3, "{fp:?}");
         let start = DelegateStart {
             copied,
-            copied_blobs,
+            copied_blobs: fp.blobs,
+            copied_links: fp.links,
             ..start
         };
+        // Moved; a short target too. The run's own link with a copied
+        // link's target, while that copy stays, is its own, as is a file
+        // holding a target's text.
         std::fs::rename(wt.join("cache/link"), wt.join("moved-link")).unwrap();
+        std::fs::rename(wt.join("cache/short"), wt.join("moved-short")).unwrap();
+        std::os::unix::fs::symlink("kept/relative/target-path.txt", wt.join("own-link")).unwrap();
+        std::fs::write(wt.join("text.txt"), "some/relative/target-path.txt").unwrap();
         std::fs::write(wt.join("b.txt"), "b\n").unwrap();
         let changes =
             collect_delegate(&start, "secondo/j-link", "m", &job.join("diff.patch")).unwrap();
-        assert_eq!(changes.left_out_copies_elsewhere, vec!["moved-link"]);
-        assert_eq!(changes.changed_files, vec!["b.txt"]);
+        let mut elsewhere = changes.left_out_copies_elsewhere.clone();
+        elsewhere.sort();
+        assert_eq!(elsewhere, vec!["moved-link", "moved-short"]);
+        assert_eq!(changes.changed_files, vec!["b.txt", "own-link", "text.txt"]);
         remove_worktree(repo.path(), &wt);
     }
 
@@ -3953,10 +4030,11 @@ mod tests {
             &[PathBuf::from(".env"), PathBuf::from(".crlf")],
             &[],
         );
-        let (copied_blobs, warnings) = copy_fingerprints(&start, &copied);
-        assert!(warnings.is_empty(), "{warnings:?}");
+        let fp = copy_fingerprints(&start, &copied);
+        assert!(fp.warnings.is_empty(), "{:?}", fp.warnings);
         // The CRLF file's LF form too.
-        assert_eq!(copied_blobs.len(), 3, "{copied_blobs:?}");
+        assert_eq!(fp.blobs.len(), 3, "{fp:?}");
+        let copied_blobs = fp.blobs;
         let start = DelegateStart {
             copied,
             copied_blobs,
