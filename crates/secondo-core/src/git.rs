@@ -1682,7 +1682,7 @@ const COPY_MAX_TIME: std::time::Duration = std::time::Duration::from_secs(120);
 /// root, and the ones that do not exist.
 /// A relative path as git spells it: `/` between components. Only
 /// Windows separates with `\\`; on Unix it is a filename character.
-fn git_spelling(p: &Path) -> String {
+pub fn git_spelling(p: &Path) -> String {
     let s = p.to_string_lossy();
     if cfg!(windows) {
         s.replace('\\', "/")
