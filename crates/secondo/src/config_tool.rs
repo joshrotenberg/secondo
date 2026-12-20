@@ -112,6 +112,7 @@ fn top_level_of(key: &str) -> Option<String> {
     }
     match rest {
         "backend" => Some("default_backend".into()),
+        "backends" => Some("backends".into()),
         "wait_seconds" | "timeout_seconds" => Some(rest.into()),
         _ => {
             let (backend, field) = rest.split_once('.')?;

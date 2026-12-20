@@ -272,7 +272,9 @@ async fn real_main(command: Cmd) -> ExitCode {
             .into_iter()
             .filter(|k| std::env::var_os(k.override_var()).is_some_and(|v| !v.is_empty()))
             .collect();
-            if doctor::passes(&probes, setup_ok, &overridden, loaded.backends().as_deref()) {
+            // Passes when any tool has an allowed backend that can run.
+            let allowed = doctor::allowed_by_any_tool(&loaded);
+            if doctor::passes(&probes, setup_ok, &overridden, allowed.as_deref()) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE

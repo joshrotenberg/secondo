@@ -121,7 +121,8 @@ contradicts it; a `mode` with `continue_from`; and a `mode` from a client
 that does not say which host it is.
 
 Every job records how it was chosen in `job.resolved`: `mode` is `cross` or
-`fresh` (absent when the host is not known), and `skipped` lists the
+`fresh` (absent when the host is not known, and for a `continue_from` of
+the host's own provider, which keeps its context), and `skipped` lists the
 backends passed over, each with a reason: `not_installed`, `signed_out`,
 `not_allowed` or `mode`.
 

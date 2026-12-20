@@ -573,7 +573,12 @@ async fn start_review(
     // The backend that would run without `native`: the call's, the
     // config's, or the one the host default picks among those installed
     // (the provider that is not the host, else the host's own).
-    let configured = input.common.backend.or(config.backend(Verb::Review));
+    // A configured backend that does not fit `mode` gives way to it, so it
+    // neither runs nor turns on `native` from config.
+    let mode = input.common.mode.unwrap_or_default();
+    let configured = input.common.backend.or(config
+        .backend(Verb::Review)
+        .filter(|b| crate::serve::fits(mode, host.as_deref(), *b)));
     // When nothing allowed can run, report that, not a native refusal;
     // an explicit `native: true` is checked on its own below.
     let would_run = match configured {

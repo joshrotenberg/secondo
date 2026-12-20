@@ -1243,7 +1243,7 @@ pub(crate) fn relation(host: Option<&str>, kind: BackendKind) -> Option<&'static
     host_provider(host).map(|h| if h == kind { "fresh" } else { "cross" })
 }
 
-fn fits(mode: Mode, host: Option<&str>, kind: BackendKind) -> bool {
+pub(crate) fn fits(mode: Mode, host: Option<&str>, kind: BackendKind) -> bool {
     match mode {
         Mode::Any => true,
         Mode::Cross => relation(host, kind) == Some("cross"),
@@ -1590,10 +1590,16 @@ pub(crate) async fn choose_backend(
             .next_step(NextStep::tool("secondo_backends", serde_json::json!({})))
             .with_backend(kind)
     })?;
+    // A resumed session keeps its context: not `fresh`, whatever the
+    // provider.
+    let mode = match source {
+        Source::Continued => relation(host, kind).filter(|m| *m == "cross"),
+        _ => relation(host, kind),
+    };
     Ok(Chosen {
         kind,
         path,
-        mode: relation(host, kind),
+        mode,
         skipped: Vec::new(),
     })
 }
@@ -2702,6 +2708,18 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.message.contains("continue_from"), "{}", err.message);
+        // A same-provider continuation keeps its context: not `fresh`.
+        let continued = choose_backend(
+            requested(Some(BackendKind::Claude), None, None),
+            Mode::Any,
+            Verb::Ask,
+            Some("claude-code"),
+            &signed_in,
+            &all,
+        )
+        .await
+        .unwrap();
+        assert_eq!(continued.mode, None);
 
         // `mode: cross` with the only cross backend signed out and Claude
         // usable is refused, not run signed out.
