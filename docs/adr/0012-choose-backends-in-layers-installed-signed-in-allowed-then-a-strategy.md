@@ -8,81 +8,101 @@ Proposed
 
 ## Context
 
-Secondo runs one of two agent CLIs, Claude Code and Codex. When a call names
-no backend, it picks the provider that is not the host, falling back to
-whichever is installed. That rule has three gaps:
+Secondo runs one of two agent CLIs, Claude Code and Codex. Secondo serves two
+uses:
 
-- A backend that is installed but signed out is still picked, and the job
-  fails.
-- A user cannot limit secondo to one provider, for example Claude only for a
-  project while Codex usage is low (issue 361).
-- "The other provider" means nothing with more than two backends (issue 379),
-  and it cannot express sending one call to several providers, such as an
-  "ultra review" run across more than one provider.
+- A review by a different model.
+- A review by the same model in a fresh context, with none of the session's
+  history.
 
-Same-provider use is a first-class setup: the backend is a new process without
-the session's context.
+Both are first-class. A different model adds a second view, and a fresh
+context of the same model has proved useful on its own.
+
+Before issue 361, a call that named no backend picked the provider that is not
+the host, then whichever was installed. That rule has three problems:
+
+- It picked a backend that is installed but signed out.
+- It could not limit secondo to one provider, for example Claude only for a
+  project while Codex usage is low.
+- It does not extend to more backends or to sending one call to several
+  (issue 379).
 
 ### Options considered
 
-- Keep the host-relative rule and add a setting for each case. Simple now, but
-  every new case becomes another special rule.
-- One ordered preference list. It covers pinning and order, but it mixes what
-  the user allows with how a backend is chosen, and it cannot express fan-out.
-- Layers, with the strategy last. Chosen.
+- **Keep the host-relative rule and add a setting for each case.** Every new
+  case becomes another special rule.
+- **One ordered list with no layers.** It mixes what is available with what
+  the user prefers, and it cannot express fan-out.
+- **Layers, with an ordered list as the policy and a mode per call.** Chosen.
 
 ## Decision
 
 A call that needs a backend narrows the candidates in four layers:
 
-1. **Available.** The CLI is found on PATH or through its `SECONDO_*_BIN`
+1. **Available.** The CLI is found on PATH, or through its `SECONDO_*_BIN`
    override.
 2. **Usable.** The CLI does not report that it is signed out. A check that
-   cannot tell counts as usable, so the job reports the real error. The result
-   is reused for a short time.
-3. **Allowed.** `backends` in the user config or the repository's
-   `.secondo.toml` lists the backends secondo may use; unset allows every one,
-   and the repository file wins over the user file. A call or continuation
-   that names a backend not allowed is refused, naming the file. A configured
-   `default_backend`, per-tool `backend` or `[review] native = true` that needs
-   one not allowed is skipped. Pinning one provider for a project is
-   `backends = ["claude"]`.
-4. **Strategy.** Picks from what is left.
-   - `cross_provider`, the default: the provider that is not the host, then
-     the host's own. A configured `default_backend` or per-tool `backend`
-     comes before the strategy. When no candidate is usable, the first
-     available allowed one is used.
-   - `fixed`: always the configured backend, which is what `default_backend`
-     does today.
-   - `fan_out`, designed but not built: one call goes to every allowed and
-     usable backend, or N of them, and the results are combined per command:
-     - review and challenge: merge findings, de-duplicate by fingerprint and
-       location, and mark which providers raised each one (an "ultra review");
-     - ask: return each answer with its provider, plus a merged answer or a
-       comparison;
-     - delegate: each provider works in its own worktree and branch, and the
-       result lists them so the host or the user can pick one or merge them.
-   - Further strategies, such as round-robin or a preference order, fit here
-     without changing the first three layers.
+   cannot tell counts as usable. The result is reused for a short time.
+3. **Allowed.** `backends`, in the user config or the repository's
+   `.secondo.toml`, is an ordered list of the backends secondo may use. The
+   repository file wins over the user file.
+   - A call or continuation that names a backend that is not in the list is
+     refused, and the message names the file.
+   - A configured backend or option that needs a backend outside the list is
+     skipped.
+4. **Strategy.** This picks from the candidates that are left.
+   - The order of the list is the preference. When `backends` is unset, the
+     default order is the other provider first and the host's own second. So
+     a call gets a different model when one is available, and a fresh
+     context of the same model otherwise. There is no rule against using the
+     host's provider.
+   - A per-call `mode` narrows the choice:
+     - `cross`: a provider other than the host's.
+     - `fresh`: the host's own provider, in a new process.
+     - `any` (the default): the first candidate in order.
 
-`secondo_backends` and `secondo doctor` report each layer: installed and
-sign-in state per backend, the allowed list and the file that sets it, any
-backend configured per tool, the strategy, and the default it picks with the
-reason.
+     A mode that no candidate meets is refused with the reason.
+   - Every result records which backend ran and whether the run was `cross`
+     or `fresh`.
+   - One reviewer per call for now. Fan-out, where one call goes to several
+     backends, is designed but not built. The first case is a panel of
+     `cross` plus `fresh` on the same diff. Results are combined by command:
+     - **review and challenge:** merge findings, de-duplicate them, and mark
+       which backends raised each one (an "ultra review").
+     - **ask:** each answer with its backend, plus a merged answer or a
+       comparison.
+     - **delegate:** one branch per backend, to pick from or merge.
 
-Issue 361 builds layers 1 to 3 and `cross_provider`. A setting to choose the
-strategy, and `fan_out`, come with issue 379.
+`secondo_backends` and `secondo doctor` report each layer and the backend the
+default picks, with the reason.
+
+### Proposed, not yet decided
+
+- A result lists the backends that were skipped (missing, signed out, out of
+  usage), so none is skipped silently.
+- A per-verb list (`[review] backends`, `[delegate] backends`) overrides the
+  global list.
+- Options that belong to one backend go under `[backends.<name>]`. They are
+  checked at load, and an unknown key is an error.
+
+### What is built
+
+Issue 361 (PR 380) built layers 1 to 3, the default order, and reporting in
+`secondo_backends` and `secondo doctor`. A configured `default_backend` or
+per-tool `backend` still comes before the default order. Two differences
+from this decision remain for issue 379:
+
+- `backends` limits the candidates, but its order is not yet the preference:
+  the host-relative order still applies.
+- `mode`, the `cross` or `fresh` record, and fan-out are not built.
 
 ## Consequences
 
-- Pinning, sign-in fallback and more backends each change one layer. A new
-  backend only joins layers 1 and 2.
-- A user can see why a backend was picked, or why a call was refused.
-- Choosing a default costs a sign-in check per backend. It is cached for two
-  minutes and runs only when a call names no backend.
-- `fan_out` multiplies cost by the number of providers, so it is asked for
-  explicitly, per call or by setting the strategy, and is never the default.
-  It needs a result shape that holds several results per job, designed with
-  issue 379.
-- A backend-specific option such as `native` must say which backends it
-  applies to, so the allowed layer can skip or refuse it.
+- A user who wants a different model, a fresh context, or one provider only
+  sets a list or a mode, not a special case.
+- A new backend only joins layers 1 and 2, plus the list.
+- A user can see which backend ran, why, and whether it was a different model
+  or a fresh context.
+- Choosing a default costs a cached sign-in check for each backend.
+- Fan-out multiplies cost by the number of backends, so it is asked for
+  explicitly and is never the default.
