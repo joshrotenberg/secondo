@@ -58,6 +58,8 @@ pub struct VerbDefaults {
     /// Delegate: ignored paths copied into the worktree, relative to the
     /// workspace.
     pub worktree_copy: Option<Vec<String>>,
+    /// Delegate: also copy what the repository's `.worktreeinclude` lists.
+    pub worktree_include: Option<bool>,
     /// Overrides `[claude]` for this verb.
     pub claude: Option<BackendDefaults>,
     /// Overrides `[codex]` for this verb.
@@ -86,6 +88,7 @@ impl VerbDefaults {
                 }
                 (a, b) => a.or(b),
             },
+            worktree_include: self.worktree_include.or(base.worktree_include),
             claude: merge_backend(self.claude, base.claude),
             codex: merge_backend(self.codex, base.codex),
         }
@@ -254,6 +257,11 @@ impl File {
                 ),
                 ("branch_ttl_days", v.branch_ttl_days.is_some(), "[delegate]"),
                 ("worktree_copy", v.worktree_copy.is_some(), "[delegate]"),
+                (
+                    "worktree_include",
+                    v.worktree_include.is_some(),
+                    "[delegate]",
+                ),
             ];
             for (key, set, applies) in misplaced {
                 let fits = match key {
@@ -435,6 +443,11 @@ impl Config {
                 days.saturating_mul(24 * 60 * 60),
             )),
         }
+    }
+
+    /// Whether delegate jobs also copy what `.worktreeinclude` lists.
+    pub fn worktree_include(&self) -> bool {
+        self.verb(Verb::Delegate).worktree_include.unwrap_or(true)
     }
 
     /// Ignored paths every delegate job copies into its worktree.
@@ -797,12 +810,14 @@ mod tests {
                 native,
                 branch_ttl_days,
                 worktree_copy,
+                worktree_include,
                 claude,
                 codex,
             } = verb.unwrap_or_else(|| panic!("[{name}] missing"));
             if name == "delegate" {
                 assert!(branch_ttl_days.is_some(), "[delegate] branch_ttl_days");
                 assert!(worktree_copy.is_some(), "[delegate] worktree_copy");
+                assert!(worktree_include.is_some(), "[delegate] worktree_include");
             }
             assert!(
                 backend.is_some() && wait_seconds.is_some() && timeout_seconds.is_some(),

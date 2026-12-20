@@ -2720,6 +2720,75 @@ async fn cleanup_prunes_a_branch_after_its_linked_worktree_is_removed() {
 }
 
 #[tokio::test]
+async fn delegate_copies_what_worktreeinclude_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    std::fs::write(work.join(".gitignore"), ".env\nnode_modules/\n*.log\n").unwrap();
+    git(&work, &["add", ".gitignore"]);
+    git(&work, &["commit", "-q", "-m", "ignore"]);
+    std::fs::write(
+        work.join(".worktreeinclude"),
+        ".env\nnode_modules/\nsub/*.log\nloose.txt\n",
+    )
+    .unwrap();
+    std::fs::write(work.join(".env"), "TOKEN=fake\n").unwrap();
+    std::fs::create_dir_all(work.join("node_modules/pkg")).unwrap();
+    std::fs::write(work.join("node_modules/pkg/index.js"), "x\n").unwrap();
+    std::fs::create_dir_all(work.join("sub")).unwrap();
+    std::fs::write(work.join("sub/run.log"), "log\n").unwrap();
+    std::fs::write(work.join("top.log"), "not listed\n").unwrap();
+    // Listed but not ignored by git: skipped with a warning.
+    std::fs::write(work.join("loose.txt"), "loose\n").unwrap();
+    let codex = format!(
+        "#version codex-cli 0.177.4\n#copy .env=seen-env.txt\n#copy node_modules/pkg/index.js=seen-pkg.txt\n#copy sub/run.log=seen-log.txt\n{CODEX_FIXTURE}"
+    );
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (envelope, is_error, _) = server
+        .call("secondo_delegate", json!({"task": "t", "workspace": work}))
+        .await;
+    assert!(!is_error, "{envelope}");
+    let branch = envelope["result"]["branch"].as_str().unwrap();
+    for (file, want) in [
+        ("seen-env.txt", "TOKEN=fake\n"),
+        ("seen-pkg.txt", "x\n"),
+        ("seen-log.txt", "log\n"),
+    ] {
+        assert_eq!(git(&work, &["show", &format!("{branch}:{file}")]), want);
+    }
+    let files = envelope["result"]["changed_files"].to_string();
+    assert!(
+        !files.contains("node_modules") && !files.contains("top.log"),
+        "{envelope}"
+    );
+    let warnings = envelope["warnings"].to_string();
+    assert!(
+        warnings.contains("`loose.txt` is not ignored"),
+        "{warnings}"
+    );
+
+    // Turned off, nothing from .worktreeinclude is copied.
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[delegate]\nworktree_include = false\n",
+    )
+    .unwrap();
+    let (envelope, is_error, _) = server
+        .call("secondo_delegate", json!({"task": "t", "workspace": work}))
+        .await;
+    assert!(!is_error, "{envelope}");
+    let warnings = envelope["warnings"].to_string();
+    assert!(!warnings.contains("loose.txt"), "{warnings}");
+    assert!(
+        envelope["result"]["branch"].is_null()
+            || !envelope["result"]["changed_files"]
+                .to_string()
+                .contains("seen-env"),
+        "{envelope}"
+    );
+    server.close().await;
+}
+
+#[tokio::test]
 async fn delegate_copies_ignored_paths_into_the_worktree() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());

@@ -97,6 +97,11 @@ branch_ttl_days = 7
 # call's worktree_copy and to the other config file's list. Paths the job's
 # base commit does not ignore are not copied.
 worktree_copy = []
+# Also copy the untracked, ignored paths the repository's .worktreeinclude
+# file lists (.gitignore syntax, the file Claude Code reads for its own
+# worktrees). Matches that fail the worktree_copy checks are skipped with a
+# warning.
+worktree_include = true
 # backend = "codex"
 # wait_seconds = 600
 # timeout_seconds = 3600

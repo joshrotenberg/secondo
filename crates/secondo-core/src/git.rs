@@ -1554,6 +1554,78 @@ const COPY_MAX_TIME: std::time::Duration = std::time::Duration::from_secs(120);
 /// `workspace`, stays inside it after symlinks are resolved, and names no
 /// `.git` entry. Returns the requested paths relative to the repository
 /// root, and the ones that do not exist.
+/// The most `.worktreeinclude` matches a delegate job copies.
+pub const MAX_WORKTREE_INCLUDE: usize = 1000;
+
+/// The untracked paths the repository's `.worktreeinclude` matches,
+/// relative to `workspace` (matches outside it are left out), and
+/// warnings. A wholly matched directory is one entry and is not walked.
+/// No file, no matches.
+pub fn worktree_include(workspace: &Path) -> Result<(Vec<String>, Vec<String>), ErrorInfo> {
+    let root = repo_root(workspace)?;
+    let file = root.join(".worktreeinclude");
+    if !file.is_file() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let exclude = format!("--exclude-from={}", file.display());
+    let raw = git_raw(
+        &root,
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            &exclude,
+            "--directory",
+        ],
+        &[],
+        None,
+    )
+    .map_err(|e| internal(format!("could not read .worktreeinclude: {e}")))?;
+    let listed: Vec<String> = raw
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| std::str::from_utf8(s).ok().map(str::to_string))
+        .collect();
+    // git lists a directory that holds a match as well as the match; keep
+    // a directory only when nothing inside it is listed, so it matched as
+    // a whole.
+    let entries: Vec<&String> = listed
+        .iter()
+        .filter(|e| {
+            !e.ends_with('/')
+                || !listed
+                    .iter()
+                    .any(|o| o.len() > e.len() && o.starts_with(e.as_str()))
+        })
+        .collect();
+    let root_c = std::fs::canonicalize(&root).unwrap_or(root);
+    let ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let ws_in_repo = ws
+        .strip_prefix(&root_c)
+        .unwrap_or(Path::new(""))
+        .to_path_buf();
+    let mut out = Vec::new();
+    let mut warnings = Vec::new();
+    for e in entries {
+        let path = Path::new(e.trim_end_matches('/'));
+        let Ok(rel) = path.strip_prefix(&ws_in_repo) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        if out.len() == MAX_WORKTREE_INCLUDE {
+            warnings.push(format!(
+                ".worktreeinclude matches more than {MAX_WORKTREE_INCLUDE} paths; the rest were not copied"
+            ));
+            break;
+        }
+        out.push(rel.to_string_lossy().replace('\\', "/"));
+    }
+    Ok((out, warnings))
+}
+
 pub fn check_worktree_copy(
     workspace: &Path,
     paths: &[String],
@@ -1926,6 +1998,25 @@ mod tests {
         run(dir.path(), &["add", "a.txt"]);
         run(dir.path(), &["commit", "-q", "-m", "first"]);
         dir
+    }
+
+    #[test]
+    fn worktree_include_keeps_whole_directories_and_single_matches() {
+        let dir = repo();
+        let root = dir.path();
+        assert_eq!(worktree_include(root).unwrap().0, Vec::<String>::new());
+        std::fs::write(root.join(".worktreeinclude"), "deps/\nsub/*.log\n").unwrap();
+        std::fs::create_dir_all(root.join("deps/x")).unwrap();
+        std::fs::write(root.join("deps/x/a.js"), "a").unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/run.log"), "l").unwrap();
+        std::fs::write(root.join("sub/keep.txt"), "k").unwrap();
+        let (mut found, warnings) = worktree_include(root).unwrap();
+        found.sort();
+        assert_eq!(found, ["deps", "sub/run.log"]);
+        assert!(warnings.is_empty());
+        // From a subdirectory, matches are relative to it.
+        assert_eq!(worktree_include(&root.join("sub")).unwrap().0, ["run.log"]);
     }
 
     #[test]
