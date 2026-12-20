@@ -224,9 +224,15 @@ fn delegate_text(args: &HashMap<String, String>) -> Result<String, String> {
     if let Some(j) = arg(args, "from_job") {
         text.push_str(&format!("\nand from_job: {j}"));
     }
+    if let Some(j) = arg(args, "continue_from") {
+        text.push_str(&format!(
+            "\nand continue_from: {j} (the change builds on that delegate job's branch)"
+        ));
+    }
     text.push_str(
         "\nThe change comes back on a branch and as a diff; nothing is applied. Check the diff, \
-         say what changed and which commands ran, and leave applying it to the user.",
+         say what changed and which commands ran, and leave applying it to the user. A \
+         follow-up change can continue this job with continue_from and its job ID.",
     );
     Ok(text)
 }
@@ -275,6 +281,10 @@ pub fn prompts() -> Vec<Prompt> {
             .optional_arg(
                 "from_job",
                 "A finished job whose result to hand over, such as a review",
+            )
+            .optional_arg(
+                "continue_from",
+                "An earlier delegate job to continue, on top of its branch",
             )
             .handler(
                 |args: HashMap<String, String>| async move { prompt_result(delegate_text(&args)) },

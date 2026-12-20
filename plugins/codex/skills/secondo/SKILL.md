@@ -60,7 +60,9 @@ the commands to bring the change in; `branch` is null when nothing changed.
 Nothing is applied to the user's tree:
 read the diff, check it, and leave applying it to the user. Pass
 `worktree_copy` for ignored files the task needs, such as `.env`, and
-`from_job` to hand it a review whose findings to fix.
+`from_job` to hand it a review whose findings to fix. Pass
+`continue_from` with a delegate job's ID for a follow-up change on top of
+that job's branch.
 
 ## Using the result
 

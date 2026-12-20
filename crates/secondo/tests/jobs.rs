@@ -1685,14 +1685,15 @@ async fn job_files_are_resources_and_verbs_are_prompts() {
     let (prompt, _) = server
         .request(
             "prompts/get",
-            json!({"name": "secondo_delegate", "arguments": {"task": "add a test", "from_job": "j-1"}}),
+            json!({"name": "secondo_delegate", "arguments": {"task": "add a test", "from_job": "j-1", "continue_from": "j-2"}}),
         )
         .await;
     let text = prompt["messages"][0]["content"]["text"].as_str().unwrap();
     assert!(
         text.contains("secondo_delegate")
             && text.contains("task: add a test")
-            && text.contains("from_job: j-1"),
+            && text.contains("from_job: j-1")
+            && text.contains("continue_from: j-2"),
         "{text}"
     );
     server.close().await;
