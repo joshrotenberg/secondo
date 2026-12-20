@@ -379,11 +379,15 @@ fn act_on(
     if let Some(s @ (Scope::Project | Scope::Local)) = scope
         && claude_declared(s) != Some(false)
     {
-        if !others_left || claude_declared(Scope::User) == Some(true) {
+        let another = [Scope::User, Scope::Project, Scope::Local]
+            .into_iter()
+            .filter(|&o| o != s)
+            .any(|o| claude_declared(o) == Some(true));
+        if !others_left || another {
             marketplace_steps.push(remove(s));
         } else {
             outln!(
-                "Kept the {MARKETPLACE_NAME} marketplace in claude's {} scope: other installs of secondo use it, and Claude Code's user settings do not declare it.",
+                "Kept the {MARKETPLACE_NAME} marketplace in claude's {} scope: other installs of secondo use it, and no other settings scope here declares it.",
                 s.as_str()
             );
         }
@@ -421,9 +425,11 @@ fn act_on(
 
 /// Whether Claude Code's settings for `scope` declare secondo's marketplace:
 /// the user settings, the project settings of the current directory, or the
-/// local settings at the root of its git repository (the current directory
-/// outside git), where Claude Code writes them. `None` when that cannot be
-/// told.
+/// local settings where Claude Code writes them: at the root of the main
+/// checkout of the current directory's git repository (also from a linked
+/// worktree), beside the project settings on Windows and outside git.
+/// `extraKnownMarketplaces` wins over its alias `additionalMarketplaces`.
+/// `None` when that cannot be told.
 fn claude_declared(scope: Scope) -> Option<bool> {
     let path = match scope {
         Scope::User => crate::hosts::SetupPaths::from_env()
@@ -431,10 +437,7 @@ fn claude_declared(scope: Scope) -> Option<bool> {
             .join("settings.json"),
         Scope::Project => std::env::current_dir().ok()?.join(".claude/settings.json"),
         Scope::Local => {
-            let cwd = std::env::current_dir().ok()?;
-            secondo_core::git::repo_root(&cwd)
-                .unwrap_or(cwd)
-                .join(".claude/settings.local.json")
+            local_settings_dir(std::env::current_dir().ok()?).join(".claude/settings.local.json")
         }
     };
     let text = match std::fs::read_to_string(path) {
@@ -443,11 +446,35 @@ fn claude_declared(scope: Scope) -> Option<bool> {
         Err(_) => return None,
     };
     let value = serde_json::from_str::<serde_json::Value>(&text).ok()?;
-    Some(
-        value["extraKnownMarketplaces"]
-            .get(MARKETPLACE_NAME)
-            .is_some(),
-    )
+    let table = match value.get("extraKnownMarketplaces") {
+        Some(t) => t,
+        None => &value["additionalMarketplaces"],
+    };
+    Some(table.get(MARKETPLACE_NAME).is_some())
+}
+
+/// Where Claude Code keeps the local settings for `cwd`; see
+/// [`claude_declared`].
+fn local_settings_dir(cwd: PathBuf) -> PathBuf {
+    if cfg!(windows) {
+        return cwd;
+    }
+    let mut cmd = secondo_core::git::git_command(&cwd);
+    cmd.args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let common = secondo_core::git::run_git(cmd, std::time::Duration::from_secs(10))
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim_end()));
+    match common {
+        // A non-bare repository: the main checkout is the parent of `.git`.
+        Some(dir) if dir.file_name().is_some_and(|n| n == ".git") => dir
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or(cwd),
+        _ => cwd,
+    }
 }
 
 /// Whether Codex's config.toml still has secondo's marketplace. `None`
