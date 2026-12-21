@@ -44,8 +44,12 @@ A call that needs a backend narrows the candidates in four layers:
 2. **Usable.** The CLI does not report that it is signed out. A check that
    cannot tell counts as usable. The result is reused for a short time.
 3. **Allowed.** `backends`, in the user config or the repository's
-   `.secondo.toml`, is an ordered list of the backends secondo may use. The
-   repository file wins over the user file.
+   `.secondo.toml`, is an ordered list of the backends secondo may use.
+   When both set one, the repository's list keeps only the backends the
+   user's also allows, in its own order: a repository can narrow or reorder
+   the user's list but not add to it, so it cannot re-enable a provider the
+   user left out, for example after running out of usage on it (#420). If
+   nothing is left, the user's list applies.
    - A call or continuation that names a backend that is not in the list is
      refused, and the message names the file.
    - A configured backend or option that needs a backend outside the list is

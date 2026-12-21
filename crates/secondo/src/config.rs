@@ -451,6 +451,17 @@ pub struct Config {
     pub sources: Vec<PathBuf>,
 }
 
+/// Sources for a message: one, or the first "as narrowed by" the rest.
+fn join_sources(mut parts: impl Iterator<Item = String>) -> String {
+    let first = parts.next().unwrap_or_else(|| "the secondo config".into());
+    let rest: Vec<String> = parts.collect();
+    if rest.is_empty() {
+        first
+    } else {
+        format!("{first}, as narrowed by {}", rest.join(" and "))
+    }
+}
+
 fn verb_of(file: &File, verb: Verb) -> VerbDefaults {
     match verb {
         Verb::Ask => file.ask.clone(),
@@ -509,17 +520,46 @@ impl Config {
             .filter(|b| self.allows_for(verb, *b))
     }
 
+    /// The `backends` lists `pick` finds, layered (#420): the
+    /// highest-precedence list, in its own order, keeps only the backends
+    /// every lower list also allows. A repository can narrow or reorder
+    /// the user's list but not add to it, so it cannot turn back on a
+    /// provider the user left out. If nothing is left, the lower lists
+    /// decide alone. Also returns which layers decided, for messages.
+    fn layered_backends(
+        &self,
+        pick: impl Fn(&File) -> Option<Vec<BackendKind>>,
+    ) -> Option<(Vec<BackendKind>, Vec<usize>)> {
+        let lists: Vec<(usize, Vec<BackendKind>)> = self
+            .layers()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, f)| pick(f).filter(|l| !l.is_empty()).map(|l| (i, l)))
+            .collect();
+        (0..lists.len()).find_map(|start| {
+            let (_, first) = &lists[start];
+            let rest = &lists[start + 1..];
+            let kept: Vec<BackendKind> = first
+                .iter()
+                .copied()
+                .filter(|k| rest.iter().all(|(_, l)| l.contains(k)))
+                .collect();
+            (!kept.is_empty()).then(|| (kept, lists[start..].iter().map(|(i, _)| *i).collect()))
+        })
+    }
+
     /// The top-level `backends` list, in order; `None` allows every one.
     pub fn backends(&self) -> Option<Vec<BackendKind>> {
-        self.file.backends.clone().filter(|b| !b.is_empty())
+        self.layered_backends(|f| f.backends.clone())
+            .map(|(l, _)| l)
     }
 
     /// The `backends` list for a verb, in order of preference: in each
-    /// file, the verb's list, then the top-level one. `None` allows every
-    /// backend.
+    /// file, the verb's list, then the top-level one, layered as
+    /// [`Config::layered_backends`] does. `None` allows every backend.
     pub fn backends_for(&self, verb: Verb) -> Option<Vec<BackendKind>> {
-        self.first(|f| verb_of(f, verb).backends.or_else(|| f.backends.clone()))
-            .filter(|b| !b.is_empty())
+        self.layered_backends(|f| verb_of(f, verb).backends.or_else(|| f.backends.clone()))
+            .map(|(l, _)| l)
     }
 
     /// Whether the verb's `backends` list allows `kind`.
@@ -527,27 +567,49 @@ impl Config {
         self.backends_for(verb).is_none_or(|b| b.contains(&kind))
     }
 
-    /// The file that sets the top-level `backends`, for messages.
+    /// The file that sets the top-level `backends`, for messages; both,
+    /// "REPO, as narrowed by USER", when the user's list narrows the
+    /// repository's.
     pub fn backends_source(&self) -> String {
-        self.source_of(|f| f.backends.is_some())
+        let Some((_, used)) = self.layered_backends(|f| f.backends.clone()) else {
+            return self.source_of(|f| f.backends.is_some());
+        };
+        let names = self.layer_names();
+        join_sources(used.iter().map(|&i| names[i].clone()))
     }
 
-    /// The file and key that set the verb's `backends` list, for messages.
+    /// The file and key that set the verb's `backends` list, for messages;
+    /// each file whose list counted when one narrows another.
     pub fn backends_source_for(&self, verb: Verb) -> String {
+        let layers = self.layers();
+        let names = self.layer_names();
+        let Some((_, used)) =
+            self.layered_backends(|f| verb_of(f, verb).backends.or_else(|| f.backends.clone()))
+        else {
+            return "`backends` in the secondo config".into();
+        };
+        join_sources(used.iter().map(|&i| {
+            let key = if verb_of(layers[i], verb).backends.is_some() {
+                format!("{}.backends", verb.name())
+            } else {
+                "backends".into()
+            };
+            format!("`{key}` in {}", names[i])
+        }))
+    }
+
+    /// Each layer's file, in layer order (repository first).
+    fn layer_names(&self) -> Vec<String> {
         // Layers are repository first, sources user first.
         let mut sources = self.sources.iter().rev();
-        for f in self.layers() {
-            let file = sources
-                .next()
-                .map_or_else(|| "the secondo config".into(), |p| p.display().to_string());
-            if verb_of(f, verb).backends.is_some() {
-                return format!("`{}.backends` in {file}", verb.name());
-            }
-            if f.backends.is_some() {
-                return format!("`backends` in {file}");
-            }
-        }
-        "`backends` in the secondo config".into()
+        self.layers()
+            .iter()
+            .map(|_| {
+                sources
+                    .next()
+                    .map_or_else(|| "the secondo config".into(), |p| p.display().to_string())
+            })
+            .collect()
     }
 
     fn source_of(&self, set: impl Fn(&File) -> bool) -> String {
@@ -1220,6 +1282,64 @@ native = true
         assert_eq!(
             c.backend_defaults(Verb::Ask, BackendKind::Claude),
             BackendDefaults::default()
+        );
+    }
+
+    #[test]
+    fn a_repository_backends_list_narrows_the_users_but_cannot_add_to_it() {
+        use BackendKind::{Claude, Codex};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(repo.join(".git").join("refs")).unwrap();
+        std::fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let load_with = |user_text: &str, repo_text: &str| {
+            let user = write(dir.path(), "user.toml", user_text);
+            write(&repo, REPO_FILE, repo_text);
+            load(Some(&user), Some(&repo)).unwrap()
+        };
+        // The user left codex out: the repository cannot bring it back.
+        let c = load_with(
+            "backends = [\"claude\"]\n",
+            "backends = [\"codex\", \"claude\"]\n",
+        );
+        assert_eq!(c.backends(), Some(vec![Claude]));
+        assert!(!c.allows_for(Verb::Review, Codex));
+        let source = c.backends_source_for(Verb::Review);
+        assert!(
+            source.contains(REPO_FILE)
+                && source.contains("as narrowed by")
+                && source.contains("user.toml"),
+            "{source}"
+        );
+        // The repository can narrow and reorder.
+        let c = load_with(
+            "backends = [\"codex\", \"claude\"]\n",
+            "backends = [\"claude\", \"codex\"]\n",
+        );
+        assert_eq!(c.backends(), Some(vec![Claude, Codex]));
+        let c = load_with(
+            "backends = [\"codex\", \"claude\"]\n",
+            "[review]\nbackends = [\"codex\"]\n",
+        );
+        assert_eq!(c.backends_for(Verb::Review), Some(vec![Codex]));
+        assert_eq!(c.backends_for(Verb::Ask), Some(vec![Codex, Claude]));
+        // Nothing in common: the user's list decides alone.
+        let c = load_with("backends = [\"claude\"]\n", "backends = [\"codex\"]\n");
+        assert_eq!(c.backends(), Some(vec![Claude]));
+        assert!(
+            c.backends_source().contains("user.toml"),
+            "{}",
+            c.backends_source()
+        );
+        assert!(!c.backends_source().contains(REPO_FILE));
+        // No user list: the repository's applies as before.
+        let c = load_with("wait_seconds = 1\n", "backends = [\"codex\"]\n");
+        assert_eq!(c.backends(), Some(vec![Codex]));
+        assert!(
+            c.backends_source().ends_with(REPO_FILE),
+            "{}",
+            c.backends_source()
         );
     }
 
