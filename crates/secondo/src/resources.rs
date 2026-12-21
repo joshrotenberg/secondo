@@ -26,8 +26,8 @@ enum Serve {
     Tail,
     /// The whole file: it is bounded when written and must stay valid JSON.
     Whole,
-    /// The whole file, or an error when it is over [`MAX_DIFF_BYTES`].
-    WholeWithinLimit,
+    /// A UTF-8 patch within [`MAX_DIFF_BYTES`].
+    Diff,
 }
 
 fn mcp_error(e: ErrorInfo) -> tower_mcp::Error {
@@ -64,14 +64,24 @@ fn tail(path: &std::path::Path, max: u64) -> std::io::Result<(String, bool)> {
     Ok((text, cut))
 }
 
-/// Read one extra byte to detect files over the limit, even if they grow
-/// during the read.
-fn within(path: &std::path::Path, max: u64) -> std::io::Result<Option<String>> {
+/// Read a complete UTF-8 patch, with one extra byte to detect oversized files
+/// even if they grow during the read.
+fn read_diff(path: &std::path::Path, id: &str) -> Result<String, tower_mcp::Error> {
+    let patch_error = |reason| {
+        tower_mcp::Error::invalid_params(format!(
+            "the diff of job {id} {reason}. The complete saved patch is on the machine \
+             running secondo at {}",
+            path.display()
+        ))
+    };
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(max + 1)
-        .read_to_end(&mut bytes)?;
-    Ok((bytes.len() as u64 <= max).then(|| String::from_utf8_lossy(&bytes).into_owned()))
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_DIFF_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| tower_mcp::Error::internal(e.to_string()))?;
+    if bytes.len() as u64 > MAX_DIFF_BYTES {
+        return Err(patch_error("exceeds the 1 MiB resource limit"));
+    }
+    String::from_utf8(bytes).map_err(|_| patch_error("contains invalid UTF-8"))
 }
 
 /// `secondo://jobs/{id}/result`, `.../log`, `.../diff` and `.../commands`.
@@ -128,19 +138,11 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
                             "job {id} has no {name}"
                         )));
                     };
+                    let io_error = |e: std::io::Error| tower_mcp::Error::internal(e.to_string());
                     let text = match serve {
-                        Serve::Tail => tail(&path, MAX_LOG_BYTES).map(|(text, _)| Some(text)),
-                        Serve::Whole => std::fs::read_to_string(&path).map(Some),
-                        Serve::WholeWithinLimit => within(&path, MAX_DIFF_BYTES),
-                    }
-                    .map_err(|e| tower_mcp::Error::internal(e.to_string()))?;
-                    let Some(text) = text else {
-                        return Err(tower_mcp::Error::invalid_params(format!(
-                            "the {name} of job {id} is over this resource's limit of 1 MiB, so \
-                             none of it is returned; the complete saved patch is on the machine \
-                             running secondo, at {}",
-                            path.display()
-                        )));
+                        Serve::Tail => tail(&path, MAX_LOG_BYTES).map_err(io_error)?.0,
+                        Serve::Whole => std::fs::read_to_string(&path).map_err(io_error)?,
+                        Serve::Diff => read_diff(&path, &id)?,
                     };
                     Ok(ReadResourceResult::text_with_mime(uri, text, mime))
                 }
@@ -162,9 +164,9 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
             "diff.patch",
             "text/x-diff",
             "The diff a review job (or a challenge of git changes) read, or the change a delegate \
-             job made. A diff over 1 MiB returns an error with the path of the complete saved \
-             diff.patch on the machine running secondo.",
-            Serve::WholeWithinLimit,
+             job made. UTF-8 diffs up to 1 MiB are returned in full. An error for larger or \
+             non-UTF-8 diffs gives the path to the saved diff.patch on the machine running secondo.",
+            Serve::Diff,
         ),
         file(
             "commands",
@@ -341,9 +343,14 @@ mod tests {
     fn a_file_is_read_whole_up_to_the_limit_and_not_past_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("diff.patch");
-        std::fs::write(&path, "one\ntwo\n").unwrap();
-        assert_eq!(within(&path, 8).unwrap().as_deref(), Some("one\ntwo\n"));
-        assert_eq!(within(&path, 7).unwrap(), None);
+        let mut bytes = vec![b'a'; MAX_DIFF_BYTES as usize];
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(read_diff(&path, "j-test").unwrap().len(), bytes.len());
+
+        bytes.push(b'a');
+        std::fs::write(&path, &bytes).unwrap();
+        let error = read_diff(&path, "j-test").unwrap_err();
+        assert!(error.to_string().contains("1 MiB"), "{error}");
     }
 
     #[test]

@@ -633,17 +633,28 @@ pub fn prepare(
     let diff_bytes = write_diff(&root, &from, &snapshot, &diff_path, false)?;
     let truncated = diff_bytes > max_diff_bytes;
     if truncated {
-        let file = std::fs::OpenOptions::new()
+        use std::io::Read as _;
+
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .open(&diff_path)
             .map_err(|e| internal(format!("could not open the diff: {e}")))?;
-        file.set_len(max_diff_bytes)
+        let mut cut = Vec::new();
+        (&mut file)
+            .take(max_diff_bytes)
+            .read_to_end(&mut cut)
+            .map_err(|e| internal(format!("could not read the diff: {e}")))?;
+        if let Err(error) = std::str::from_utf8(&cut)
+            && error.error_len().is_none()
+        {
+            // The byte limit can land inside a UTF-8 character.
+            cut.truncate(error.valid_up_to());
+        }
+        file.set_len(cut.len() as u64)
             .map_err(|e| internal(format!("could not cut the diff: {e}")))?;
-        drop(file);
         // The diff lists files in the same order as `--raw`, so the files
         // whose header survived the cut are the first ones.
-        let cut = std::fs::read(&diff_path)
-            .map_err(|e| internal(format!("could not read the diff: {e}")))?;
         coverage = coverage_from(&raw, &numstat, Some(diff_headers(&cut)));
     }
 
