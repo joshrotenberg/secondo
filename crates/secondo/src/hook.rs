@@ -603,7 +603,8 @@ fn changed_lines(cwd: &std::path::Path) -> Option<u64> {
                 Ok(m) if m.len() > 1024 * 1024 => total += 1000,
                 Ok(_) => {
                     if let Ok(bytes) = std::fs::read(&path) {
-                        total += bytes.iter().filter(|b| **b == b'\n').count() as u64;
+                        // A nonempty final slice counts even without a newline.
+                        total += bytes.split_inclusive(|&byte| byte == b'\n').count() as u64;
                     }
                 }
                 Err(_) => {}

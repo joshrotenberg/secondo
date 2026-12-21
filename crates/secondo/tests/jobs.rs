@@ -2697,6 +2697,43 @@ async fn stop_gate_counts_root_untracked_files_from_subdirectories() {
     server.close().await;
 }
 
+#[tokio::test]
+async fn stop_gate_counts_the_unterminated_final_line_of_an_untracked_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    git(&work, &["restore", "--", "notes.txt"]);
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[review]\nauto_min_lines = 2\n[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\ninbox = false\n",
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let event = |name: &str| {
+        json!({"session_id": "s-1", "cwd": work, "hook_event_name": name,
+            "source": "startup", "stop_hook_active": false})
+    };
+    let stop = || {
+        let (out, ok) = hook(dir.path(), "claude", &event("Stop"), &[]);
+        assert!(ok, "{out}");
+        out
+    };
+    assert!(hook(dir.path(), "claude", &event("SessionStart"), &[]).1);
+
+    let untracked = work.join("untracked.txt");
+    std::fs::write(work.join("empty.txt"), "").unwrap();
+    std::fs::write(&untracked, "one").unwrap();
+    assert!(stop().is_empty());
+    for contents in ["one\ntwo", "one\ntwo\n"] {
+        std::fs::write(&untracked, contents).unwrap();
+        let out = stop();
+        assert!(
+            out.contains("block") && out.contains("2 changed lines"),
+            "{contents:?}: {out:?}"
+        );
+    }
+    server.close().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn stop_gate_preserves_a_trailing_space_in_the_repository_path() {
