@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.2] - 2026-12-21
+
+### Features
+
+- **review:** Distinguish input coverage from reviewer-reported gaps ([#558](https://github.com/joshrotenberg/secondo/pull/558))
+
+
+
 ## [0.4.1] - 2026-12-21
 
 ### Features
