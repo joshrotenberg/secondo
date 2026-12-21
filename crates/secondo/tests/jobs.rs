@@ -3775,6 +3775,37 @@ async fn delegate_from_a_subdirectory_runs_there() {
     server.close().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn delegate_preserves_a_trailing_space_in_the_repository_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    git(&work, &["restore", "--", "notes.txt"]);
+    let spaced = dir.path().join("work ");
+    std::fs::rename(work, &spaced).unwrap();
+    let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=delegated\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "edit the note", "workspace": spaced, "include_uncommitted": false}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["result"]["changed_files"], json!(["notes.txt"]));
+    let branch = envelope["result"]["branch"].as_str().unwrap();
+    assert_eq!(
+        git(&spaced, &["show", &format!("{branch}:notes.txt")]),
+        "delegated\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(spaced.join("notes.txt")).unwrap(),
+        "draft\n"
+    );
+    assert_eq!(git(&spaced, &["status", "--porcelain"]), "");
+    server.close().await;
+}
+
 #[tokio::test]
 async fn stop_review_note_is_dropped_when_the_changes_are_gone() {
     let dir = tempfile::tempdir().unwrap();
