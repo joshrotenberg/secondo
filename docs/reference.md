@@ -120,10 +120,11 @@ own provider in a new process (the same model without the session's
 context), or `any`, the default. Both are supported setups: a fresh context
 gives an independent view, and a different provider adds a second model. A
 configured `default_backend` or per-tool `backend` that does not fit the
-`mode` gives way to it. Refused: a `mode` that no allowed backend meets, or
-whose only backend is signed out while another can run; a `backend` that
-contradicts it; a `mode` with `continue_from`; and a `mode` from a client
-that does not say which host it is.
+`mode` gives way to it. Secondo refuses `mode` if no allowed backend fits,
+or if its only match is signed out and another backend can run. It also
+refuses a `backend` that contradicts `mode`, `mode` with `continue_from`,
+and `cross` or `fresh` from a client with an unknown provider. Those
+clients can omit `mode` and choose a provider with `backend`.
 
 Every job records how it was chosen in `job.resolved`: `mode` is `cross` or
 `fresh` (absent when the host is not known, and for a `continue_from` of

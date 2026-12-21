@@ -54,6 +54,7 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 | Updating user job limits with an invalid default workspace config | `config_edit_refreshes_user_limits_with_an_invalid_default_workspace` |
 | Backend selection with invalid workspace config | `backends_reports_selection_unavailable_with_invalid_config` |
 | Default backend explanation for generic clients | `backends_explains_generic_client_defaults_and_fallback` |
+| Mode error recovery for generic clients | `generic_client_mode_error_explains_a_working_retry` |
 | Working-tree snapshots of unstaged case-only renames | `working_tree_snapshots_keep_unstaged_case_only_renames` |
 | Stop review of unstaged case-only renames | `stop_gate_sees_unstaged_case_only_renames` (case-insensitive volumes) |
 | Delegate case-only renames | `delegate_collects_case_only_file_and_directory_renames`, `delegate_collects_a_case_rename_with_a_precomposed_index` (case-insensitive volumes), `delegate_warns_about_case_only_paths_in_saved_and_cumulative_patches` (patch guidance) |

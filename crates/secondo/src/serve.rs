@@ -1360,7 +1360,8 @@ fn skip(kind: BackendKind, reason: &str) -> secondo_core::Skipped {
 fn mode_unknown_host() -> ErrorInfo {
     ErrorInfo::new(
         ErrorCode::InvalidArgument,
-        "`mode` cross or fresh needs to know the host's provider, and this client did not say; leave out `mode` or name `backend`",
+        "`mode` cross or fresh requires a client with a known provider. Omit `mode`. \
+         You can name a provider with `backend`.",
     )
 }
 
