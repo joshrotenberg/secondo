@@ -99,16 +99,14 @@ pub struct Setting {
     /// list also allows, as the value shows (#420).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub narrowed: bool,
-    /// For a per-tool key in the user file: the repository file's
-    /// top-level key that applies instead, because each file is resolved
-    /// before the next.
+    /// The repository key that overrides this user per-tool scalar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadowed_by: Option<String>,
 }
 
-/// The top-level key that a per-tool key falls back to, such as
-/// `default_backend` for `ask.backend` or `codex.model` for
-/// `review.codex.model`.
+/// The repository scalar that can override a user per-tool key, such as
+/// `default_backend` for `ask.backend` or `codex.model` for `review.codex.model`.
+/// Backend lists participate in layering.
 fn top_level_of(key: &str) -> Option<String> {
     let (verb, rest) = key.split_once('.')?;
     if !["ask", "review", "challenge", "delegate"].contains(&verb) {
@@ -116,7 +114,6 @@ fn top_level_of(key: &str) -> Option<String> {
     }
     match rest {
         "backend" => Some("default_backend".into()),
-        "backends" => Some("backends".into()),
         "wait_seconds" | "timeout_seconds" => Some(rest.into()),
         _ => {
             let (backend, field) = rest.split_once('.')?;
@@ -832,6 +829,40 @@ mod tests {
         assert_eq!(shadow("review.codex.model").as_deref(), Some("codex.model"));
         assert_eq!(shadow("ask.wait_seconds"), None);
         assert_eq!(shadow("review.codex.effort"), None);
+    }
+
+    #[test]
+    fn user_per_tool_backend_lists_are_reported_as_part_of_layering() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        let repo = repo_path(dir.path());
+        std::fs::write(
+            &user,
+            "backends = [\"claude\", \"codex\"]\n[ask]\nbackends = [\"claude\"]\n",
+        )
+        .unwrap();
+
+        for repository_config in [
+            "backends = [\"codex\"]\n",
+            "backends = [\"codex\", \"claude\"]\n",
+        ] {
+            std::fs::write(&repo, repository_config).unwrap();
+            let report = run(Some(&user), dir.path(), None);
+            assert!(report.ok);
+            let setting = report
+                .settings
+                .iter()
+                .find(|setting| setting.key == "ask.backends")
+                .unwrap();
+            assert_eq!(setting.source, Scope::User);
+            assert_eq!(setting.value, serde_json::json!(["claude"]));
+            assert!(setting.shadowed_by.is_none(), "{setting:?}");
+            let config = crate::config::load(Some(&user), Some(dir.path())).unwrap();
+            assert_eq!(
+                config.backends_for(crate::config::Verb::Ask),
+                Some(vec![secondo_backends::BackendKind::Claude])
+            );
+        }
     }
 
     #[test]
