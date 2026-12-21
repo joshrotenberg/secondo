@@ -272,7 +272,7 @@ pub struct Cleanup {
     pub worktrees_kept: usize,
     /// `secondo/*` branches deleted.
     pub branches_deleted: usize,
-    /// Branches past their TTL kept because they moved or are checked out.
+    /// Branches past their TTL kept for safety or because they were unavailable.
     pub branches_kept: usize,
 }
 
@@ -390,8 +390,8 @@ impl Supervisor {
     /// Remove what finished delegate and review jobs left behind: worktree
     /// directories of jobs that are no longer running, and, with
     /// `branch_ttl`, the `secondo/<job>` branches of delegate jobs that
-    /// finished longer ago than that and still point at the commit secondo
-    /// made. Blocking; run it off the request path.
+    /// finished longer ago than that, still point at the commit secondo made,
+    /// and have a saved patch. Blocking; run it off the request path.
     pub fn cleanup(&self, branch_ttl: Option<Duration>) -> Cleanup {
         self.cleanup_with(branch_ttl, FINISHED_WORKTREE_GRACE)
     }
@@ -530,14 +530,24 @@ impl Supervisor {
             let branch = result.and_then(|r| r["branch"].as_str());
             let commit = result.and_then(|r| r["commit"].as_str());
             let workspace = Path::new(&record.info.workspace);
+            let diff = self.jobs_dir.join(&record.info.id).join("diff.patch");
             let outcome = match (branch, commit) {
                 (Some(branch), Some(commit)) => {
                     let repo = repository(&record);
-                    match crate::git::prune_branch(&repo, branch, commit) {
+                    let expected_size = result.and_then(|r| r["diff_bytes"].as_u64());
+                    let patch_available = || {
+                        diff.metadata().is_ok_and(|metadata| {
+                            metadata.is_file()
+                                && metadata.len() > 0
+                                && expected_size.is_none_or(|size| size == metadata.len())
+                                && std::fs::File::open(&diff).is_ok()
+                        })
+                    };
+                    match crate::git::prune_branch_if(&repo, branch, commit, patch_available) {
                         // Git may refuse the git directory itself (a bare
                         // repository with safe.bareRepository=explicit).
                         crate::git::BranchPrune::Unavailable if repo != workspace => {
-                            crate::git::prune_branch(workspace, branch, commit)
+                            crate::git::prune_branch_if(workspace, branch, commit, patch_available)
                         }
                         outcome => outcome,
                     }
@@ -557,7 +567,6 @@ impl Supervisor {
             // where git was asked; a job without `commit` was not checked.
             let updated = (branch.is_some() && commit.is_some())
                 .then(|| {
-                    let diff = job_dir(&self.state_dir, &record.info.id).join("diff.patch");
                     let deleted = outcome == crate::git::BranchPrune::Deleted;
                     pruned_envelope(&record, &diff, deleted)
                 })

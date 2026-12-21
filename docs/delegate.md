@@ -160,5 +160,6 @@ and `secondo_job_result` then shows the branch with a warning that it was
 collected late. It also deletes the `secondo/<job-id>` branches of
 delegate jobs that finished more than `[delegate] branch_ttl_days` ago
 (default 7, user config only, 0 keeps them). A branch that moved past the
-commit secondo made, or that is checked out, rebased or bisected, is kept. A
-user config that fails to load deletes no branches.
+commit secondo made, is checked out, rebased or bisected, or lacks a readable
+saved patch is kept. Cleanup retries pruning when a missing or incomplete
+patch is restored. A user config that fails to load deletes no branches.

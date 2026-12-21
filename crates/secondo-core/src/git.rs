@@ -3250,8 +3250,7 @@ pub enum BranchPrune {
     Deleted,
     /// Gone already.
     Missing,
-    /// Kept: it moved past the commit secondo made, or it is checked out,
-    /// rebased or bisected somewhere.
+    /// A deletion check kept the branch.
     Kept,
     /// The repository could not be read now (an unmounted volume, say);
     /// try again later.
@@ -3262,6 +3261,16 @@ pub enum BranchPrune {
 /// `commit`. `git branch -D` refuses a branch that a worktree has checked
 /// out or is rebasing or bisecting.
 pub fn prune_branch(workspace: &Path, branch: &str, commit: &str) -> BranchPrune {
+    prune_branch_if(workspace, branch, commit, || true)
+}
+
+/// Run the caller's final deletion check after confirming the branch tip.
+pub(crate) fn prune_branch_if(
+    workspace: &Path,
+    branch: &str,
+    commit: &str,
+    can_delete: impl FnOnce() -> bool,
+) -> BranchPrune {
     if !workspace.is_dir() || git(workspace, &["rev-parse", "--git-dir"], &[]).is_err() {
         return BranchPrune::Unavailable;
     }
@@ -3273,7 +3282,7 @@ pub fn prune_branch(workspace: &Path, branch: &str, commit: &str) -> BranchPrune
     ) else {
         return BranchPrune::Missing;
     };
-    if tip.trim() != commit {
+    if tip.trim() != commit || !can_delete() {
         return BranchPrune::Kept;
     }
     match git(workspace, &["branch", "-D", "--", branch], &[]) {
@@ -3605,11 +3614,15 @@ mod tests {
         let head = head.trim();
         run(repo.path(), &["branch", "secondo/j-1"]);
         assert_eq!(
+            prune_branch_if(repo.path(), "secondo/j-1", head, || false),
+            BranchPrune::Kept
+        );
+        assert_eq!(
             prune_branch(repo.path(), "secondo/j-1", head),
             BranchPrune::Deleted
         );
         assert_eq!(
-            prune_branch(repo.path(), "secondo/j-1", head),
+            prune_branch_if(repo.path(), "secondo/j-1", head, || false),
             BranchPrune::Missing
         );
 

@@ -4781,6 +4781,57 @@ async fn cleanup_removes_leftover_worktrees_and_expired_branches() {
     server.close().await;
 }
 
+#[tokio::test]
+async fn cleanup_keeps_an_expired_delegate_branch_until_its_patch_is_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=delegated\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "edit the note", "backend": "codex", "include_uncommitted": false}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    let id = envelope["job"]["id"].as_str().unwrap();
+    let result = &envelope["result"];
+    let branch = result["branch"].as_str().unwrap();
+    let commit = result["commit"].as_str().unwrap();
+    server.close().await;
+
+    let state = dir.path().join("state");
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute("UPDATE jobs SET finished_at = 1 WHERE id = ?1", [id])
+        .unwrap();
+    let patch = state.join("jobs").join(id).join("diff.patch");
+    let original = std::fs::read(&patch).unwrap();
+    assert_eq!(result["diff_bytes"], original.len());
+    std::fs::remove_file(&patch).unwrap();
+    let sup = secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state)).unwrap();
+
+    for contents in [None, Some(&original[..original.len() - 1])] {
+        if let Some(contents) = contents {
+            std::fs::write(&patch, contents).unwrap();
+        }
+        let cleanup = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
+        assert_eq!(cleanup.branches_deleted, 0, "{cleanup:?}");
+        assert_eq!(cleanup.branches_kept, 1, "{cleanup:?}");
+        assert_eq!(git(&work, &["rev-parse", branch]).trim(), commit);
+        let stored = sup.record(id).unwrap().envelope.unwrap().result.unwrap();
+        assert_eq!(stored, *result);
+    }
+
+    std::fs::write(&patch, original).unwrap();
+    let cleanup = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
+    assert_eq!(cleanup.branches_deleted, 1, "{cleanup:?}");
+    assert!(git(&work, &["branch", "--list", branch]).trim().is_empty());
+    let stored = sup.record(id).unwrap().envelope.unwrap().result.unwrap();
+    assert!(stored["branch"].is_null(), "{stored}");
+    assert_eq!(stored["take_uses_saved_patch"], true);
+}
+
 #[cfg(any(unix, windows))]
 #[tokio::test]
 async fn pruned_take_applies_the_relocated_patch_from_a_subdirectory() {
