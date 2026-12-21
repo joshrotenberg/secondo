@@ -1013,6 +1013,33 @@ async fn challenge_text_with_claude_returns_a_verdict() {
     server.close().await;
 }
 
+/// The output stops after a progress message, with exit code 0 (#439).
+#[tokio::test]
+async fn an_interrupted_review_is_failed_not_completed() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let script = concat!(
+        "#version 2.1.353 (Claude Code)\n",
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Reading the diff."}]}}"#,
+        "\n"
+    );
+    let mut server = Server::start(dir.path(), script, &codex_script(), &[]).await;
+    let (envelope, is_error, _) = server
+        .call("secondo_review", json!({"backend": "claude"}))
+        .await;
+    assert!(is_error, "{envelope}");
+    assert_eq!(envelope["ok"], false);
+    assert_eq!(envelope["job"]["state"], "failed");
+    assert_eq!(envelope["error"]["retryable"], true, "{envelope}");
+    assert_eq!(envelope["raw"], "Reading the diff.");
+    assert_eq!(
+        envelope["result"]["coverage"]["files_reviewed"],
+        json!(["notes.txt"]),
+        "{envelope}"
+    );
+    server.close().await;
+}
+
 #[tokio::test]
 async fn an_unparseable_review_keeps_its_coverage() {
     let dir = tempfile::tempdir().unwrap();

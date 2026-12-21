@@ -162,6 +162,11 @@ sweep first waits 5 s, so it does
 not cut short a guard already stopping the group, and a continuation cannot
 take a failed job's worktree while its backend is still running.
 
+A backend run whose output stops before its closing event, as when the
+machine slept through it, is `failed` with a retryable `backend_failed`
+error, even if the CLI exited with 0. What it printed is still returned, and
+a review's `coverage` then lists what it was given, not what it finished.
+
 At most `max_jobs` jobs (default 4) run at once across every secondo
 server that shares the state directory. A paid call beyond that fails with
 `concurrency_limit` at once, unless it passes `wait_for_slot_seconds` (at

@@ -1530,6 +1530,29 @@ fn mark_session_not_found(parsed: &mut Parsed, exit: &Exit) {
     }
 }
 
+/// The error for a run whose output stopped before the event that ends it,
+/// as when the machine slept through it (#439). What it printed is not a
+/// finished answer, whatever the exit code. Retryable when the backend had
+/// begun to answer; output that holds no message may be a CLI secondo
+/// cannot read, which a retry does not change.
+fn interrupted(exit: &Exit, what: &str, event: &str, answering: bool) -> ErrorInfo {
+    let mut message = format!(
+        "{what} stopped before it finished: its output has no `{event}` event. Any output \
+         included is partial"
+    );
+    if answering {
+        message.push_str("; call again to get a complete result");
+    }
+    let tail = exit.stderr_tail.trim();
+    if !tail.is_empty() {
+        message.push_str(": ");
+        message.push_str(tail);
+    }
+    let mut error = ErrorInfo::new(ErrorCode::BackendFailed, message);
+    error.retryable = answering;
+    error
+}
+
 fn backend_failed(exit: &Exit, what: &str) -> ErrorInfo {
     let mut message = match exit.code {
         Some(code) => format!("{what} exited with code {code}"),
@@ -1726,13 +1749,14 @@ impl OutputParser for ClaudeParser {
                 said = Some(text);
             }
             None => {
+                let answering = self.last_text.is_some();
                 if let Some(text) = self.last_text {
                     let (result, raw, warnings) = self.shape.result(text, None);
                     parsed.result = result;
                     parsed.raw = raw;
                     parsed.warnings.extend(warnings);
                     parsed.warnings.push(
-                        "Claude Code ended without a result event; the last message is used"
+                        "Claude Code ended without a result event; the last message is partial output"
                             .to_string(),
                     );
                 }
@@ -1741,8 +1765,13 @@ impl OutputParser for ClaudeParser {
                     parsed.warnings.push("output_unparseable".to_string());
                     parsed.result = parsed.result.take().or_else(|| self.shape.known());
                 }
-                if exit.stopped.is_none() && parsed.result.is_none() && parsed.raw.is_none() {
-                    parsed.error = Some(backend_failed(exit, "claude"));
+                if exit.stopped.is_none() {
+                    let printed = parsed.result.is_some() || parsed.raw.is_some();
+                    parsed.error = Some(if printed && exit.code.is_none_or(|c| c == 0) {
+                        interrupted(exit, "Claude Code", "result", answering)
+                    } else {
+                        backend_failed(exit, "claude")
+                    });
                 }
             }
         }
@@ -1792,6 +1821,8 @@ pub(crate) struct CodexParser {
     thread_id: Option<String>,
     final_answer: Option<String>,
     last_message: Option<String>,
+    /// Codex gave its final answer or ended its turn.
+    finished: bool,
     usage: Option<Usage>,
     failure: Option<String>,
     unparsed: Vec<String>,
@@ -1846,11 +1877,13 @@ impl OutputParser for CodexParser {
                 let text = item.get("text").and_then(Value::as_str)?.to_string();
                 if item.get("phase").and_then(Value::as_str) == Some("final_answer") {
                     self.final_answer = Some(text.clone());
+                    self.finished = true;
                 }
                 self.last_message = Some(text.clone());
                 Some(truncate(&text, 80))
             }
             Some("turn.completed") => {
+                self.finished = true;
                 if let Some(u) = event.get("usage") {
                     let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
                     self.usage = Some(Usage {
@@ -1897,6 +1930,7 @@ impl OutputParser for CodexParser {
             ..Parsed::default()
         };
         let answer = self.final_answer.or(self.last_message);
+        let answering = answer.is_some();
         let shape = self.shape.unwrap_or(Shape::Answer);
         if let Some(answer) = answer {
             let (result, raw, warnings) = shape.result(answer, None);
@@ -1920,6 +1954,8 @@ impl OutputParser for CodexParser {
                 || (parsed.result.is_none() && parsed.raw.is_none())
             {
                 parsed.error = Some(backend_failed(exit, "codex"));
+            } else if !self.finished {
+                parsed.error = Some(interrupted(exit, "Codex", "turn.completed", answering));
             }
         }
         mark_session_not_found(&mut parsed, exit);
@@ -2179,6 +2215,38 @@ mod tests {
         let e = parsed.error.unwrap();
         assert_eq!(e.code, ErrorCode::BackendFailed);
         assert!(e.message.contains("error_max_turns"));
+    }
+
+    /// A run cut short, as by a laptop's sleep, is not a finished review:
+    /// it fails, can be retried, and keeps what was printed (#439).
+    #[test]
+    fn a_run_without_its_last_event_fails_and_keeps_partial_output() {
+        let claude = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Reading the diff."}]}}"#;
+        let codex = r#"{"type":"item.completed","item":{"type":"agent_message","text":"Reading the diff."}}"#;
+        let parsers: [(Box<dyn OutputParser>, &str); 2] = [
+            (
+                Box::new(ClaudeParser::new(None, vec![], findings_shape())),
+                claude,
+            ),
+            (Box::new(CodexParser::new(vec![], findings_shape())), codex),
+        ];
+        for (mut p, line) in parsers {
+            p.line(line);
+            let parsed = p.finish(&ok_exit());
+            let error = parsed.error.expect("an unfinished run is an error");
+            assert_eq!(error.code, ErrorCode::BackendFailed);
+            assert!(error.retryable, "{error:?}");
+            assert!(error.message.contains("before it finished"), "{error:?}");
+            assert_eq!(parsed.raw.as_deref(), Some("Reading the diff."));
+            assert_eq!(
+                parsed.result,
+                Some(json!({"coverage": {"files_reviewed": ["notes.txt"]}}))
+            );
+        }
+        // Codex's final answer counts as finished without the turn's end.
+        let mut p = CodexParser::new(vec![], Shape::Answer);
+        p.line(r#"{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Four."}}"#);
+        assert!(Box::new(p).finish(&ok_exit()).error.is_none());
     }
 
     #[test]
