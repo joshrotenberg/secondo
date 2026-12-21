@@ -132,6 +132,8 @@ chain has no net changes to apply.
 The backend and workspace come from the earlier job, and `base` and
 `include_uncommitted` do not apply. Delegate jobs keep their backend session for
 this, so they show up in the CLI's own session list.
+If a job saved edits before its backend reported a session, the suggested
+fresh delegate call starts from its recorded commit when it is still available.
 
 A chain is linear: each job can be continued once. A second continuation
 while the first is still running is refused; once the first finishes,

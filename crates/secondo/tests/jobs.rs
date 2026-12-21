@@ -5835,6 +5835,72 @@ async fn a_continuation_that_saved_no_session_leaves_the_chain_open() {
 }
 
 #[tokio::test]
+async fn a_retry_without_a_session_starts_from_the_collected_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n#write first.txt=first edit\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (initial, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "add a file", "include_uncommitted": false}),
+        )
+        .await;
+    assert!(!is_error, "{initial}");
+    let script = dir.path().join("secondo-fake-codex.script");
+    std::fs::write(
+        &script,
+        "#version codex-cli 0.177.4\n#write saved.txt=partial edit\n#exit 3\n",
+    )
+    .unwrap();
+    let (failed, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "add a second file", "continue_from": initial["job"]["id"]}),
+        )
+        .await;
+    assert!(is_error, "{failed}");
+    assert!(failed["job"]["session"].is_null(), "{failed}");
+    let commit = failed["result"]["commit"].as_str().unwrap();
+    let branch = failed["result"]["branch"].as_str().unwrap();
+    assert_eq!(
+        git(&work, &["show", &format!("{commit}:saved.txt")]),
+        "partial edit\n"
+    );
+
+    // The follow-up should use the collected commit even if its branch moved.
+    git(&work, &["branch", "-f", branch, "HEAD"]);
+    let (refused, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "use the saved edit", "continue_from": failed["job"]["id"]}),
+        )
+        .await;
+    assert!(is_error, "{refused}");
+    assert_eq!(refused["error"]["code"], "session_not_found");
+    let retry = &refused["error"]["next_step"]["arguments"];
+    assert_eq!(retry["base"], commit, "{refused}");
+    assert_eq!(retry["from_job"], failed["job"]["id"]);
+    assert!(retry.get("continue_from").is_none(), "{retry}");
+
+    std::fs::write(
+        &script,
+        format!("#version codex-cli 0.177.4\n#copy saved.txt=seen.txt\n{CODEX_FIXTURE}"),
+    )
+    .unwrap();
+    let (retried, is_error, _) = server.call("secondo_delegate", retry.clone()).await;
+    assert!(!is_error, "{retried}");
+    assert_eq!(retried["result"]["base"], commit);
+    assert_eq!(retried["result"]["changed_files"], json!(["seen.txt"]));
+    let retried_commit = retried["result"]["commit"].as_str().unwrap();
+    assert_eq!(
+        git(&work, &["show", &format!("{retried_commit}:seen.txt")]),
+        "partial edit\n"
+    );
+    server.close().await;
+}
+
+#[tokio::test]
 async fn continuing_a_job_whose_commit_is_gone_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
