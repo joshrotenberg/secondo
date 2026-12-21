@@ -172,7 +172,7 @@ fn handle(host: Host) -> Option<String> {
                 && matches!(event.source.as_deref(), None | Some("startup"))
                 && let Some(id) = &event.session_id
             {
-                let tree = tree_fingerprint(&cwd).unwrap_or_default();
+                let tree = tree_fingerprint(&cwd, config.auto_min_lines() > 0).unwrap_or_default();
                 let _ = db.record_stop_baseline(host.as_str(), id, &tree);
             }
             if inbox_on && let Some(pid) = host_process {
@@ -194,7 +194,7 @@ fn handle(host: Host) -> Option<String> {
                     .flatten()
                     .is_some()
                 && db
-                    .take_stop_note(host.as_str(), id, tree_fingerprint(&cwd).is_some())
+                    .take_stop_note(host.as_str(), id, tree_fingerprint(&cwd, false).is_some())
                     .unwrap_or(false)
             {
                 lines.push(STOP_REVIEW_NOTE.to_string());
@@ -341,12 +341,19 @@ fn handle(host: Host) -> Option<String> {
             }
             // For a positive threshold, count lines before reading whole
             // files to fingerprint a tree that might not need review.
-            let changed = (min_lines > 0).then(|| changed_lines(&top).unwrap_or(0));
-            if changed.is_some_and(|lines| lines < min_lines) {
-                return None;
-            }
-            let tree = fingerprint_status(&top, &status)?;
-            let changed = changed.unwrap_or_else(|| changed_lines(&top).unwrap_or(0));
+            let changes = if min_lines > 0 {
+                let changes = stop_changes(&top)?;
+                if changes.lines < min_lines {
+                    return None;
+                }
+                Some(changes)
+            } else {
+                None
+            };
+            let tree = fingerprint_status(&top, &status, changes.as_ref())?;
+            let changed = changes
+                .or_else(|| stop_changes(&top))
+                .map_or(0, |c| c.lines);
             let interval_ms =
                 i64::try_from(config.stop_review_interval_seconds().saturating_mul(1000))
                     .unwrap_or(i64::MAX);
@@ -578,10 +585,58 @@ fn numstat_lines(numstat: &str) -> u64 {
         .sum()
 }
 
-/// Lines added and removed across the uncommitted working tree. Small
-/// untracked text files count in full and large ones are estimated.
-/// `None` when git fails.
-fn changed_lines(top: &Path) -> Option<u64> {
+#[derive(Default)]
+struct StopChanges {
+    lines: u64,
+    /// Paths of skipped regular binary files and their Git executable bits.
+    binaries: HashMap<Vec<u8>, bool>,
+}
+
+/// Parse the raw file descriptors followed by the NUL-delimited line counts.
+fn tracked_stop_changes(diff: &[u8]) -> Option<StopChanges> {
+    let mut records = diff.split(|&byte| byte == 0).peekable();
+    let mut modes = HashMap::new();
+    while let Some(meta) = records.next_if(|entry| entry.starts_with(b":")) {
+        let path = records.next()?;
+        let mut fields = meta[1..].split(|&byte| byte == b' ');
+        let old_mode = fields.next()?;
+        let mode = fields.next()?;
+        let kind = fields.nth(2)?;
+        if matches!(kind.first(), Some(b'R' | b'C')) {
+            records.next()?;
+        } else if matches!(kind, b"A" | b"M")
+            && matches!(old_mode, b"000000" | b"100644" | b"100755")
+            && matches!(mode, b"100644" | b"100755")
+        {
+            modes.insert(path, mode == b"100755");
+        }
+    }
+
+    let mut changes = StopChanges::default();
+    while let Some(entry) = records.next().filter(|entry| !entry.is_empty()) {
+        let mut fields = entry.splitn(3, |&byte| byte == b'\t');
+        let (added, deleted, name) = (fields.next()?, fields.next()?, fields.next()?);
+        if name.is_empty() {
+            // A rename or copy has two path fields after its counts.
+            records.next()?;
+            records.next()?;
+        } else if added == b"-"
+            && deleted == b"-"
+            && let Some(&mode) = modes.get(name)
+        {
+            changes.binaries.insert(name.to_vec(), mode);
+        }
+        changes.lines += [added, deleted]
+            .into_iter()
+            .filter_map(|count| std::str::from_utf8(count).ok()?.parse::<u64>().ok())
+            .sum::<u64>();
+    }
+    Some(changes)
+}
+
+/// Count changed lines and record skipped binaries without their contents.
+/// Small untracked text files count in full and large ones are estimated.
+fn stop_changes(top: &Path) -> Option<StopChanges> {
     // Git's default binary check looks for a NUL in the first 8,000 bytes.
     const GIT_BINARY_SAMPLE_BYTES: usize = 8_000;
     let git = |args: &[&str]| {
@@ -596,9 +651,9 @@ fn changed_lines(top: &Path) -> Option<u64> {
     };
     // Against HEAD, staged and not; a repository with no commit yet has
     // only staged and untracked files.
-    let numstat =
-        git(&["diff", "--numstat", "HEAD"]).or_else(|| git(&["diff", "--numstat", "--cached"]))?;
-    let mut total = numstat_lines(&String::from_utf8_lossy(&numstat));
+    let diff = git(&["diff", "--numstat", "--raw", "-z", "HEAD"])
+        .or_else(|| git(&["diff", "--numstat", "--raw", "-z", "--cached"]))?;
+    let mut changes = tracked_stop_changes(&diff)?;
     if let Some(untracked) = git(&[
         "ls-files",
         "--others",
@@ -632,7 +687,18 @@ fn changed_lines(top: &Path) -> Option<u64> {
                 .get(name)
                 .map(Vec::as_slice)
                 .and_then(&mut binary_setting);
+            let mut skip_binary = || {
+                #[cfg(unix)]
+                let executable = {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    metadata.permissions().mode() & 0o100 != 0
+                };
+                #[cfg(not(unix))]
+                let executable = false;
+                changes.binaries.insert(name.to_vec(), executable);
+            };
             if binary == Some(true) {
+                skip_binary();
                 continue;
             }
             if metadata.len() > 1024 * 1024 {
@@ -643,22 +709,24 @@ fn changed_lines(top: &Path) -> Option<u64> {
                             .read_to_end(&mut sample)
                     });
                     if read.is_ok() && sample.contains(&0) {
+                        skip_binary();
                         continue;
                     }
                 }
                 // Estimate large files from their size after checking for binary data.
-                total += 1000;
+                changes.lines += 1000;
             } else if let Ok(bytes) = std::fs::read(&path) {
                 let sample = &bytes[..bytes.len().min(GIT_BINARY_SAMPLE_BYTES)];
                 if binary.is_none() && sample.contains(&0) {
+                    skip_binary();
                     continue;
                 }
                 // A nonempty final slice counts even without a newline.
-                total += bytes.split_inclusive(|&byte| byte == b'\n').count() as u64;
+                changes.lines += bytes.split_inclusive(|&byte| byte == b'\n').count() as u64;
             }
         }
     }
-    Some(total)
+    Some(changes)
 }
 
 fn fingerprint_git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
@@ -686,14 +754,17 @@ fn working_tree_status(cwd: &Path) -> Option<(PathBuf, Vec<u8>)> {
     Some((top, status))
 }
 
-fn tree_fingerprint(cwd: &Path) -> Option<String> {
+fn tree_fingerprint(cwd: &Path, skip_binary_contents: bool) -> Option<String> {
     let (top, status) = working_tree_status(cwd)?;
-    fingerprint_status(&top, &status)
+    let changes = (skip_binary_contents && !status.is_empty())
+        .then(|| stop_changes(&top))
+        .flatten();
+    fingerprint_status(&top, &status, changes.as_ref())
 }
 
 /// Combine status with the content of changed files so that another edit
 /// to an already changed file produces a new fingerprint.
-fn fingerprint_status(top: &Path, status: &[u8]) -> Option<String> {
+fn fingerprint_status(top: &Path, status: &[u8], changes: Option<&StopChanges>) -> Option<String> {
     let enabled = |name: &str| {
         fingerprint_git(top, &["config", "--bool", name])
             .is_some_and(|value| value.trim_ascii() == b"true")
@@ -730,7 +801,16 @@ fn fingerprint_status(top: &Path, status: &[u8]) -> Option<String> {
         if entry.len() <= 3 {
             continue;
         }
-        let path = top.join(String::from_utf8_lossy(&entry[3..]).as_ref());
+        let name = &entry[3..];
+        let path = top.join(String::from_utf8_lossy(name).as_ref());
+        if let Some(executable) = changes.and_then(|changes| changes.binaries.get(name))
+            && std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file())
+        {
+            // Status retains the path and staging state; keep the binary
+            // classification and mode without fingerprinting the contents.
+            (b"binary", executable).hash(&mut hasher);
+            continue;
+        }
         let contents = std::fs::File::open(&path).and_then(|file| {
             let len = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
             hash_file_contents(file, len, &mut buffer, &mut hasher)
@@ -799,6 +879,22 @@ fn now_ms() -> i64 {
 mod tests {
     use super::*;
     use crate::config::Report;
+
+    #[test]
+    fn stop_stats_keep_binary_modes_and_count_renamed_text() {
+        let diff = concat!(
+            ":100644 100755 1234567 2345678 M\0art\tasset.bin\0",
+            ":100644 100644 3456789 4567890 R099\0old.txt\0new.txt\0",
+            "-\t-\tart\tasset.bin\0",
+            "2\t3\t\0old.txt\0new.txt\0",
+        );
+        let changes = tracked_stop_changes(diff.as_bytes()).unwrap();
+        assert_eq!(changes.lines, 5);
+        assert_eq!(
+            changes.binaries,
+            HashMap::from([(b"art\tasset.bin".to_vec(), true)])
+        );
+    }
 
     #[test]
     fn working_tree_fingerprint_matches_the_previous_file_hash() {
