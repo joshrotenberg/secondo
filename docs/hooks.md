@@ -72,8 +72,10 @@ config with `[hooks] session = false` or `inbox = false`.
 
 Each automatic request needs at least `[review] auto_min_lines` changed lines
 (default 20). For the stop gate that counts the uncommitted changes against
-HEAD, with untracked files in full. For a commit it counts the commit. For a
-pull request it counts the branch since its merge base with that base.
+HEAD. Untracked binary files add zero lines. Untracked text files up to 1 MiB
+count in full, and larger text files count as 1,000 lines. For a commit it
+counts the commit. For a pull request it counts the branch since its merge
+base with that base.
 
 Commits and pull requests each keep their own record, apart from the stop
 gate's, so a commit review does not hold back the pull request's. Each has

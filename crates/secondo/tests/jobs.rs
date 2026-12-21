@@ -2645,13 +2645,13 @@ async fn stop_gate_sees_edits_in_new_directories_and_from_subdirectories() {
 }
 
 #[tokio::test]
-async fn stop_gate_uses_git_binary_settings_for_small_untracked_files() {
+async fn stop_gate_uses_git_binary_settings_for_untracked_files() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
     git(&work, &["restore", "--", "notes.txt"]);
     std::fs::write(
         work.join(".gitattributes"),
-        "forced.bin diff\nhidden.txt -diff\ndriver.txt diff=fixture\n",
+        "forced*.bin diff\nhidden*.txt -diff\ndriver*.txt diff=fixture\n",
     )
     .unwrap();
     git(&work, &["config", "diff.fixture.binary", "true"]);
@@ -2669,23 +2669,33 @@ async fn stop_gate_uses_git_binary_settings_for_small_untracked_files() {
     };
     let binary = &b"\0\none\ntwo\n"[..];
     let text = &b"one\ntwo\nthree\n"[..];
-    for (name, contents, expected_review) in [
-        ("default.bin", binary, false),
-        ("forced.bin", binary, true),
-        ("hidden.txt", text, false),
-        ("driver.txt", text, false),
+    let mut large_binary = vec![0; 1024 * 1024];
+    large_binary.extend_from_slice(b"\nsecond line\n");
+    let mut large_text = vec![b'a'; 1024 * 1024];
+    large_text[8_000] = 0; // Outside Git's binary sample.
+    large_text.extend_from_slice(b"\nsecond line\n");
+    for (name, contents, untracked_lines, staged_lines) in [
+        ("default.bin", binary, 0, 0),
+        ("default-large.bin", large_binary.as_slice(), 0, 0),
+        ("forced.bin", binary, 3, 3),
+        ("forced-large.bin", &large_binary, 1000, 2),
+        ("late-nul.txt", &large_text, 1000, 2),
+        ("hidden.txt", text, 0, 0),
+        ("hidden-large.txt", &large_text, 0, 0),
+        ("driver.txt", text, 0, 0),
+        ("driver-large.txt", &large_text, 0, 0),
     ] {
         let untracked = format!("{name}-untracked");
         let staged = format!("{name}-staged");
         for session in [&untracked, &staged] {
             assert!(hook(dir.path(), "claude", &event("SessionStart", session), &[]).1);
         }
-        let assert_stop = |session: &str| {
+        let assert_stop = |session: &str, lines: u64| {
             let (out, ok) = hook(dir.path(), "claude", &event("Stop", session), &[]);
             assert!(ok, "{session}: {out}");
-            if expected_review {
+            if lines > 0 {
                 assert!(
-                    out.contains("block") && out.contains("3 changed lines"),
+                    out.contains("block") && out.contains(&format!("of {lines} changed lines")),
                     "{session}: {out:?}"
                 );
             } else {
@@ -2693,9 +2703,9 @@ async fn stop_gate_uses_git_binary_settings_for_small_untracked_files() {
             }
         };
         std::fs::write(work.join(name), contents).unwrap();
-        assert_stop(&untracked);
+        assert_stop(&untracked, untracked_lines);
         git(&work, &["add", "--", name]);
-        assert_stop(&staged);
+        assert_stop(&staged, staged_lines);
         git(&work, &["restore", "--staged", "--", name]);
         std::fs::remove_file(work.join(name)).unwrap();
     }

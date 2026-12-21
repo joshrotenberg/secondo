@@ -569,8 +569,11 @@ fn numstat_lines(numstat: &str) -> u64 {
 }
 
 /// Lines added and removed across the uncommitted working tree. Small
-/// untracked text files count in full. `None` when git fails.
+/// untracked text files count in full and large ones are estimated.
+/// `None` when git fails.
 fn changed_lines(cwd: &std::path::Path) -> Option<u64> {
+    // Git's default binary check looks for a NUL in the first 8,000 bytes.
+    const GIT_BINARY_SAMPLE_BYTES: usize = 8_000;
     let git = |dir: &std::path::Path, args: &[&str]| {
         let mut cmd = secondo_core::git::git_command(dir);
         cmd.args(args)
@@ -620,26 +623,36 @@ fn changed_lines(cwd: &std::path::Path) -> Option<u64> {
         };
         for name in untracked.split(|b| *b == 0).filter(|p| !p.is_empty()) {
             let path = top.join(String::from_utf8_lossy(name).as_ref());
-            // A large file counts as large without reading it all.
-            match std::fs::metadata(&path) {
-                Ok(m) if m.len() > 1024 * 1024 => total += 1000,
-                Ok(_) => {
-                    if let Ok(bytes) = std::fs::read(&path) {
-                        // Git's default binary check looks for a NUL in the
-                        // first 8,000 bytes, unless a diff setting overrides it.
-                        let binary = attributes
-                            .get(name)
-                            .map(Vec::as_slice)
-                            .and_then(&mut binary_setting)
-                            .unwrap_or_else(|| bytes[..bytes.len().min(8_000)].contains(&0));
-                        if binary {
-                            continue;
-                        }
-                        // A nonempty final slice counts even without a newline.
-                        total += bytes.split_inclusive(|&byte| byte == b'\n').count() as u64;
+            let Ok(metadata) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let binary = attributes
+                .get(name)
+                .map(Vec::as_slice)
+                .and_then(&mut binary_setting);
+            if binary == Some(true) {
+                continue;
+            }
+            if metadata.len() > 1024 * 1024 {
+                if binary.is_none() {
+                    let mut sample = Vec::new();
+                    let read = std::fs::File::open(&path).and_then(|file| {
+                        file.take(GIT_BINARY_SAMPLE_BYTES as u64)
+                            .read_to_end(&mut sample)
+                    });
+                    if read.is_ok() && sample.contains(&0) {
+                        continue;
                     }
                 }
-                Err(_) => {}
+                // Estimate large files from their size after checking for binary data.
+                total += 1000;
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                let sample = &bytes[..bytes.len().min(GIT_BINARY_SAMPLE_BYTES)];
+                if binary.is_none() && sample.contains(&0) {
+                    continue;
+                }
+                // A nonempty final slice counts even without a newline.
+                total += bytes.split_inclusive(|&byte| byte == b'\n').count() as u64;
             }
         }
     }
