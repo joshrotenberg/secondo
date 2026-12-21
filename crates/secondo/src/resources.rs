@@ -44,24 +44,27 @@ fn job_id(vars: &HashMap<String, String>) -> Result<String, tower_mcp::Error> {
         .ok_or_else(|| tower_mcp::Error::invalid_params("missing job ID"))
 }
 
-/// The last `max` bytes of a file, and whether it was cut.
-fn tail(path: &std::path::Path, max: u64) -> std::io::Result<(String, bool)> {
+/// The bounded log tail, or `None` if all retained bytes belong to a cut line.
+fn log_tail(path: &std::path::Path) -> std::io::Result<Option<String>> {
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
-    let cut = len > max;
-    if cut {
-        file.seek(SeekFrom::Start(len - max))?;
+    // Include the byte before the cutoff. If it is a newline, dropping
+    // through that newline preserves the whole first retained line.
+    let start = len.saturating_sub(MAX_LOG_BYTES + 1);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))?;
     }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    if cut {
-        // Drop the partial first line.
-        if let Some(i) = text.find('\n') {
-            text.drain(..=i);
-        }
-    }
-    Ok((text, cut))
+    file.take(len - start).read_to_end(&mut bytes)?;
+    let tail = if len > MAX_LOG_BYTES {
+        bytes
+            .splitn(2, |&byte| byte == b'\n')
+            .nth(1)
+            .filter(|tail| !tail.is_empty())
+    } else {
+        Some(bytes.as_slice())
+    };
+    Ok(tail.map(|bytes| String::from_utf8_lossy(bytes).into_owned()))
 }
 
 /// Read a complete UTF-8 patch, with one extra byte to detect oversized files
@@ -140,7 +143,13 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
                     };
                     let io_error = |e: std::io::Error| tower_mcp::Error::internal(e.to_string());
                     let text = match serve {
-                        Serve::Tail => tail(&path, MAX_LOG_BYTES).map_err(io_error)?.0,
+                        Serve::Tail => log_tail(&path).map_err(io_error)?.ok_or_else(|| {
+                            tower_mcp::Error::invalid_params(format!(
+                                "the log of job {id} has no complete line within the last 1 MiB. \
+                                 The complete saved log is on the machine running secondo at {}",
+                                path.display()
+                            ))
+                        })?,
                         Serve::Whole => std::fs::read_to_string(&path).map_err(io_error)?,
                         Serve::Diff => read_diff(&path, &id)?,
                     };
@@ -155,7 +164,8 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
             "Job log",
             "log.jsonl",
             "application/x-ndjson",
-            "The last 1 MiB of a job's backend stdout, rendered as text.",
+            "The last 1 MiB of a job's backend stdout, starting at a line boundary. \
+             If discarding a cut line leaves no text, an error gives the saved log.jsonl path.",
             Serve::Tail,
         ),
         file(
