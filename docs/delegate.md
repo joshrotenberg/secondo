@@ -89,6 +89,11 @@ running them, such as that a job with `include_uncommitted` must be applied to
 a tree that still has those changes. A job that changed nothing makes no branch. Work
 from a job that failed or timed out is collected the same way.
 
+The MCP text result shows the branch, diff URI and available take commands
+along with any take note. Links in the summary that point into the removed
+worktree are shown as repository-relative paths, with the result branch
+when available.
+
 To build on a delegate job, pass its ID as `continue_from`. secondo
 resumes that job's backend session in a fresh worktree at the same path
 (Claude Code finds a session by its directory), starting from the earlier

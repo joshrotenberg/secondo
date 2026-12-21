@@ -17,6 +17,8 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+percent-encoding = "2.3"
+pulldown-cmark = { version = "0.13", default-features = false }
 secondo-core.workspace = true
 secondo-backends.workspace = true
 time.workspace = true
