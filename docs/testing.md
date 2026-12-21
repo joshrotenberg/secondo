@@ -34,7 +34,7 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 | Output and rendering | `claude_garbage_is_returned_raw`, `non_utf8_backend_stdout_keeps_later_events_and_the_log`, `findings_text_that_is_not_json_is_raw`, `fenced_json_is_accepted`, `output_is_host_json_and_capped`, `an_oversized_diff_is_an_error_not_a_partial_patch`, `a_non_utf8_diff_reports_where_to_find_the_original_patch`, `a_review_diff_cut_inside_utf8_can_still_be_read`, `approved_reviews_render_nonblocking_findings`, `lists_tools_with_output_schemas` |
 | CI broken by CLI releases | `unreadable_version_is_a_problem_not_a_failure`, `versions_below_the_minimum_are_too_old`, `parses_claude_version`, `parses_codex_version`, `unreadable_output_is_unknown_with_the_cli_message` |
 | Recursion | `ask_refuses_inside_a_job`, `ask_refuses_when_an_ancestor_is_a_running_job`, `config_set_refuses_inside_a_job`, `setup_and_argument_failures_have_their_own_codes` |
-| Delegate patch portability | `take_apply_from_a_subdirectory_applies_every_file` (POSIX shell), `delegate_take_applies_binary_files` (saved and generated patches) |
+| Delegate patch portability | `take_apply_from_a_subdirectory_applies_every_file` (POSIX shell), `delegate_take_applies_binary_files` (saved and generated patches), `pruned_take_applies_a_quoted_patch_path_from_a_subdirectory` |
 | Working-tree snapshots of unstaged case-only renames | `working_tree_snapshots_keep_unstaged_case_only_renames` |
 | Delegate collection of case-only renames | `delegate_collects_case_only_file_and_directory_renames`, `delegate_collects_a_case_rename_with_a_precomposed_index` (case-insensitive volumes) |
 | Delegate text after worktree or branch cleanup | `delegate_text_handoff_survives_worktree_removal` |
