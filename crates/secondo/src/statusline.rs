@@ -41,17 +41,13 @@ fn line() -> Option<String> {
     Some(describe(job, now_s()))
 }
 
-/// The newest review or challenge whose workspace holds `cwd`, compared as
-/// given and with symlinks resolved on both sides: either path can go
-/// through one (#426).
+/// The newest review or challenge whose workspace holds `cwd`, as given or
+/// with its symlinks resolved (#426). Only `cwd` is resolved: a link a job
+/// recorded may point elsewhere by now.
 fn latest_for<'a>(jobs: &'a [JobRecord], cwd: &Path) -> Option<&'a JobRecord> {
     let real = std::fs::canonicalize(cwd).ok();
     let holds = |workspace: &str| {
-        cwd.starts_with(workspace)
-            || real.as_ref().is_some_and(|real| {
-                real.starts_with(workspace)
-                    || std::fs::canonicalize(workspace).is_ok_and(|w| real.starts_with(w))
-            })
+        cwd.starts_with(workspace) || real.as_ref().is_some_and(|r| r.starts_with(workspace))
     };
     jobs.iter()
         .filter(|r| r.info.kind == "review" || r.info.kind == "challenge")
@@ -199,7 +195,10 @@ mod tests {
             )]
         };
         assert!(latest_for(&at(&real), &link.join("src")).is_some());
-        assert!(latest_for(&at(&link), &real.join("src")).is_some());
+        // Recorded through the link, asked through the link.
+        assert!(latest_for(&at(&link), &link.join("src")).is_some());
+        // The link now points elsewhere: its old review is not `real`'s.
+        assert!(latest_for(&at(&link), &real.join("src")).is_none());
         assert!(latest_for(&at(&real), &root.join("other")).is_none());
         // A directory that is gone is compared as given.
         assert!(latest_for(&at(&real), &real.join("gone")).is_some());
