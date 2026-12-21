@@ -2417,6 +2417,80 @@ async fn non_utf8_backend_stdout_keeps_later_events_and_the_log() {
 }
 
 #[tokio::test]
+async fn job_log_keeps_complete_lines_and_reports_when_none_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = dir.path().join("stdout.bin");
+    let codex = "#version codex-cli 0.177.4\n#stdout-file stdout.bin\n";
+    let mut server = Server::start(dir.path(), &claude_script(), codex, &[]).await;
+    let event = |text: &str| {
+        format!(
+            "{}\n",
+            json!({
+                "type": "item.completed",
+                "item": {"type": "agent_message", "phase": "final_answer", "text": text}
+            })
+        )
+    };
+    let small = event("small");
+    let limit = 1024 * 1024;
+    let payload = limit - event("").len();
+    let exact = event(&"x".repeat(payload));
+    let large = event(&"x".repeat(payload + 1));
+    assert_eq!(exact.len(), limit);
+    assert_eq!(large.len(), limit + 1);
+
+    for (name, stdout, expected) in [
+        ("small", small.clone(), Some(small.as_str())),
+        ("oversized", large.clone(), None),
+        (
+            "on a line boundary",
+            format!("{small}{exact}"),
+            Some(&exact),
+        ),
+        ("inside a line", format!("{large}{small}"), Some(&small)),
+    ] {
+        std::fs::write(&fixture, &stdout).unwrap();
+        let (envelope, is_error, _) = server
+            .call("secondo_ask", json!({"question": "q", "backend": "codex"}))
+            .await;
+        assert!(!is_error, "{name}: {envelope}");
+        assert_eq!(envelope["job"]["state"], "completed");
+        let id = envelope["job"]["id"].as_str().unwrap();
+        let path = dir.path().join("state/jobs").join(id).join("log.jsonl");
+        assert!(
+            std::fs::read(&path).unwrap() == stdout.as_bytes(),
+            "{name}: saved log differs from stdout"
+        );
+        let response = server
+            .raw_request(
+                "resources/read",
+                json!({"uri": format!("secondo://jobs/{id}/log")}),
+            )
+            .await;
+        if let Some(expected) = expected {
+            let text = response["result"]["contents"][0]["text"].as_str();
+            assert!(
+                text == Some(expected),
+                "{name}: served {:?} bytes, expected {} bytes",
+                text.map(str::len),
+                expected.len()
+            );
+        } else {
+            assert!(response.get("result").is_none(), "{response}");
+            assert_eq!(response["error"]["code"], -32602, "{response}");
+            let message = response["error"]["message"].as_str().unwrap();
+            assert!(
+                message.contains("no complete line")
+                    && message.contains("1 MiB")
+                    && message.contains(&path.display().to_string()),
+                "{message}"
+            );
+        }
+    }
+    server.close().await;
+}
+
+#[tokio::test]
 async fn job_files_are_resources_and_verbs_are_prompts() {
     let dir = tempfile::tempdir().unwrap();
     work_repo(dir.path());
