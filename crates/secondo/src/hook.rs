@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::config::StopReview;
@@ -169,7 +169,7 @@ fn handle(host: Host) -> Option<String> {
                 && matches!(event.source.as_deref(), None | Some("startup"))
                 && let Some(id) = &event.session_id
             {
-                let tree = tree_fingerprint(&cwd, true).unwrap_or_default();
+                let tree = tree_fingerprint(&cwd).unwrap_or_default();
                 let _ = db.record_stop_baseline(host.as_str(), id, &tree);
             }
             if inbox_on && let Some(pid) = host_process {
@@ -191,7 +191,7 @@ fn handle(host: Host) -> Option<String> {
                     .flatten()
                     .is_some()
                 && db
-                    .take_stop_note(host.as_str(), id, tree_fingerprint(&cwd, true).is_some())
+                    .take_stop_note(host.as_str(), id, tree_fingerprint(&cwd).is_some())
                     .unwrap_or(false)
             {
                 lines.push(STOP_REVIEW_NOTE.to_string());
@@ -331,12 +331,19 @@ fn handle(host: Host) -> Option<String> {
                 return None;
             }
             let min_lines = config.auto_min_lines();
-            let tree = tree_fingerprint(&cwd, min_lines == 0)?;
-            // Small changes do not ask for a paid review.
-            let changed = changed_lines(&cwd).unwrap_or(0);
-            if changed < min_lines {
+            let (top, status) = working_tree_status(&cwd)?;
+            // Spelling-only changes have zero diff lines.
+            if min_lines > 0 && status.is_empty() {
                 return None;
             }
+            // For a positive threshold, count lines before reading whole
+            // files to fingerprint a tree that might not need review.
+            let changed = (min_lines > 0).then(|| changed_lines(&top).unwrap_or(0));
+            if changed.is_some_and(|lines| lines < min_lines) {
+                return None;
+            }
+            let tree = fingerprint_status(&top, &status)?;
+            let changed = changed.unwrap_or_else(|| changed_lines(&top).unwrap_or(0));
             let interval_ms =
                 i64::try_from(config.stop_review_interval_seconds().saturating_mul(1000))
                     .unwrap_or(i64::MAX);
@@ -571,11 +578,11 @@ fn numstat_lines(numstat: &str) -> u64 {
 /// Lines added and removed across the uncommitted working tree. Small
 /// untracked text files count in full and large ones are estimated.
 /// `None` when git fails.
-fn changed_lines(cwd: &std::path::Path) -> Option<u64> {
+fn changed_lines(top: &Path) -> Option<u64> {
     // Git's default binary check looks for a NUL in the first 8,000 bytes.
     const GIT_BINARY_SAMPLE_BYTES: usize = 8_000;
-    let git = |dir: &std::path::Path, args: &[&str]| {
-        let mut cmd = secondo_core::git::git_command(dir);
+    let git = |args: &[&str]| {
+        let mut cmd = secondo_core::git::git_command(top);
         cmd.args(args)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
@@ -584,27 +591,22 @@ fn changed_lines(cwd: &std::path::Path) -> Option<u64> {
             .filter(|o| o.status.success())
             .map(|o| o.stdout)
     };
-    let top = git(cwd, &["rev-parse", "--show-toplevel"])?;
-    let top = secondo_core::git::path_from_git_line(&top);
     // Against HEAD, staged and not; a repository with no commit yet has
     // only staged and untracked files.
-    let numstat = git(&top, &["diff", "--numstat", "HEAD"])
-        .or_else(|| git(&top, &["diff", "--numstat", "--cached"]))?;
+    let numstat =
+        git(&["diff", "--numstat", "HEAD"]).or_else(|| git(&["diff", "--numstat", "--cached"]))?;
     let mut total = numstat_lines(&String::from_utf8_lossy(&numstat));
-    if let Some(untracked) = git(
-        &top,
-        &[
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "--full-name",
-            "-z",
-        ],
-    )
+    if let Some(untracked) = git(&[
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "--full-name",
+        "-z",
+    ])
     .filter(|paths| !paths.is_empty())
     {
         let attributes =
-            secondo_core::git::diff_attributes(&top, &untracked, Duration::from_secs(5))
+            secondo_core::git::diff_attributes(top, &untracked, Duration::from_secs(5))
                 .unwrap_or_default();
         let mut driver_modes = HashMap::new();
         let mut binary_setting = |attr: &[u8]| match attr {
@@ -613,11 +615,8 @@ fn changed_lines(cwd: &std::path::Path) -> Option<u64> {
             driver => {
                 let driver = std::str::from_utf8(driver).ok()?;
                 *driver_modes.entry(driver.to_owned()).or_insert_with(|| {
-                    git(
-                        &top,
-                        &["config", "--bool", &format!("diff.{driver}.binary")],
-                    )
-                    .map(|value| value.trim_ascii() == b"true")
+                    git(&["config", "--bool", &format!("diff.{driver}.binary")])
+                        .map(|value| value.trim_ascii() == b"true")
                 })
             }
         };
@@ -659,43 +658,47 @@ fn changed_lines(cwd: &std::path::Path) -> Option<u64> {
     Some(total)
 }
 
-/// A fingerprint of the uncommitted changes in `cwd`, untracked files
-/// included: `git status` with the hash of each changed file's content, so
-/// an edit to an already changed file counts as new. `None` when `cwd` is
-/// not a git repository, has no changes, or git fails.
-fn tree_fingerprint(cwd: &std::path::Path, include_rename_only: bool) -> Option<String> {
+fn fingerprint_git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     // A hook must answer quickly; a stuck git only skips the gate.
-    let git = |dir: &std::path::Path, args: &[&str]| {
-        let mut cmd = secondo_core::git::git_command(dir);
-        cmd.args(args)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
-        secondo_core::git::run_git(cmd, std::time::Duration::from_secs(20))
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| o.stdout)
-    };
+    let mut cmd = secondo_core::git::git_command(dir);
+    cmd.args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    secondo_core::git::run_git(cmd, Duration::from_secs(20))
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| o.stdout)
+}
+
+fn working_tree_status(cwd: &Path) -> Option<(PathBuf, Vec<u8>)> {
     // Status paths are relative to the top level, whatever `cwd` is.
-    let top = git(cwd, &["rev-parse", "--show-toplevel"])?;
+    let top = fingerprint_git(cwd, &["rev-parse", "--show-toplevel"])?;
     let top = secondo_core::git::path_from_git_line(&top);
     // Every untracked file, not just its directory, so edits inside a new
     // directory change the fingerprint.
-    let status = git(
+    let status = fingerprint_git(
         &top,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
     )?;
-    // Spelling-only changes have zero diff lines. A Stop with a positive
-    // threshold can skip the index scan when Git sees no other changes.
-    if status.is_empty() && !include_rename_only {
-        return None;
-    }
+    Some((top, status))
+}
+
+fn tree_fingerprint(cwd: &Path) -> Option<String> {
+    let (top, status) = working_tree_status(cwd)?;
+    fingerprint_status(&top, &status)
+}
+
+/// Combine status with the content of changed files so that another edit
+/// to an already changed file produces a new fingerprint.
+fn fingerprint_status(top: &Path, status: &[u8]) -> Option<String> {
     let enabled = |name: &str| {
-        git(&top, &["config", "--bool", name]).is_some_and(|value| value.trim_ascii() == b"true")
+        fingerprint_git(top, &["config", "--bool", name])
+            .is_some_and(|value| value.trim_ascii() == b"true")
     };
     let case_renames = if enabled("core.ignoreCase") {
         let precompose = cfg!(target_os = "macos") && enabled("core.precomposeUnicode");
-        git(&top, &["ls-files", "--stage", "-z"])
-            .map(|index| secondo_core::git::unstaged_case_renames(&top, precompose, &index))
+        fingerprint_git(top, &["ls-files", "--stage", "-z"])
+            .map(|index| secondo_core::git::unstaged_case_renames(top, precompose, &index))
             .unwrap_or_default()
     } else {
         Vec::new()

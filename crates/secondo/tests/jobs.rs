@@ -2713,6 +2713,59 @@ async fn stop_gate_uses_git_binary_settings_for_untracked_files() {
 }
 
 #[tokio::test]
+async fn stop_gate_skips_fingerprinting_below_the_line_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    git(&work, &["restore", "--", "notes.txt"]);
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[review]\nauto_min_lines = 2\n[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\ninbox = false\n",
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let event = |name: &str| {
+        json!({"session_id": "s-threshold", "cwd": work, "hook_event_name": name,
+            "source": "startup", "stop_hook_active": false})
+    };
+    assert!(hook(dir.path(), "claude", &event("SessionStart"), &[]).1);
+    let stop = |phase: &str| {
+        let trace = resolved(dir.path()).join(format!("git-{phase}.log"));
+        let (out, ok) = hook(
+            dir.path(),
+            "claude",
+            &event("Stop"),
+            &[("GIT_TRACE", trace.to_str().unwrap())],
+        );
+        assert!(ok, "{out}");
+        (out, std::fs::read_to_string(trace).unwrap())
+    };
+
+    let (clean, trace) = stop("clean");
+    assert!(clean.is_empty(), "{clean}");
+    assert!(!trace.contains("diff --numstat"), "{trace}");
+
+    std::fs::File::create(work.join("large.bin"))
+        .unwrap()
+        .set_len(2 * 1024 * 1024)
+        .unwrap();
+    let (below, trace) = stop("below");
+    assert!(below.is_empty(), "{below}");
+    assert!(trace.contains("diff --numstat"), "{trace}");
+    // The fingerprint checks the index's case-sensitivity setting first.
+    assert!(!trace.contains("core.ignoreCase"), "{trace}");
+
+    std::fs::write(work.join("new.txt"), "first\nsecond\n").unwrap();
+    let (eligible, trace) = stop("eligible");
+    assert!(
+        eligible.contains("block") && eligible.contains("2 changed lines"),
+        "{eligible}"
+    );
+    assert!(trace.contains("core.ignoreCase"), "{trace}");
+    assert!(stop("unchanged").0.is_empty());
+    server.close().await;
+}
+
+#[tokio::test]
 async fn stop_gate_counts_root_untracked_files_from_subdirectories() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
