@@ -2035,12 +2035,15 @@ fn render_findings(out: &mut String, result: &serde_json::Value) {
         }
     }
     if let Some(coverage) = result.get("coverage") {
-        let reviewed = coverage
+        let included = coverage
             .get("files_reviewed")
             .and_then(|f| f.as_array())
             .map_or(0, Vec::len);
-        let noun = if reviewed == 1 { "file" } else { "files" };
-        let _ = write!(out, "\nCoverage: {reviewed} {noun} reviewed");
+        let noun = if included == 1 { "file" } else { "files" };
+        let _ = write!(
+            out,
+            "\nThe prepared diff includes changes from {included} {noun}."
+        );
         let skipped = coverage
             .get("files_skipped")
             .and_then(|f| f.as_array())
@@ -2062,10 +2065,10 @@ fn render_findings(out: &mut String, result: &serde_json::Value) {
                     )
                 })
                 .collect();
-            let _ = write!(out, "; skipped {}", list.join(", "));
+            let _ = write!(out, " Skipped {}.", list.join(", "));
         }
         if coverage.get("truncated").and_then(|t| t.as_bool()) == Some(true) {
-            let _ = write!(out, "; the diff was cut at its size limit");
+            let _ = write!(out, " The diff was cut at its size limit");
             if !cut.is_empty() {
                 let noun = if cut.len() == 1 { "file" } else { "files" };
                 let _ = write!(
@@ -2074,8 +2077,9 @@ fn render_findings(out: &mut String, result: &serde_json::Value) {
                     cut.len()
                 );
             }
+            let _ = write!(out, ".");
         }
-        let _ = writeln!(out, ".");
+        let _ = writeln!(out);
     }
 }
 
@@ -2180,7 +2184,7 @@ mod tests {
         render_findings(&mut out, &result);
         assert!(
             out.contains(
-                "Coverage: 1 file reviewed; skipped logo.png (binary); the diff was cut at its \
+                "The prepared diff includes changes from 1 file. Skipped logo.png (binary). The diff was cut at its \
                  size limit, which left out 2 more files (coverage.files_skipped, reason size_limit)."
             ),
             "{out}"

@@ -78,7 +78,7 @@ impl Target {
     }
 }
 
-/// What a review read and what it skipped.
+/// The diff input Secondo prepared for a review or challenge.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Coverage {
     /// Files whose changes are in the diff. When it was cut, the last one
