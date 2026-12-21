@@ -42,6 +42,7 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 | Delegate take uses the collected commit | `delegate_take_keeps_the_collected_commit_when_the_branch_moves` (including stored results and cleanup), `a_branch_made_before_the_server_died_gets_its_patch_and_result` (recovered commit), `delegate_result_offers_the_saved_patch_after_the_collected_commit_expires` (saved patch when Git removed the commit) |
 | Delegate patch write failure | `delegate_keeps_its_git_handoff_when_the_patch_cannot_be_saved` |
 | Cleanup with a missing or incomplete delegate patch | `cleanup_keeps_an_expired_delegate_branch_until_its_patch_is_restored` |
+| Delegate diff during collection | `a_delegate_diff_is_unavailable_until_collection_is_recorded` |
 | Incomplete saved diffs | `a_truncated_saved_delegate_diff_is_neither_served_nor_offered_for_take`, `untruncated_review_and_challenge_diffs_must_match_the_recorded_size` |
 | Cancellation with a stale delegate handoff | `repeating_a_delegate_cancel_refreshes_its_saved_patch_handoff` |
 | Follow-up context with a stale delegate handoff | `from_job_refreshes_a_pruned_delegate_handoff` |

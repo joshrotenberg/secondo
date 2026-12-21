@@ -180,16 +180,24 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
                         Serve::Whole => std::fs::read_to_string(&path).map_err(io_error)?,
                         Serve::Diff => {
                             let result = record.envelope.and_then(|envelope| envelope.result);
-                            if record.info.kind == "delegate"
-                                && result.as_ref().is_some_and(|result| {
-                                    result["branch"].is_string()
-                                        && result["diff"].is_null()
-                                        && result["diff_bytes"].as_u64() == Some(0)
-                                })
-                            {
-                                return Err(tower_mcp::Error::invalid_params(format!(
-                                    "the delegate patch for job {id} could not be saved"
-                                )));
+                            if record.info.kind == "delegate" {
+                                // Collection records the branch field even when nothing changed.
+                                let Some(collected) = result
+                                    .as_ref()
+                                    .filter(|result| result.get("branch").is_some())
+                                else {
+                                    return Err(tower_mcp::Error::invalid_params(format!(
+                                        "job {id} has no collected delegate diff"
+                                    )));
+                                };
+                                if collected["branch"].is_string()
+                                    && collected["diff"].is_null()
+                                    && collected["diff_bytes"].as_u64() == Some(0)
+                                {
+                                    return Err(tower_mcp::Error::invalid_params(format!(
+                                        "the delegate patch for job {id} could not be saved"
+                                    )));
+                                }
                             }
                             let expected_size =
                                 result.and_then(|result| match record.info.kind.as_str() {
