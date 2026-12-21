@@ -3946,6 +3946,7 @@ async fn delegate_result_offers_the_saved_patch_after_the_collected_commit_expir
         .await;
     assert!(!is_error, "{no_patch}");
     assert!(no_patch["result"]["take"].is_null(), "{no_patch}");
+    assert!(no_patch["result"]["diff"].is_null(), "{no_patch}");
     assert!(
         no_patch["warnings"]
             .to_string()
@@ -5696,6 +5697,59 @@ async fn delegate_text_handoff_survives_worktree_removal() {
         "{text}"
     );
     assert!(text.contains(result["take"][0].as_str().unwrap()), "{text}");
+
+    let patch = dir
+        .path()
+        .join("state/jobs")
+        .join(id.as_str().unwrap())
+        .join("diff.patch");
+    let backup = patch.with_extension("backup");
+    std::fs::rename(&patch, &backup).unwrap();
+    let (missing, _) = server
+        .request(
+            "tools/call",
+            json!({"name": "secondo_job_result", "arguments": {"job_id": id}}),
+        )
+        .await;
+    let missing_envelope = &missing["structuredContent"];
+    let missing_result = &missing_envelope["result"];
+    assert_eq!(missing_envelope["ok"], true, "{missing}");
+    assert!(missing_result["take"].is_null(), "{missing}");
+    assert!(missing_result["take_note"].is_null(), "{missing}");
+    assert!(missing_result["diff"].is_null(), "{missing}");
+    assert!(
+        missing_result.get("take_uses_saved_patch").is_none(),
+        "{missing}"
+    );
+    let text = missing["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("saved patch is unavailable"), "{text}");
+    assert!(
+        text.contains(&format!("branch {branch} no longer exists")),
+        "{text}"
+    );
+    assert!(!text.contains("take the diff instead"), "{text}");
+    assert!(
+        !text.contains("apply this continuation's saved patch"),
+        "{text}"
+    );
+    let (resource, _) = server
+        .request(
+            "resources/read",
+            json!({"uri": format!("secondo://jobs/{}/result", id.as_str().unwrap())}),
+        )
+        .await;
+    let envelope: Value =
+        serde_json::from_str(resource["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope, *missing_envelope);
+
+    std::fs::rename(backup, patch).unwrap();
+    let (restored, _) = server
+        .request(
+            "tools/call",
+            json!({"name": "secondo_job_result", "arguments": {"job_id": id}}),
+        )
+        .await;
+    assert_eq!(restored, pruned);
     server.close().await;
 }
 

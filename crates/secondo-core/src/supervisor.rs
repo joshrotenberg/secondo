@@ -1189,7 +1189,21 @@ impl Supervisor {
         match result.get("branch") {
             // Cleanup recorded a patch command and cleared the branch.
             Some(Value::Null) => {
-                use_saved_patch(result, &diff);
+                if diff.is_file() {
+                    use_saved_patch(result, &diff);
+                } else {
+                    clear_unavailable_patch(result);
+                    for warning in &mut envelope.warnings {
+                        if warning.starts_with("branch ") && warning.ends_with(TAKE_DIFF_SUGGESTION)
+                        {
+                            warning.truncate(warning.len() - TAKE_DIFF_SUGGESTION.len());
+                        }
+                    }
+                    envelope.warnings.push(
+                        "The delegate branch is gone and the saved patch is unavailable."
+                            .to_string(),
+                    );
+                }
                 return envelope;
             }
             Some(Value::String(_)) => {}
@@ -1213,8 +1227,7 @@ impl Supervisor {
             use_saved_patch(result, &diff);
             "The collected commit is missing from the repository. Take uses the saved patch."
         } else {
-            result["take"] = Value::Null;
-            result["take_note"] = Value::Null;
+            clear_unavailable_patch(result);
             "The collected commit is missing from the repository and the saved patch is unavailable."
         };
         envelope.warnings.push(warning.to_string());
@@ -1786,6 +1799,17 @@ fn use_saved_patch(result: &mut Value, diff: &Path) {
     result["take_uses_saved_patch"] = Value::Bool(true);
 }
 
+fn clear_unavailable_patch(result: &mut Value) {
+    result["take"] = Value::Null;
+    result["take_note"] = Value::Null;
+    result["diff"] = Value::Null;
+    if let Some(fields) = result.as_object_mut() {
+        fields.remove("take_uses_saved_patch");
+    }
+}
+
+const TAKE_DIFF_SUGGESTION: &str = "; take the diff instead";
+
 /// A delegate result whose branch cleanup deleted, or that was gone
 /// already: `branch` is null and `take` applies the whole patch from the
 /// job's directory (the diff resource refuses one over 1 MiB).
@@ -1805,7 +1829,7 @@ fn pruned_envelope(record: &JobRecord, diff: &Path, deleted: bool) -> Option<Env
         "no longer exists"
     };
     let suggestion = if offer_patch {
-        "; take the diff instead"
+        TAKE_DIFF_SUGGESTION
     } else {
         ""
     };
