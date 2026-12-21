@@ -1222,37 +1222,51 @@ impl Supervisor {
             Some(Value::String(_)) => {}
             _ => return envelope,
         }
-        let recorded_commit = result["commit"].as_str();
-        let Some(commit) = recorded_commit
-            .or_else(|| recovered_take_head(result))
-            .map(str::to_owned)
-        else {
+        let (head, recovered_base) = if let Some(commit) = result["commit"].as_str() {
+            (commit.to_owned(), None)
+        } else if let Some((base, head)) = recovered_take_revisions(result) {
+            (head.to_owned(), Some(base.to_owned()))
+        } else {
             return envelope;
         };
-        let recovered = recorded_commit.is_none();
+        let recovered = recovered_base.is_some();
         let workspace = PathBuf::from(&job.workspace);
         let git_dir = result["repository"].as_str().map(PathBuf::from);
         let saved_patch = diff.clone();
-        let Ok(Some(has_patch)) = tokio::task::spawn_blocking(move || {
-            crate::git::commit_is_missing(&workspace, git_dir.as_deref(), &commit)
-                .then(|| saved_patch_available(&saved_patch, expected_size))
+        let Ok(Some((missing_head, has_patch))) = tokio::task::spawn_blocking(move || {
+            let missing_head = crate::git::commit_is_missing(&workspace, git_dir.as_deref(), &head);
+            let missing_revision = missing_head
+                || recovered_base.as_deref().is_some_and(|base| {
+                    crate::git::commit_is_missing(&workspace, git_dir.as_deref(), base)
+                });
+            missing_revision.then(|| {
+                (
+                    missing_head,
+                    saved_patch_available(&saved_patch, expected_size),
+                )
+            })
         })
         .await
         else {
             return envelope;
         };
         // A recovered branch's current tip cannot stand in for the expired head.
-        if recovered {
+        if recovered && missing_head {
             result["branch"] = Value::Null;
         }
+        let missing = if missing_head {
+            "The collected commit is missing from the repository"
+        } else {
+            "The starting commit for the recovered take is missing from the repository"
+        };
         let warning = if has_patch {
             use_saved_patch(result, &diff);
-            "The collected commit is missing from the repository. Take uses the saved patch."
+            format!("{missing}. Take uses the saved patch.")
         } else {
             clear_unavailable_patch(result);
-            "The collected commit is missing from the repository and the saved patch is unavailable or incomplete."
+            format!("{missing} and the saved patch is unavailable or incomplete.")
         };
-        envelope.warnings.push(warning.to_string());
+        envelope.warnings.push(warning);
         envelope
     }
 
@@ -1795,8 +1809,8 @@ pub const CASE_ONLY_PATCH_WARNING: &str = "The changes include paths that differ
     in a case-sensitive checkout.";
 
 // A branch recovered after an interruption has no recorded `commit` for
-// pruning, but its Git diff command can still pin the head it was saved from.
-fn recovered_take_head(result: &Value) -> Option<&str> {
+// pruning, but its Git diff command can still pin both revisions.
+fn recovered_take_revisions(result: &Value) -> Option<(&str, &str)> {
     let [command] = result["take"].as_array()?.as_slice() else {
         return None;
     };
@@ -1806,7 +1820,7 @@ fn recovered_take_head(result: &Value) -> Option<&str> {
     let base = result["chain_base"]
         .as_str()
         .or_else(|| result["base"].as_str())?;
-    (args.next()? == base).then_some(head)
+    (args.next()? == base).then_some((base, head))
 }
 
 fn saved_patch_available(path: &Path, expected_size: Option<u64>) -> bool {
