@@ -3,6 +3,7 @@
 //! secondo server on the machine.
 
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1281,6 +1282,7 @@ impl Supervisor {
             .ok();
         let deadline = tokio::time::Instant::now() + req.timeout;
         let mut stopped = None;
+        let mut parser_panicked = false;
         if let Some(stdout) = tree.child.stdout.take() {
             let mut lines = BufReader::new(stdout).lines();
             loop {
@@ -1305,13 +1307,19 @@ impl Supervisor {
                                     let _ = file.write_all(line.as_bytes()).await;
                                     let _ = file.write_all(b"\n").await;
                                 }
-                                if let Some(message) = parser.line(&line) {
-                                    let _ = progress.send(Some(message));
-                                }
-                                if let Ok(mut s) = session.lock()
-                                    && s.is_none()
-                                {
-                                    *s = parser.session();
+                                let parsed = catch_unwind(AssertUnwindSafe(|| {
+                                    if let Some(message) = parser.line(&line) {
+                                        let _ = progress.send(Some(message));
+                                    }
+                                    if let Ok(mut s) = session.lock()
+                                        && s.is_none()
+                                    {
+                                        *s = parser.session();
+                                    }
+                                }));
+                                if parsed.is_err() {
+                                    parser_panicked = true;
+                                    break;
                                 }
                             }
                             Ok(Ok(None)) | Ok(Err(_)) => break,
@@ -1322,7 +1330,7 @@ impl Supervisor {
         }
 
         let mut code = None;
-        if stopped.is_none() {
+        if stopped.is_none() && !parser_panicked {
             let remaining = deadline
                 .saturating_duration_since(tokio::time::Instant::now())
                 .min(EXIT_GRACE);
@@ -1336,7 +1344,7 @@ impl Supervisor {
                 }
             }
         }
-        if stopped.is_some() {
+        if stopped.is_some() || parser_panicked {
             tree.kill(KILL_GRACE).await;
         }
         tree.reap();
@@ -1362,7 +1370,37 @@ impl Supervisor {
             stderr_tail,
             stopped,
         };
-        let mut parsed = parser.finish(&exit);
+        let mut parsed = catch_unwind(AssertUnwindSafe(|| {
+            // A parser that panicked while reading output must not run again.
+            (!parser_panicked).then(|| parser.finish(&exit))
+        }))
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| {
+            let phase = if parser_panicked {
+                "while reading stdout"
+            } else {
+                "while finishing"
+            };
+            let message = format!(
+                "the backend output parser panicked {phase}. Raw backend stdout is at secondo://jobs/{}/log",
+                info.id
+            );
+            let mut failure = Parsed {
+                session: session
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+                ..Parsed::default()
+            };
+            if stopped.is_some() {
+                // Keep the original cancellation or timeout as the job outcome.
+                failure.warnings.push(message);
+            } else {
+                failure.error = Some(ErrorInfo::new(ErrorCode::Internal, message));
+            }
+            failure
+        });
         let state = match stopped {
             Some(StopReason::Cancelled) => {
                 // A server shutting down cancels its jobs: say so, so a host
@@ -1788,6 +1826,215 @@ mod state_dir_tests {
         })
         .await
         .unwrap();
+    }
+
+    // Run this one test in the subprocess to provide controlled output on
+    // every platform. The parent test suite does not wait here.
+    #[test]
+    fn parser_panic_backend() {
+        println!("\nfixture backend PID: {}", std::process::id());
+        if std::env::var_os("SECONDO_TEST_PARSER_BACKEND_SLEEP").is_some() {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicked_parser_releases_the_job_slot() {
+        use std::cell::Cell;
+        use std::sync::mpsc;
+        use tokio::sync::oneshot;
+
+        struct FixtureParser {
+            panic_at: &'static str,
+            pid: Option<u32>,
+            reached: Cell<Option<oneshot::Sender<u32>>>,
+        }
+
+        impl FixtureParser {
+            fn check(&self, phase: &str) {
+                if self.panic_at == phase
+                    && let Some(pid) = self.pid
+                {
+                    self.reached.take().unwrap().send(pid).unwrap();
+                    panic!("fixture parser panic in {phase}");
+                }
+            }
+        }
+
+        impl OutputParser for FixtureParser {
+            fn line(&mut self, line: &str) -> Option<String> {
+                if let Some(pid) = line.strip_prefix("fixture backend PID: ") {
+                    self.pid = Some(pid.parse().unwrap());
+                    self.check("line");
+                    return Some("fixture backend started".to_string());
+                }
+                None
+            }
+
+            fn session(&self) -> Option<SessionInfo> {
+                self.check("session");
+                self.pid.map(|_| SessionInfo {
+                    provider_id: "fixture-session".to_string(),
+                    resume: "fixture resume".to_string(),
+                })
+            }
+
+            fn finish(self: Box<Self>, exit: &Exit) -> Parsed {
+                self.check("finish");
+                assert_eq!(exit.code, Some(0), "{exit:?}");
+                Parsed::default()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = SupervisorConfig::new(dir.path().join("state"));
+        config.max_jobs = 1;
+        let sup = Supervisor::open(config).unwrap();
+        let request = |panic_at, reached, hold| JobRequest {
+            id: None,
+            kind: "delegate".to_string(),
+            backend: "fixture".to_string(),
+            workspace: dir.path().to_path_buf(),
+            resolved: Resolved::default(),
+            spec: ProcessSpec {
+                program: std::env::current_exe().unwrap(),
+                args: [
+                    "--exact",
+                    "supervisor::state_dir_tests::parser_panic_backend",
+                    "--nocapture",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+                env: if hold {
+                    vec![(
+                        "SECONDO_TEST_PARSER_BACKEND_SLEEP".to_string(),
+                        "1".to_string(),
+                    )]
+                } else {
+                    Vec::new()
+                },
+                cwd: dir.path().to_path_buf(),
+                stdin: None,
+            },
+            timeout: Duration::from_secs(20),
+            parser: Box::new(FixtureParser {
+                panic_at,
+                pid: None,
+                reached: Cell::new(reached),
+            }),
+            on_finish: None,
+            host_session: None,
+            after_run: None,
+        };
+
+        for phase in ["finish", "line", "session"] {
+            let (reached, panic_reached) = oneshot::channel();
+            let (events, received) = mpsc::channel();
+            let collected = events.clone();
+            let mut req = request(phase, Some(reached), phase != "finish");
+            req.after_run = Some(Box::new(move |envelope| {
+                assert_eq!(envelope.job.as_ref().unwrap().state, JobState::Failed);
+                collected.send("collect").unwrap();
+            }));
+            req.on_finish = Some(Box::new(move || events.send("cleanup").unwrap()));
+            let first = sup.start(req).expect("the previous job must free its slot");
+            let pid = tokio::time::timeout(Duration::from_secs(10), panic_reached)
+                .await
+                .unwrap()
+                .unwrap();
+            let failure = sup
+                .wait(&first.id, Duration::from_secs(10), |_| {})
+                .await
+                .unwrap();
+            let job = failure.job.as_ref().unwrap();
+            assert_eq!(job.state, JobState::Failed, "{phase}: {failure:?}");
+            assert_eq!(job.id, first.id);
+            assert!(!failure.ok);
+            if phase == "finish" {
+                assert_eq!(job.session.as_ref().unwrap().provider_id, "fixture-session");
+            }
+            let error = failure.error.as_ref().unwrap();
+            assert_eq!(error.code, ErrorCode::Internal);
+            assert!(error.message.contains("output parser"), "{error:?}");
+            let stage = if phase == "finish" {
+                "finishing"
+            } else {
+                "reading stdout"
+            };
+            assert!(error.message.contains(stage), "{error:?}");
+            assert!(
+                error
+                    .message
+                    .contains(&format!("secondo://jobs/{}/log", first.id)),
+                "{error:?}"
+            );
+
+            let record = sup.record(&first.id).unwrap();
+            assert_eq!(record.info.state, JobState::Failed);
+            assert_eq!(record.envelope.as_ref(), Some(&failure));
+            assert!(record.pid.is_none());
+            #[cfg(unix)]
+            assert!(
+                !crate::alive(pid),
+                "backend {pid} survived a panic in {phase}"
+            );
+            #[cfg(not(unix))]
+            let _ = pid;
+            assert!(!sup.lock_running().contains_key(&first.id));
+            assert_eq!(
+                received.try_iter().collect::<Vec<_>>(),
+                ["collect", "cleanup"]
+            );
+            assert_eq!(
+                sup.wait(&first.id, Duration::ZERO, |_| {}).await.unwrap(),
+                failure
+            );
+            let job_dir = sup.jobs_dir.join(&first.id);
+            let saved: Envelope =
+                serde_json::from_slice(&std::fs::read(job_dir.join("result.json")).unwrap())
+                    .unwrap();
+            assert_eq!(saved, failure);
+            let log = std::fs::read_to_string(job_dir.join("log.jsonl")).unwrap();
+            assert!(log.contains("fixture backend PID: "), "{log}");
+        }
+
+        let (reached, panic_reached) = oneshot::channel();
+        let running = sup.start(request("finish", Some(reached), true)).unwrap();
+        // Wait until the parser has seen the child before issuing a cancel.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while sup.progress(&running.id).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let cancelled = tokio::time::timeout(Duration::from_secs(10), sup.cancel(&running.id))
+            .await
+            .unwrap()
+            .unwrap();
+        panic_reached.await.unwrap();
+        assert_eq!(cancelled.job.as_ref().unwrap().state, JobState::Cancelled);
+        assert_eq!(
+            cancelled.error.as_ref().unwrap().code,
+            ErrorCode::JobCancelled
+        );
+        assert!(
+            cancelled
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("output parser"))
+        );
+
+        let next = sup
+            .start(request("", None, false))
+            .expect("the last panic must free its slot");
+        assert!(
+            sup.wait(&next.id, Duration::from_secs(10), |_| {})
+                .await
+                .unwrap()
+                .ok
+        );
     }
 
     #[tokio::test]

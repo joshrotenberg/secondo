@@ -62,9 +62,6 @@ fn snake(name: &str) -> String {
     out
 }
 
-/// Codes no test reaches, with the reason, mirrored in docs/testing.md.
-const UNTESTED_CODES: &[&str] = &["internal"];
-
 #[test]
 fn every_error_code_has_a_test() {
     let envelope =
@@ -93,9 +90,6 @@ fn every_error_code_has_a_test() {
     let mut missing = Vec::new();
     for v in &variants {
         let code = snake(v);
-        if UNTESTED_CODES.contains(&code.as_str()) {
-            continue;
-        }
         let quoted = format!("\"{code}\"");
         let path = format!("ErrorCode::{v}");
         // An assertion that names the code, in an integration test (as
@@ -182,10 +176,4 @@ fn the_bug_class_table_names_real_tests() {
         missing.is_empty(),
         "named tests that do not exist: {missing:?}"
     );
-    for code in UNTESTED_CODES {
-        assert!(
-            doc.contains(&format!("`{code}`")),
-            "docs/testing.md does not explain {code}"
-        );
-    }
 }
