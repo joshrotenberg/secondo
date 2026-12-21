@@ -46,6 +46,7 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 | Follow-up context with a stale delegate handoff | `from_job_refreshes_a_pruned_delegate_handoff` |
 | UTF-8 boundaries and byte budgets for context files | `a_context_file_cut_preserves_utf8_boundaries`, `context_file_limits_include_lossy_decoding` |
 | Context file byte-limit notices in the prompt and result | `context_file_budget_omissions_reach_the_prompt` |
+| Native reviews with unused context arguments | `native_review_skips_resolving_unused_context` |
 | Working-tree snapshots of unstaged case-only renames | `working_tree_snapshots_keep_unstaged_case_only_renames` |
 | Stop review of unstaged case-only renames | `stop_gate_sees_unstaged_case_only_renames` (case-insensitive volumes) |
 | Delegate case-only renames | `delegate_collects_case_only_file_and_directory_renames`, `delegate_collects_a_case_rename_with_a_precomposed_index` (case-insensitive volumes), `delegate_warns_about_case_only_paths_in_saved_and_cumulative_patches` (patch guidance) |

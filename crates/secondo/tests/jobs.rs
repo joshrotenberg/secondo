@@ -1334,6 +1334,43 @@ async fn native_review_runs_codex_exec_review_on_the_snapshot() {
 }
 
 #[tokio::test]
+async fn native_review_skips_resolving_unused_context() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n{CODEX_NATIVE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+
+    for (field, value, expected_error) in [
+        ("context_paths", json!(["missing.txt"]), "invalid_argument"),
+        ("from_job", json!("j-deadbeef"), "job_not_found"),
+    ] {
+        let mut input = json!({"backend": "codex", "native": true});
+        input[field] = value;
+        let (review, is_error, _) = server.call("secondo_review", input.clone()).await;
+        assert!(!is_error, "native review with {field}: {review}");
+        assert_eq!(review["result"]["reviewer"], "codex exec review");
+        assert!(review["warnings"].to_string().contains("were not passed"));
+
+        input["native"] = json!(false);
+        let (review, is_error, _) = server.call("secondo_review", input).await;
+        assert!(is_error, "prompt-based review with {field}: {review}");
+        assert_eq!(review["error"]["code"], expected_error);
+    }
+
+    std::fs::write(dir.path().join("config.toml"), "[review]\nnative = true\n").unwrap();
+    let (review, is_error, _) = server
+        .call(
+            "secondo_review",
+            json!({"backend": "codex", "context_paths": ["missing.txt"], "from_job": "j-deadbeef"}),
+        )
+        .await;
+    assert!(!is_error, "configured native review: {review}");
+    assert_eq!(review["result"]["reviewer"], "codex exec review");
+    assert!(review["warnings"].to_string().contains("were not passed"));
+    server.close().await;
+}
+
+#[tokio::test]
 async fn native_branch_review_uses_the_merge_base() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
