@@ -396,20 +396,16 @@ fn internal(message: String) -> ErrorInfo {
 /// job's own included. Empty when `worktree` is not a linked worktree. The
 /// directory exists, so the Linux sandbox creates no placeholder for it.
 pub fn protected_git_paths(worktree: &Path) -> Vec<PathBuf> {
-    let Ok(out) = git(
+    let Ok(common) = git_path(
         worktree,
-        &[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-common-dir",
-            "--git-dir",
-        ],
-        &[],
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     ) else {
         return Vec::new();
     };
-    let mut lines = out.lines().map(PathBuf::from);
-    let (Some(common), Some(own)) = (lines.next(), lines.next()) else {
+    let Ok(own) = git_path(
+        worktree,
+        &["rev-parse", "--path-format=absolute", "--git-dir"],
+    ) else {
         return Vec::new();
     };
     if common == own {
