@@ -104,7 +104,11 @@ from a job that failed or timed out is collected the same way.
 The MCP text result shows the branch, diff URI and available take commands
 along with any take note. Links in the summary that point into the removed
 worktree are shown as repository-relative paths, with the result branch
-when available.
+when available. Links starting with `$PWD/` or `${PWD}/` use the backend's
+working directory inside the worktree, including when the job starts in a
+repository subdirectory. The `worktree_subdir` field records that directory
+relative to the worktree root. An empty string means the root, and older
+results may omit the field.
 
 To build on a delegate job, pass its ID as `continue_from`. secondo
 resumes that job's backend session in a fresh worktree at the same path

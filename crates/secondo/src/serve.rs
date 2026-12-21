@@ -1785,7 +1785,12 @@ pub(crate) fn render_markdown(envelope: &Envelope, supervisor: Option<&Superviso
             (Some(job), Some(result), Some(supervisor)) => {
                 let root = result["chain_root"].as_str().unwrap_or(&job.id);
                 let worktree = supervisor.worktree_dir(root);
-                delegate_answer(answer, &worktree, result["branch"].as_str())
+                delegate_answer(
+                    answer,
+                    &worktree,
+                    result["worktree_subdir"].as_str(),
+                    result["branch"].as_str(),
+                )
             }
             _ => Cow::Borrowed(answer),
         };
@@ -1856,7 +1861,12 @@ fn code_span(text: &str) -> String {
 
 /// Keep Markdown outside worktree links byte for byte. The parser supplies
 /// the link spans so examples in code and unrelated links are left alone.
-fn delegate_answer<'a>(answer: &'a str, worktree: &Path, branch: Option<&str>) -> Cow<'a, str> {
+fn delegate_answer<'a>(
+    answer: &'a str,
+    worktree: &Path,
+    worktree_subdir: Option<&str>,
+    branch: Option<&str>,
+) -> Cow<'a, str> {
     use pulldown_cmark::{Event, Parser, Tag};
 
     // The backend may resolve a symlink to the state directory. The
@@ -1866,6 +1876,7 @@ fn delegate_answer<'a>(answer: &'a str, worktree: &Path, branch: Option<&str>) -
         .and_then(|parent| parent.canonicalize().ok())
         .zip(worktree.file_name())
         .map(|(parent, name)| parent.join(name));
+    let cwd = worktree_subdir.map(|subdir| worktree.join(subdir));
     let mut rewritten = String::new();
     let mut cursor = 0;
     for (event, span) in Parser::new(answer).into_offset_iter() {
@@ -1883,7 +1894,16 @@ fn delegate_answer<'a>(answer: &'a str, worktree: &Path, branch: Option<&str>) -
             target
         };
         let relative = |target: &str| {
-            let path = Path::new(target);
+            // Resolve only the two spellings of the working-directory
+            // placeholder, using the directory recorded when the job ran.
+            let target = match target
+                .strip_prefix("$PWD/")
+                .or_else(|| target.strip_prefix("${PWD}/"))
+            {
+                Some(path) => Cow::Owned(format!("{}/{path}", cwd.as_ref()?.to_str()?)),
+                None => Cow::Borrowed(target),
+            };
+            let path = Path::new(target.as_ref());
             path.strip_prefix(worktree)
                 .ok()
                 .or_else(|| path.strip_prefix(resolved.as_ref()?).ok())

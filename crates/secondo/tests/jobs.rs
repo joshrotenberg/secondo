@@ -5609,6 +5609,77 @@ async fn delegate_text_handoff_survives_worktree_removal() {
 }
 
 #[tokio::test]
+async fn delegate_text_resolves_working_directory_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let before_package = git(&work, &["rev-parse", "HEAD"]);
+    let package = work.join("nested package");
+    std::fs::create_dir(&package).unwrap();
+    std::fs::write(package.join("notes.txt"), "package draft\n").unwrap();
+    git(&work, &["add", "nested package"]);
+    git(&work, &["commit", "-q", "-m", "package"]);
+
+    let untouched = "[docs](https://example.com/$PWD/notes.txt), \
+                     [outside](<$PWD/../notes.txt>), and `[example](<$PWD/notes.txt>)`.";
+    let answer = format!(
+        "Updated [note](<$PWD/notes.txt:1>) and [same note](<${{PWD}}/notes.txt#L1>). {untouched}"
+    );
+    let event =
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": answer});
+    let claude = format!("#version 2.1.353 (Claude Code)\n#write notes.txt=delegated\n{event}\n");
+    let mut server = Server::start(dir.path(), &claude, &codex_script(), &[]).await;
+    // An older base can lack the requested package. The backend then runs
+    // at the root of its worktree, even though the caller is in a subdirectory.
+    for (workspace, base, subdir, path) in [
+        (&work, "HEAD", "", "notes.txt"),
+        (
+            &package,
+            "HEAD",
+            "nested package",
+            "nested package/notes.txt",
+        ),
+        (&package, before_package.trim(), "", "notes.txt"),
+    ] {
+        let (reply, _) = server
+            .request(
+                "tools/call",
+                json!({"name": "secondo_delegate", "arguments": {
+                    "task": "edit the note", "backend": "claude", "workspace": workspace,
+                    "include_uncommitted": false, "base": base
+                }}),
+            )
+            .await;
+        let envelope = &reply["structuredContent"];
+        assert_eq!(envelope["ok"], true, "{reply}");
+        assert_eq!(envelope["result"]["answer"], answer);
+        assert_eq!(envelope["result"]["worktree_subdir"], subdir);
+        assert_eq!(envelope["result"]["changed_files"], json!([path]));
+        let branch = envelope["result"]["branch"].as_str().unwrap();
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains(&format!("`{path}:1` on `{branch}`")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("`{path}#L1` on `{branch}`")),
+            "{text}"
+        );
+        assert!(text.contains(untouched), "{text}");
+        assert_eq!(worktrees_left(dir.path()), 0);
+
+        let (collected, _) = server
+            .request(
+                "tools/call",
+                json!({"name": "secondo_job_result", "arguments": {"job_id": envelope["job"]["id"]}}),
+            )
+            .await;
+        assert_eq!(collected["content"], reply["content"]);
+        assert_eq!(collected["structuredContent"], *envelope);
+    }
+    server.close().await;
+}
+
+#[tokio::test]
 async fn delegate_continues_an_earlier_delegate_on_its_branch() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
