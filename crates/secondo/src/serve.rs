@@ -167,7 +167,7 @@ impl Reviews {
 /// `backends`; this adds what config allows and what the default picks.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Selection {
-    /// The top-level `backends` list, in order; `null` allows every one.
+    /// The top-level `backends` list, in order, when there is a list to report.
     pub allowed: Option<Vec<BackendKind>>,
     /// The file that sets `backends`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -180,7 +180,7 @@ pub struct Selection {
     pub lists: std::collections::BTreeMap<String, Vec<BackendKind>>,
     /// For a review: `list_order` (the `backends` order) or
     /// `cross_provider` (the provider that is not the host, then the
-    /// host's own).
+    /// host's own). `unavailable` means the configuration could not be loaded.
     pub strategy: String,
     /// What a review that names no backend, with none configured, would
     /// use.
@@ -1159,8 +1159,20 @@ pub(crate) fn resolve_workspace(
 /// The selection layers for the default workspace. A config that does not
 /// load counts as empty; paid calls report its error.
 pub(crate) async fn selection(app: &App, host: Option<&str>) -> Selection {
-    let config = app.config(&app.default_workspace).unwrap_or_default();
-    selection_for(&config, &app.probe, host).await
+    match app.config(&app.default_workspace) {
+        Ok(config) => selection_for(&config, &app.probe, host).await,
+        Err(error) => Selection {
+            allowed: None,
+            allowed_by: None,
+            configured: Default::default(),
+            lists: Default::default(),
+            strategy: "unavailable".into(),
+            default: DefaultChoice {
+                backend: None,
+                reason: error.message,
+            },
+        },
+    }
 }
 
 /// The selection layers for one config.
@@ -1205,7 +1217,7 @@ pub(crate) async fn selection_for(
 /// The backend a call with no backend would use, and why.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct DefaultChoice {
-    /// `None` when no allowed backend is installed.
+    /// `None` when a backend could not be selected.
     pub backend: Option<BackendKind>,
     /// Why, in a sentence.
     pub reason: String,

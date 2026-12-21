@@ -132,8 +132,10 @@ backends passed over, each with a reason: `not_installed`, `signed_out`,
 
 `secondo_backends` reports each layer: installed and sign-in state per
 backend, and under `selection` the top-level list, each tool's own list, any
-configured backends, the strategy, and the review default with its reason. `secondo doctor` prints the same. `native` is
-Codex's built-in reviewer and applies only to Codex.
+configured backends, the strategy, and the review default with its reason.
+`secondo doctor` prints the same. Both report selection as unavailable when
+the configuration cannot be loaded. `native` is Codex's built-in reviewer
+and applies only to Codex.
 
 ## Jobs
 
