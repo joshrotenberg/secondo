@@ -19,8 +19,11 @@ use crate::process::{ProcessSpec, Tree};
 
 /// How much of stderr is kept for an error message.
 const STDERR_TAIL_BYTES: usize = 4096;
-/// How long a stopped process gets between SIGTERM and SIGKILL.
-const KILL_GRACE: Duration = Duration::from_secs(2);
+/// How long a stopped process gets between SIGTERM and SIGKILL. A backend
+/// stops the commands it runs in their own process groups when it gets
+/// SIGTERM, which can take seconds on a loaded machine (#430). As long as
+/// the guard in process.rs waits.
+const KILL_GRACE: Duration = Duration::from_secs(5);
 /// How long to wait for the process to exit after it closes stdout.
 const EXIT_GRACE: Duration = Duration::from_secs(10);
 
