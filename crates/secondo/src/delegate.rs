@@ -226,15 +226,12 @@ fn continuation(
             )));
         }
     }
-    // Its result must still be in the repository: a pruned branch and a gc
-    // take the commit away.
+    // The recorded result commit must still be available in the repository.
     secondo_core::git::repo_root(&workspace)?;
     if secondo_core::git::resolve_commit(&workspace, &commit).is_none() {
         let short = commit.get(..12).unwrap_or(&commit);
         let why = if result["commit"].is_string() {
-            format!(
-                "its result (commit {short}) is no longer in the repository: its branch secondo/{id} was removed"
-            )
+            format!("its result (commit {short}) is no longer in the repository")
         } else {
             format!(
                 "it made no changes, and the commit it started from ({short}) is no longer in the repository"

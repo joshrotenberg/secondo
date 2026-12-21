@@ -5758,6 +5758,49 @@ async fn continuing_a_job_whose_commit_is_gone_says_so() {
     server.close().await;
 }
 
+#[tokio::test]
+async fn continuation_reports_an_expired_commit_after_the_branch_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=first pass\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (first, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "edit the note", "include_uncommitted": false}),
+        )
+        .await;
+    assert!(!is_error, "{first}");
+    let id = first["job"]["id"].as_str().unwrap();
+    let branch = first["result"]["branch"].as_str().unwrap();
+    let base = first["result"]["base"].as_str().unwrap();
+    let commit = first["result"]["commit"].as_str().unwrap();
+    assert_eq!(git(&work, &["rev-parse", branch]).trim(), commit);
+
+    git(&work, &["branch", "-f", branch, base]);
+    git(&work, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&work, &["gc", "-q", "--prune=now"]);
+    assert_eq!(git(&work, &["rev-parse", branch]).trim(), base);
+
+    let (rejected, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "continue the edit", "continue_from": id}),
+        )
+        .await;
+    assert!(is_error, "{rejected}");
+    assert_eq!(rejected["error"]["code"], "invalid_argument", "{rejected}");
+    let message = rejected["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!(
+            "commit {}) is no longer in the repository. Start a fresh delegate job",
+            &commit[..12]
+        )),
+        "{message}"
+    );
+    server.close().await;
+}
+
 /// `path` as a continuation prompt names it.
 fn resolved(path: &Path) -> std::path::PathBuf {
     if cfg!(unix) {
