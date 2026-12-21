@@ -88,8 +88,10 @@ apply that patch to a tree that already contains the earlier job's changes.
 Older recovered results without a recorded commit
 warn if their commands still follow the branch. The saved patch and the apply
 command use Git's standard `a/` and `b/` prefixes and three lines of context,
-with terminal color disabled. The commands assume a POSIX shell or PowerShell. If a saved patch's path needs
-different quoting in those shells, `take_note` identifies which form to use.
+with terminal color disabled. Take commands for a pruned branch use the saved
+patch in the server's current state directory. The commands assume a POSIX
+shell or PowerShell. If a saved patch's path needs different quoting in those
+shells, `take_note` identifies which form to use.
 `take` holds only commands; `take_note`, when set, says what to know before
 running them, such as that a job with `include_uncommitted` must be applied to
 a tree that still has those changes. A job that changed nothing makes no branch. Work
