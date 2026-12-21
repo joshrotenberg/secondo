@@ -35,7 +35,9 @@ Claude when you are Claude Code and Codex when you are Codex.
 The backend a review with none would use is `selection.configured.review` when
 set, else the first usable one in `selection.lists.review` when that is set,
 else `selection.default.backend`. If a configured one is not usable, the review
-check fails: say so and do not make the call.
+check fails: say so and do not make the call. When the user's own list
+(`selection.allowed`, or the tool's list) has no usable backend at all, that
+tool's checks fail too, instead of being skipped.
 
 Skip every other check, and give the reason: the setting that rules it out, or
 a backend that is missing or signed out. If the environment has
@@ -53,8 +55,9 @@ and how many are paid. Then run them without waiting for an answer.
    An entry about the other host's plugin, or a backend whose `version_status`
    is `untested`, is a note, not a failure.
 2. **Test repository.** In one shell command that stops at the first error,
-   first `unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE`, so that git cannot act
-   on another repository. Then make a directory with `mktemp -d`, run
+   first `unset $(git rev-parse --local-env-vars)`, so that git cannot act on
+   another repository; do the same in every later command that runs git there.
+   Then make a directory with `mktemp -d`, run
    `git init` in it, and set a test `user.name` and `user.email`,
    `commit.gpgsign` to `false` and `core.hooksPath` to `/dev/null` in that
    repository only. If `secondo_config` shows that the repository file exists,
@@ -81,9 +84,10 @@ and how many are paid. Then run them without waiting for an answer.
    `job.backend` is the one you worked out above.
 5. **Hook line.** Look in your context for a line that starts with
    `[secondo]` and names an ask from step 3. If there is none, call
-   `secondo_job_status` until one of the asks has finished, for up to two
+   `secondo_job_status` until one of the asks has finished, for up to ten
    minutes, then run one harmless shell command and look again. Passes when
-   you saw a line before collecting that ask. Quote it.
+   you saw a line before collecting that ask. Quote it. If no ask finished,
+   skip this check.
 6. **Collect the asks** with `secondo_job_result` and `wait_seconds: 300`.
    Each passes when the answer is the value of `CODE` and `job.resolved.mode` is the mode you
    passed.
