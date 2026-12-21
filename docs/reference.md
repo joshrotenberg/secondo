@@ -305,6 +305,8 @@ warning.
 Every paid tool takes `context` (text), `context_paths` (files packed into
 the prompt, each cut at 256 KiB and 1 MiB in all) and `from_job` (a finished
 job whose result is added to the prompt, for example a review to discuss).
+The prompt and result both identify context files cut or left out because of
+these byte limits.
 `continue_from` resumes a backend session instead of starting fresh: give a
 secondo job ID, or a Claude Code session ID or Codex thread ID with
 `backend`. Asks, and challenges of text or files, keep their sessions;
