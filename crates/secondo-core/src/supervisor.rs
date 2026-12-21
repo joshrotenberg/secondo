@@ -1603,7 +1603,7 @@ fn repository(record: &JobRecord) -> PathBuf {
 
 /// A delegate result whose branch cleanup deleted, or that was gone
 /// already: `branch` is null and `take` applies the whole patch from the
-/// job's directory (the diff resource serves only its last MiB).
+/// job's directory (the diff resource refuses one over 1 MiB).
 fn pruned_envelope(record: &JobRecord, diff: &Path, deleted: bool) -> Option<Envelope> {
     let mut envelope = record.envelope.clone()?;
     let result = envelope.result.as_mut()?;
