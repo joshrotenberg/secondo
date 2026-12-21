@@ -993,13 +993,75 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<JobRecord>>
     let Ok(info) = serde_json::from_str::<JobInfo>(&info) else {
         return Ok(None);
     };
-    let envelope = envelope.and_then(|e| serde_json::from_str::<Envelope>(&e).ok());
+    let mut envelope = envelope.and_then(|e| serde_json::from_str::<Envelope>(&e).ok());
+    if info.kind == "delegate"
+        && let Some(envelope) = &mut envelope
+    {
+        pin_legacy_delegate_take(envelope);
+    }
     Ok(Some(JobRecord {
         info,
         server_id,
         pid,
         envelope,
     }))
+}
+
+// Older envelopes used the branch name in take. Preserve the original diff
+// flags and use the chain base when the take spans several jobs.
+fn pin_legacy_delegate_take(envelope: &mut Envelope) {
+    let Some(result) = &mut envelope.result else {
+        return;
+    };
+    let (Some(branch), Some(base)) = (
+        result["branch"].as_str(),
+        result["chain_base"]
+            .as_str()
+            .or_else(|| result["base"].as_str()),
+    ) else {
+        return;
+    };
+    let old_cherry_pick = format!("git cherry-pick {base}..{branch}");
+    let old_diff_end = format!(" {base} {branch}");
+    let commit = result["commit"].as_str().filter(|commit| {
+        matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit())
+    });
+    let new_range = commit.map(|commit| format!("{base}..{commit}"));
+    let new_diff_end = commit.map(|commit| format!(" {base} {commit}"));
+    let Some(steps) = result
+        .get_mut("take")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    let mut branch_based = false;
+    for step in steps {
+        let Some(command) = step.as_str() else {
+            continue;
+        };
+        if command == old_cherry_pick {
+            if let Some(range) = &new_range {
+                *step = format!("git cherry-pick {range}").into();
+            } else {
+                branch_based = true;
+            }
+        } else if let Some((diff, apply)) = command.split_once(" | ")
+            && diff.starts_with("git diff ")
+            && let Some(prefix) = diff.strip_suffix(&old_diff_end)
+        {
+            if let Some(end) = &new_diff_end {
+                *step = format!("{prefix}{end} | {apply}").into();
+            } else {
+                branch_based = true;
+            }
+        }
+    }
+    if branch_based {
+        envelope.warnings.push(
+            "This older result's take commands follow the current branch tip. Use the saved diff for the recorded patch."
+                .to_string(),
+        );
+    }
 }
 
 #[cfg(test)]
