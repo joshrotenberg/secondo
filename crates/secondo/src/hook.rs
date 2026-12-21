@@ -4,6 +4,7 @@
 //! database, prints at most 8 KiB and exits 0 whatever happens. It never
 //! starts a model process and never writes the host's env file.
 
+use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -567,8 +568,8 @@ fn numstat_lines(numstat: &str) -> u64 {
         .sum()
 }
 
-/// Lines added and removed across the uncommitted working tree, untracked
-/// files counted in full. `None` when git fails.
+/// Lines added and removed across the uncommitted working tree. Small
+/// untracked text files count in full. `None` when git fails.
 fn changed_lines(cwd: &std::path::Path) -> Option<u64> {
     let git = |dir: &std::path::Path, args: &[&str]| {
         let mut cmd = secondo_core::git::git_command(dir);
@@ -596,14 +597,44 @@ fn changed_lines(cwd: &std::path::Path) -> Option<u64> {
             "--full-name",
             "-z",
         ],
-    ) {
-        for path in untracked.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-            let path = top.join(String::from_utf8_lossy(path).as_ref());
+    )
+    .filter(|paths| !paths.is_empty())
+    {
+        let attributes =
+            secondo_core::git::diff_attributes(&top, &untracked, Duration::from_secs(5))
+                .unwrap_or_default();
+        let mut driver_modes = HashMap::new();
+        let mut binary_setting = |attr: &[u8]| match attr {
+            b"set" => Some(false),
+            b"unset" => Some(true),
+            driver => {
+                let driver = std::str::from_utf8(driver).ok()?;
+                *driver_modes.entry(driver.to_owned()).or_insert_with(|| {
+                    git(
+                        &top,
+                        &["config", "--bool", &format!("diff.{driver}.binary")],
+                    )
+                    .map(|value| value.trim_ascii() == b"true")
+                })
+            }
+        };
+        for name in untracked.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+            let path = top.join(String::from_utf8_lossy(name).as_ref());
             // A large file counts as large without reading it all.
             match std::fs::metadata(&path) {
                 Ok(m) if m.len() > 1024 * 1024 => total += 1000,
                 Ok(_) => {
                     if let Ok(bytes) = std::fs::read(&path) {
+                        // Git's default binary check looks for a NUL in the
+                        // first 8,000 bytes, unless a diff setting overrides it.
+                        let binary = attributes
+                            .get(name)
+                            .map(Vec::as_slice)
+                            .and_then(&mut binary_setting)
+                            .unwrap_or_else(|| bytes[..bytes.len().min(8_000)].contains(&0));
+                        if binary {
+                            continue;
+                        }
                         // A nonempty final slice counts even without a newline.
                         total += bytes.split_inclusive(|&byte| byte == b'\n').count() as u64;
                     }

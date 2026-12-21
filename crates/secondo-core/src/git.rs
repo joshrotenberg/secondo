@@ -214,6 +214,32 @@ pub fn run_git(cmd: Command, timeout: Duration) -> Result<std::process::Output, 
     run_git_input(cmd, timeout, None)
 }
 
+/// Explicit diff attributes for a list of NUL-delimited paths. Unspecified
+/// attributes are omitted.
+pub fn diff_attributes(
+    dir: &Path,
+    paths: &[u8],
+    timeout: Duration,
+) -> Option<HashMap<Vec<u8>, Vec<u8>>> {
+    let mut cmd = git_command(dir);
+    cmd.args(["check-attr", "-z", "--stdin", "diff"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let output = run_git_input(cmd, timeout, Some(paths.to_vec()))
+        .ok()
+        .filter(|output| output.status.success())?;
+    let mut fields = output.stdout.split(|&byte| byte == 0);
+    let mut attributes = HashMap::new();
+    while let (Some(path), Some(b"diff"), Some(value)) =
+        (fields.next(), fields.next(), fields.next())
+    {
+        if value != b"unspecified" {
+            attributes.insert(path.to_vec(), value.to_vec());
+        }
+    }
+    Some(attributes)
+}
+
 /// [`run_git`], writing `input` to the command's stdin when given.
 fn run_git_input(
     mut cmd: Command,

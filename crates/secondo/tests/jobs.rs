@@ -2645,6 +2645,64 @@ async fn stop_gate_sees_edits_in_new_directories_and_from_subdirectories() {
 }
 
 #[tokio::test]
+async fn stop_gate_uses_git_binary_settings_for_small_untracked_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    git(&work, &["restore", "--", "notes.txt"]);
+    std::fs::write(
+        work.join(".gitattributes"),
+        "forced.bin diff\nhidden.txt -diff\ndriver.txt diff=fixture\n",
+    )
+    .unwrap();
+    git(&work, &["config", "diff.fixture.binary", "true"]);
+    git(&work, &["add", ".gitattributes"]);
+    git(&work, &["commit", "-qm", "set diff attributes"]);
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[review]\nauto_min_lines = 2\n[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\ninbox = false\n",
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let event = |name: &str, session: &str| {
+        json!({"session_id": session, "cwd": work, "hook_event_name": name,
+            "source": "startup", "stop_hook_active": false})
+    };
+    let binary = &b"\0\none\ntwo\n"[..];
+    let text = &b"one\ntwo\nthree\n"[..];
+    for (name, contents, expected_review) in [
+        ("default.bin", binary, false),
+        ("forced.bin", binary, true),
+        ("hidden.txt", text, false),
+        ("driver.txt", text, false),
+    ] {
+        let untracked = format!("{name}-untracked");
+        let staged = format!("{name}-staged");
+        for session in [&untracked, &staged] {
+            assert!(hook(dir.path(), "claude", &event("SessionStart", session), &[]).1);
+        }
+        let assert_stop = |session: &str| {
+            let (out, ok) = hook(dir.path(), "claude", &event("Stop", session), &[]);
+            assert!(ok, "{session}: {out}");
+            if expected_review {
+                assert!(
+                    out.contains("block") && out.contains("3 changed lines"),
+                    "{session}: {out:?}"
+                );
+            } else {
+                assert!(out.is_empty(), "{session}: {out:?}");
+            }
+        };
+        std::fs::write(work.join(name), contents).unwrap();
+        assert_stop(&untracked);
+        git(&work, &["add", "--", name]);
+        assert_stop(&staged);
+        git(&work, &["restore", "--staged", "--", name]);
+        std::fs::remove_file(work.join(name)).unwrap();
+    }
+    server.close().await;
+}
+
+#[tokio::test]
 async fn stop_gate_counts_root_untracked_files_from_subdirectories() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
