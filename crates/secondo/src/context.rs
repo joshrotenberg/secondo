@@ -146,15 +146,16 @@ pub(crate) fn pack_paths(
             warnings.push(format!("context_paths: {p} looks binary; skipped"));
             continue;
         }
-        let cut = bytes.len() > limit;
-        bytes.truncate(limit);
-        let mut content = String::from_utf8_lossy(&bytes).into_owned();
-        if cut {
-            content.truncate(floor_char_boundary(&content, content.len()));
-            warnings.push(format!(
-                "context_paths: {p} was cut at {} KiB",
-                limit / 1024
-            ));
+        // Lossy decoding can expand invalid sequences, so cap the decoded text.
+        let decoded = String::from_utf8_lossy(&bytes);
+        let content = &decoded[..floor_char_boundary(&decoded, limit)];
+        if content.len() < decoded.len() {
+            let budget = if limit.is_multiple_of(1024) {
+                format!("{} KiB", limit / 1024)
+            } else {
+                format!("{limit} bytes")
+            };
+            warnings.push(format!("context_paths: {p} was cut at {budget}"));
         }
         total += content.len();
         let _ = write!(text, "\n--- {p} ---\n{content}");
@@ -350,6 +351,69 @@ mod tests {
         assert!(warnings.iter().any(|w| w.contains("binary")));
         assert!(warnings.iter().any(|w| w.contains("directory")));
         assert!(warnings.iter().any(|w| w.contains("cut at 256 KiB")));
+    }
+
+    #[test]
+    fn a_context_file_cut_preserves_utf8_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = "x".repeat(MAX_FILE_BYTES - 1);
+        std::fs::write(dir.path().join("utf8.txt"), format!("{prefix}🦀")).unwrap();
+
+        let (text, warnings) = pack_paths(dir.path(), &["utf8.txt".to_string()]).unwrap();
+        let (_, file) = text.split_once("--- utf8.txt ---\n").unwrap();
+        let (body, _) = file.split_once("\n--- end of utf8.txt ---").unwrap();
+        assert_eq!(body.len(), prefix.len());
+        assert!(body.chars().all(|character| character == 'x'));
+        assert!(warnings.iter().any(|w| w.contains("cut at 256 KiB")));
+    }
+
+    #[test]
+    fn context_file_limits_include_lossy_decoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = ["a.txt", "b.txt", "c.txt", "d.txt"];
+        for name in legacy {
+            std::fs::write(dir.path().join(name), vec![0xe9; MAX_FILE_BYTES]).unwrap();
+        }
+        std::fs::write(dir.path().join("last.txt"), "abcdef").unwrap();
+        std::fs::write(dir.path().join("skipped.txt"), "skipped").unwrap();
+        let paths = [
+            "a.txt",
+            "b.txt",
+            "c.txt",
+            "d.txt",
+            "last.txt",
+            "skipped.txt",
+        ]
+        .map(str::to_owned);
+
+        let (text, warnings) = pack_paths(dir.path(), &paths).unwrap();
+        let body = |name| {
+            let (_, file) = text.split_once(&format!("--- {name} ---\n")).unwrap();
+            file.split_once(&format!("\n--- end of {name} ---"))
+                .unwrap()
+                .0
+        };
+        let mut total = 0;
+        for name in legacy {
+            let content = body(name);
+            assert_eq!(content.len(), MAX_FILE_BYTES - 1);
+            assert!(content.chars().all(|character| character == '\u{fffd}'));
+            total += content.len();
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains(&format!("{name} was cut")))
+            );
+        }
+        assert_eq!(body("last.txt"), "abcd");
+        assert_eq!(total + body("last.txt").len(), MAX_TOTAL_BYTES);
+        assert!(!text.contains("--- skipped.txt ---"));
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("last.txt was cut at 4 bytes"))
+        );
+        assert!(warnings.iter().any(|w| w.contains("skipped.txt left out")));
     }
 
     #[test]
