@@ -2456,7 +2456,12 @@ async fn job_log_keeps_complete_lines_and_reports_when_none_fit() {
         assert!(!is_error, "{name}: {envelope}");
         assert_eq!(envelope["job"]["state"], "completed");
         let id = envelope["job"]["id"].as_str().unwrap();
-        let path = dir.path().join("state/jobs").join(id).join("log.jsonl");
+        let path = dir
+            .path()
+            .join("state")
+            .join("jobs")
+            .join(id)
+            .join("log.jsonl");
         assert!(
             std::fs::read(&path).unwrap() == stdout.as_bytes(),
             "{name}: saved log differs from stdout"
@@ -2480,9 +2485,13 @@ async fn job_log_keeps_complete_lines_and_reports_when_none_fit() {
             assert_eq!(response["error"]["code"], -32602, "{response}");
             let message = response["error"]["message"].as_str().unwrap();
             assert!(
-                message.contains("no complete line")
-                    && message.contains("1 MiB")
-                    && message.contains(&path.display().to_string()),
+                message.contains("no complete line") && message.contains("1 MiB"),
+                "{message}"
+            );
+            let (_, reported) = message.split_once("running secondo at ").unwrap();
+            assert_eq!(
+                std::fs::canonicalize(reported).unwrap(),
+                std::fs::canonicalize(&path).unwrap(),
                 "{message}"
             );
         }
