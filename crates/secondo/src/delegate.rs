@@ -1152,12 +1152,7 @@ fn collect(
                     .branch
                     .as_ref()
                     .filter(|_| !changes.changed_files.is_empty())
-                    .map(|b| {
-                        vec![format!(
-                            "git diff --binary --no-relative {} {b} | {APPLY_FROM_ROOT}",
-                            take_from.base
-                        )]
-                    })
+                    .map(|b| vec![apply_patch_step(&take_from.base, b)])
             } else {
                 changes.branch.as_ref().map(|b| take_steps(&take_from, b))
             };
@@ -1222,16 +1217,19 @@ pub const APPLY_FROM_ROOT: &str = "git -C \"$(git rev-parse --show-toplevel)\" a
 pub(crate) const TAKE_NOTE_UNCOMMITTED: &str = "The branch starts from a snapshot of your \
      uncommitted changes, so apply it to a tree that still has them.";
 
+fn apply_patch_step(base: &str, branch: &str) -> String {
+    let args = git::PATCH_DIFF_ARGS.join(" ");
+    format!("git diff {args} {base} {branch} | {APPLY_FROM_ROOT}")
+}
+
 fn take_steps(start: &DelegateStart, branch: &str) -> Vec<String> {
     let base = &start.base;
     if start.includes_uncommitted {
-        vec![format!(
-            "git diff --binary --no-relative {base} {branch} | {APPLY_FROM_ROOT}"
-        )]
+        vec![apply_patch_step(base, branch)]
     } else {
         vec![
             format!("git cherry-pick {base}..{branch}"),
-            format!("git diff --binary --no-relative {base} {branch} | {APPLY_FROM_ROOT}"),
+            apply_patch_step(base, branch),
         ]
     }
 }
@@ -1280,15 +1278,18 @@ mod tests {
         git(&["config", "user.name", "t"]);
         // Would make a diff run from pkg/ leave out the root file.
         git(&["config", "diff.relative", "true"]);
+        git(&["config", "diff.noprefix", "true"]);
+        git(&["config", "color.ui", "always"]);
+        git(&["config", "diff.context", "0"]);
         std::fs::create_dir(repo.join("pkg")).unwrap();
         std::fs::write(repo.join("README.md"), "# mono\n").unwrap();
-        std::fs::write(repo.join("pkg/mod.py"), "x = 1\n").unwrap();
+        std::fs::write(repo.join("pkg/mod.py"), "before = 0\nx = 1\nafter = 3\n").unwrap();
         git(&["add", "-A"]);
         git(&["commit", "-qm", "init"]);
         let base = git(&["rev-parse", "HEAD"]);
         git(&["switch", "-qc", "secondo/j-1"]);
         std::fs::write(repo.join("README.md"), "# mono\nmore\n").unwrap();
-        std::fs::write(repo.join("pkg/mod.py"), "x = 2\n").unwrap();
+        std::fs::write(repo.join("pkg/mod.py"), "before = 0\nx = 2\nafter = 3\n").unwrap();
         git(&["commit", "-qam", "change"]);
         git(&["switch", "-q", "main"]);
         let start = DelegateStart {
@@ -1315,7 +1316,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(repo.join("pkg/mod.py")).unwrap(),
-            "x = 2\n"
+            "before = 0\nx = 2\nafter = 3\n"
         );
     }
 
