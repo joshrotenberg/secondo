@@ -790,7 +790,14 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         if let Some(job_dir) = diff_path.parent() {
             record_commands(backend, job_dir, &job_id, envelope);
         }
-        let _ = collect(&plan, &branch, &job_id, &diff_path, envelope, false);
+        let _ = collect(
+            &plan,
+            &branch,
+            &job_id,
+            &diff_path,
+            envelope,
+            CollectMode::Completed,
+        );
     }) as secondo_core::AfterRun;
     let (root, wt) = (start.repo_root.clone(), start.worktree.clone());
     let finish_claim = claimed.clone();
@@ -1025,7 +1032,11 @@ pub(crate) fn collect_orphan(
         id,
         &job_dir.join("diff.patch"),
         &mut collected,
-        branch_made,
+        if branch_made {
+            CollectMode::OrphanedBranch
+        } else {
+            CollectMode::OrphanedWorktree
+        },
     ) {
         return failed(envelope, why);
     }
@@ -1098,26 +1109,51 @@ fn record_commands(backend: BackendKind, job_dir: &Path, job_id: &str, envelope:
 /// The start of the warning [`collect`] adds when it fails.
 const COLLECT_FAILED: &str = "could not collect the changes";
 
+enum CollectMode {
+    Completed,
+    OrphanedWorktree,
+    OrphanedBranch,
+}
+
 fn collect(
     plan: &CollectPlan,
     branch: &str,
     job_id: &str,
     diff_path: &Path,
     envelope: &mut Envelope,
-    branch_made: bool,
+    mode: CollectMode,
 ) -> Result<(), String> {
     let start = &plan.start;
     let origin = plan.origin.as_ref();
     let worktree_copy = &plan.worktree_copy;
     let message = format!("secondo delegate {job_id}");
-    // A branch made before its server went away is taken as it is.
-    let changes = if branch_made {
-        git::branch_changes(start, branch, diff_path)
-    } else {
-        git::collect_delegate(start, branch, &message, diff_path)
+    // Orphan collection retries on patch errors while it still has the worktree.
+    let changes = match mode {
+        CollectMode::Completed => {
+            git::collect_delegate_with_patch_status(start, branch, &message, diff_path)
+        }
+        CollectMode::OrphanedWorktree => {
+            git::collect_delegate(start, branch, &message, diff_path).map(|changes| (changes, None))
+        }
+        // A branch made before its server went away is taken as it is.
+        CollectMode::OrphanedBranch => {
+            git::branch_changes(start, branch, diff_path).map(|changes| (changes, None))
+        }
     };
+    let branch_made = matches!(mode, CollectMode::OrphanedBranch);
     let fields = match changes {
-        Ok(changes) => {
+        Ok((changes, patch_error)) => {
+            let diff = changes
+                .branch
+                .as_ref()
+                .filter(|_| patch_error.is_none())
+                .map(|_| format!("secondo://jobs/{job_id}/diff"));
+            if let Some(error) = patch_error {
+                envelope.warnings.push(format!(
+                    "could not save the delegate patch: {}",
+                    error.message
+                ));
+            }
             if !changes.removed_git_entries.is_empty() {
                 envelope.warnings.push(format!(
                     "removed .git entries the run created inside the worktree, which secondo \
@@ -1259,7 +1295,7 @@ fn collect(
                 "changed_files": changes.changed_files,
                 "diff_stat": changes.stat,
                 "diff_bytes": changes.diff_bytes,
-                "diff": changes.branch.as_ref().map(|_| format!("secondo://jobs/{job_id}/diff")),
+                "diff": diff,
                 "take": take,
                 "take_note": take_note,
                 "continued_from": origin.map(|o| &o.job_id),
