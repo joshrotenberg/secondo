@@ -55,12 +55,14 @@ pub const EMBEDDED: &[(&str, &[u8])] = embed![
     "claude/commands/jobs.md",
     "claude/commands/review.md",
     "claude/commands/setup.md",
+    "claude/commands/validate.md",
     "claude/hooks/hooks.json",
     "claude/skills/secondo/SKILL.md",
     "codex/.codex-plugin/plugin.json",
     "codex/.mcp.json",
     "codex/hooks/hooks.json",
     "codex/skills/secondo-feedback/SKILL.md",
+    "codex/skills/secondo-validate/SKILL.md",
     "codex/skills/secondo/SKILL.md",
 ];
 

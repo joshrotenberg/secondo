@@ -94,7 +94,7 @@ calls `secondo_ask`; "ask Codex to review my uncommitted changes" calls
 `secondo_review`; "have Claude poke holes in this plan" calls
 `secondo_challenge`. In Claude Code the same verbs are slash commands:
 `/secondo:review`, `/secondo:challenge`, `/secondo:ask`, `/secondo:delegate`,
-`/secondo:jobs`, `/secondo:setup`, `/secondo:feedback`.
+`/secondo:jobs`, `/secondo:setup`, `/secondo:validate`, `/secondo:feedback`.
 
 Without a `backend` argument or a `default_backend` setting, secondo uses the
 provider that is not the host (Codex from Claude Code, Claude Code from

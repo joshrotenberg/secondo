@@ -360,6 +360,18 @@ prompt per verb. Each returns an instruction to call the matching tool:
 | `secondo_challenge` | `subject` (required, text), `focus` |
 | `secondo_delegate` | `task` (required), `from_job`, `continue_from` |
 
+## Checking an install
+
+`secondo doctor` and `/secondo:setup` check the setup without running a
+model. `/secondo:validate` in Claude Code, or the `secondo-validate` skill in
+Codex (ask it to validate secondo), then runs small checks in a throwaway
+repository, chosen from your config: an ask on each usable provider, a review
+of a planted bug, the hook line for a finished job, the automatic review
+request when `[review] trigger` turns it on (Claude Code), and clean state.
+It says how many are paid before it starts: three with both providers. Add
+`delegate` to check `secondo_delegate` too. A check that your config rules
+out is reported as skipped. It changes no config.
+
 ## Feedback
 
 In Claude Code, `/secondo:feedback` drafts a bug report, feature request or
