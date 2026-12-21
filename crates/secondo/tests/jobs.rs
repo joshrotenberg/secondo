@@ -4097,6 +4097,87 @@ async fn an_oversized_diff_is_an_error_not_a_partial_patch() {
 }
 
 #[tokio::test]
+async fn a_truncated_saved_delegate_diff_is_neither_served_nor_offered_for_take() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    git(&work, &["restore", "--", "notes.txt"]);
+    std::fs::write(work.join("second.txt"), "second seed\n").unwrap();
+    git(&work, &["add", "--", "second.txt"]);
+    git(&work, &["commit", "-qm", "second file"]);
+    let codex = format!(
+        "#version codex-cli 0.177.4\n#write notes.txt=first edit\n#write second.txt=second edit\n{CODEX_FIXTURE}"
+    );
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (original, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "edit both files", "backend": "codex", "include_uncommitted": false}),
+        )
+        .await;
+    assert!(!is_error, "{original}");
+    let id = original["job"]["id"].as_str().unwrap();
+    let state = dir.path().join("state");
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute("UPDATE jobs SET finished_at = 1 WHERE id = ?1", [id])
+        .unwrap();
+    let patch = state.join("jobs").join(id).join("diff.patch");
+    let sup = secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state)).unwrap();
+    assert_eq!(
+        sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO)
+            .branches_deleted,
+        1
+    );
+    let (pruned, is_error, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{pruned}");
+    assert!(pruned["result"]["branch"].is_null(), "{pruned}");
+    assert_eq!(pruned["result"]["take_uses_saved_patch"], true);
+
+    let complete = std::fs::read_to_string(&patch).unwrap();
+    let (first_diff, _) = complete.split_once("\ndiff --git ").unwrap();
+    let shorter = format!("{first_diff}\n");
+    std::fs::write(&patch, &shorter).unwrap();
+    // A syntactically valid patch can still omit an entire file.
+    git(&work, &["apply", "--check", patch.to_str().unwrap()]);
+    let uri = &pruned["result"]["diff"];
+    let response = server
+        .raw_request("resources/read", json!({"uri": uri}))
+        .await;
+    assert!(response.get("result").is_none(), "{response}");
+    assert_eq!(response["error"]["code"], -32602, "{response}");
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!(
+            "expected {} bytes, found {}",
+            complete.len(),
+            shorter.len()
+        )),
+        "{message}"
+    );
+    let (incomplete, is_error, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{incomplete}");
+    assert!(incomplete["result"]["take"].is_null(), "{incomplete}");
+    assert!(incomplete["result"]["diff"].is_null(), "{incomplete}");
+    assert!(
+        incomplete["warnings"].to_string().contains("incomplete"),
+        "{incomplete}"
+    );
+
+    std::fs::write(&patch, &complete).unwrap();
+    let (read, _) = server.request("resources/read", json!({"uri": uri})).await;
+    assert_eq!(read["contents"][0]["text"], complete);
+    let (restored, _, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert_eq!(restored, pruned);
+    server.close().await;
+}
+
+#[tokio::test]
 async fn a_non_utf8_diff_reports_where_to_find_the_original_patch() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
@@ -4139,6 +4220,63 @@ async fn a_non_utf8_diff_reports_where_to_find_the_original_patch() {
         "{message}"
     );
     assert_eq!(std::fs::read(&path).unwrap(), patch);
+    server.close().await;
+}
+
+#[tokio::test]
+async fn untruncated_review_and_challenge_diffs_must_match_the_recorded_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let second = work.join("second.txt");
+    std::fs::write(&second, "second seed\n").unwrap();
+    git(&work, &["add", "--", "second.txt"]);
+    git(&work, &["commit", "-qm", "second file"]);
+    std::fs::write(&second, "second edit\n").unwrap();
+    let claude = format!("#version 2.1.353 (Claude Code)\n{CLAUDE_REVIEW}");
+    let mut server = Server::start(dir.path(), &claude, &codex_script(), &[]).await;
+
+    for (tool, arguments) in [
+        (
+            "secondo_review",
+            json!({"backend": "claude", "target": "working_tree"}),
+        ),
+        (
+            "secondo_challenge",
+            json!({"backend": "claude", "subject": {"target": "working_tree"}}),
+        ),
+    ] {
+        let (envelope, is_error, _) = server.call(tool, arguments).await;
+        assert!(!is_error, "{tool}: {envelope}");
+        let coverage = &envelope["result"]["coverage"];
+        assert_eq!(coverage["truncated"], false, "{coverage}");
+        assert_eq!(
+            coverage["files_reviewed"],
+            json!(["notes.txt", "second.txt"])
+        );
+        let id = envelope["job"]["id"].as_str().unwrap();
+        let uri = format!("secondo://jobs/{id}/diff");
+        let patch = dir.path().join("state/jobs").join(id).join("diff.patch");
+        let complete = std::fs::read_to_string(&patch).unwrap();
+        assert_eq!(coverage["diff_bytes"], complete.len());
+        let (first, _) = complete.split_once("\ndiff --git ").unwrap();
+        std::fs::write(&patch, format!("{first}\n")).unwrap();
+
+        let response = server
+            .raw_request("resources/read", json!({"uri": uri}))
+            .await;
+        assert!(response.get("result").is_none(), "{tool}: {response}");
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("recorded size"),
+            "{response}"
+        );
+        std::fs::write(patch, &complete).unwrap();
+        let (restored, _) = server.request("resources/read", json!({"uri": uri})).await;
+        assert_eq!(restored["contents"][0]["text"], complete);
+    }
     server.close().await;
 }
 
