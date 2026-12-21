@@ -377,6 +377,15 @@ fn git_line(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String, 
     git(dir, args, envs).map(|s| s.trim().to_string())
 }
 
+fn git_path(dir: &Path, args: &[&str]) -> Result<PathBuf, String> {
+    let out = git_raw(dir, args, &[], None)?;
+    // Strip the line ending Git added. A pathname can end in whitespace.
+    let path = out.strip_suffix(b"\n").unwrap_or(&out);
+    #[cfg(windows)]
+    let path = path.strip_suffix(b"\r").unwrap_or(path);
+    Ok(path_from_bytes(path))
+}
+
 fn internal(message: String) -> ErrorInfo {
     ErrorInfo::new(ErrorCode::Internal, message)
 }
@@ -449,34 +458,29 @@ fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
 
 /// The repository root of `workspace`.
 pub fn repo_root(workspace: &Path) -> Result<PathBuf, ErrorInfo> {
-    git_line(workspace, &["rev-parse", "--show-toplevel"], &[])
-        .map(PathBuf::from)
-        .map_err(|_| {
-            // No next_step: a challenge of files needs paths only the
-            // caller knows.
-            let bare = git_line(workspace, &["rev-parse", "--is-bare-repository"], &[])
-                .is_ok_and(|b| b == "true");
-            let what = if bare {
-                "is a bare repository, with no working tree"
-            } else {
-                "is not inside a git repository"
-            };
-            ErrorInfo::new(
-                ErrorCode::NotARepository,
-                format!(
-                    "{} {what}; for files outside git, use secondo_challenge with subject.paths",
-                    workspace.display()
-                ),
-            )
-        })
+    git_path(workspace, &["rev-parse", "--show-toplevel"]).map_err(|_| {
+        // No next_step: a challenge of files needs paths only the
+        // caller knows.
+        let bare = git_line(workspace, &["rev-parse", "--is-bare-repository"], &[])
+            .is_ok_and(|b| b == "true");
+        let what = if bare {
+            "is a bare repository, with no working tree"
+        } else {
+            "is not inside a git repository"
+        };
+        ErrorInfo::new(
+            ErrorCode::NotARepository,
+            format!(
+                "{} {what}; for files outside git, use secondo_challenge with subject.paths",
+                workspace.display()
+            ),
+        )
+    })
 }
 
 /// The canonical common git directory of the repository at `root`.
 pub fn common_dir(root: &Path) -> Option<PathBuf> {
-    // Only git's line end is removed: a path may end in a space.
-    let out = git(root, &["rev-parse", "--git-common-dir"], &[]).ok()?;
-    let dir = out.strip_suffix('\n').unwrap_or(&out);
-    let dir = dir.strip_suffix('\r').unwrap_or(dir);
+    let dir = git_path(root, &["rev-parse", "--git-common-dir"]).ok()?;
     std::fs::canonicalize(root.join(dir)).ok()
 }
 
@@ -574,7 +578,7 @@ fn snapshot_commit(
     scratch: &Path,
     all: bool,
 ) -> Result<String, String> {
-    let index = PathBuf::from(git_line(root, &["rev-parse", "--git-path", "index"], &[])?);
+    let index = git_path(root, &["rev-parse", "--git-path", "index"])?;
     let index = if index.is_absolute() {
         index
     } else {
@@ -982,12 +986,10 @@ pub fn prepare_delegate(
         ),
     };
     add_worktree(&root, worktree, &commit)?;
-    let git_dir = git_line(
+    let git_dir = git_path(
         worktree,
         &["rev-parse", "--path-format=absolute", "--git-dir"],
-        &[],
     )
-    .map(PathBuf::from)
     .map_err(|e| {
         remove_worktree(&root, worktree);
         internal(format!("could not read the worktree's git directory: {e}"))
