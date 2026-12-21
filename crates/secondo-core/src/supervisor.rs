@@ -1783,6 +1783,7 @@ fn use_saved_patch(result: &mut Value, diff: &Path) {
     }
     result["take_note"] = serde_json::json!((!take_note.is_empty()).then_some(take_note));
     result["take"] = serde_json::json!(take);
+    result["take_uses_saved_patch"] = Value::Bool(true);
 }
 
 /// A delegate result whose branch cleanup deleted, or that was gone

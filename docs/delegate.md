@@ -85,6 +85,7 @@ not skip files outside it. Both commands use the collected commit even if
 the branch tip advances. If Git confirms that the collected commit is gone,
 the retrieved result offers the saved patch when available. For a continuation,
 apply that patch to a tree that already contains the earlier job's changes.
+`take_uses_saved_patch` identifies these saved-patch commands.
 Older recovered results without a recorded commit
 warn if their commands still follow the branch. The saved patch and the apply
 command use Git's standard `a/` and `b/` prefixes and three lines of context,
@@ -114,7 +115,9 @@ To build on a delegate job, pass its ID as `continue_from`. secondo
 resumes that job's backend session in a fresh worktree at the same path
 (Claude Code finds a session by its directory), starting from the earlier
 result. The new work goes on a new branch on top of the earlier one; the
-result names `continued_from`, and its `take` brings in the whole chain.
+result names `continued_from`. The diff resource starts at that earlier
+job. When the collected commit is available, `take` applies the whole
+chain. The MCP text labels both scopes.
 A continuation that adds no edits can point back to a previous job in
 `take_note`. Call `secondo_job_result` for that job to get its current take
 instructions, including after branch cleanup.

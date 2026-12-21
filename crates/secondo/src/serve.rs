@@ -1822,11 +1822,21 @@ pub(crate) fn render_markdown(envelope: &Envelope, supervisor: Option<&Superviso
 }
 
 fn render_delegate_handoff(out: &mut String, result: &serde_json::Value) {
+    let earlier = result["continued_from"].as_str();
     if let Some(branch) = result["branch"].as_str() {
         let _ = writeln!(out, "\nBranch: {}", code_span(branch));
     }
     if let Some(diff) = result["diff"].as_str() {
-        let _ = writeln!(out, "\nDiff: {}", code_span(diff));
+        if let Some(job) = earlier {
+            let _ = writeln!(
+                out,
+                "\nDiff since job {}: {}",
+                code_span(job),
+                code_span(diff)
+            );
+        } else {
+            let _ = writeln!(out, "\nDiff: {}", code_span(diff));
+        }
     }
     if let Some(note) = result["take_note"].as_str() {
         let _ = writeln!(out, "\n{note}");
@@ -1835,10 +1845,16 @@ fn render_delegate_handoff(out: &mut String, result: &serde_json::Value) {
         .as_array()
         .filter(|commands| !commands.is_empty())
     {
-        let _ = writeln!(
-            out,
-            "\nTo bring in the changes, choose one of these commands:\n"
-        );
+        let saved_patch =
+            result["take_uses_saved_patch"].as_bool() == Some(true) || result["branch"].is_null();
+        let instruction = match (earlier, saved_patch) {
+            (Some(_), true) => {
+                "To apply this continuation's saved patch, choose one of these commands."
+            }
+            (Some(_), false) => "To apply the whole delegate chain, choose one of these commands.",
+            (None, _) => "To bring in the changes, choose one of these commands:",
+        };
+        let _ = writeln!(out, "\n{instruction}\n");
         for command in commands.iter().filter_map(serde_json::Value::as_str) {
             let _ = writeln!(out, "- {}", code_span(command));
         }
