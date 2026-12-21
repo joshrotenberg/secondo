@@ -84,11 +84,15 @@ impl App {
     /// the user file's job limits, so changes need no restart.
     pub(crate) fn config(&self, workspace: &Path) -> Result<crate::config::Config, ErrorInfo> {
         let config = crate::config::load(self.user_config.as_deref(), Some(workspace))?;
+        self.apply_job_limits(&config);
+        Ok(config)
+    }
+
+    fn apply_job_limits(&self, config: &crate::config::Config) {
         if let Ok(sup) = &self.supervisor {
-            let (max_jobs, idle) = limits(&config);
+            let (max_jobs, idle) = limits(config);
             sup.set_limits(max_jobs, idle);
         }
-        Ok(config)
     }
 
     pub(crate) fn supervisor(&self) -> Result<&Arc<Supervisor>, ErrorInfo> {
@@ -715,9 +719,11 @@ pub fn router(app: Arc<App>) -> McpRouter {
                             user_only_keys: Vec::new(),
                         },
                     };
-                    if output.changed.is_some() {
-                        // Apply new job limits now rather than at the next paid call.
-                        let _ = app.config(&app.default_workspace);
+                    // Apply the user limits now, independently of repository config.
+                    if output.changed.is_some()
+                        && let Ok(user) = crate::config::load(app.user_config.as_deref(), None)
+                    {
+                        app.apply_job_limits(&user);
                     }
                     let mut result = CallToolResult::from_serialize(&output)?;
                     result.is_error = !output.ok;
@@ -2249,6 +2255,49 @@ mod tests {
         );
         assert!(report.contains("not installed (optional)"), "{report}");
         assert_eq!(result["setup"]["actions"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn config_edit_refreshes_user_limits_with_an_invalid_default_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(
+            dir.path().join(crate::config::REPO_FILE),
+            "wait_seconds = [",
+        )
+        .unwrap();
+        let user = dir.path().join("config.toml");
+        std::fs::write(&user, "idle_timeout_seconds = 15\n").unwrap();
+
+        let mut app = test_app(dir.path());
+        app.user_config = Some(user.clone());
+        let sup = Arc::clone(app.supervisor().unwrap());
+        sup.set_limits(sup.max_jobs(), Duration::from_millis(15));
+        let mut client = TestClient::from_router(router(Arc::new(app)));
+        client.initialize().await;
+
+        let changed = client
+            .call_tool_json(
+                "secondo_config",
+                json!({
+                    "workspace": other,
+                    "set": {"key": "idle_timeout_seconds", "value": 1}
+                }),
+            )
+            .await;
+        assert_eq!(changed["ok"], true, "{changed}");
+        assert_eq!(changed["changed"]["after"], 1, "{changed}");
+        let user_config = crate::config::load(Some(&user), None).unwrap();
+        assert_eq!(sup.idle_timeout(), limits(&user_config).1);
+
+        let invalid = client
+            .call_tool("secondo_ask", json!({"question": "why?"}))
+            .await;
+        assert!(invalid.is_error);
+        let invalid = invalid.structured_content.unwrap();
+        let message = invalid["error"]["message"].as_str().unwrap();
+        assert!(message.contains(crate::config::REPO_FILE), "{invalid}");
     }
 
     #[tokio::test]
