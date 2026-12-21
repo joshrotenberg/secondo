@@ -3873,16 +3873,30 @@ async fn delegate_result_offers_the_saved_patch_after_the_collected_commit_expir
     );
 
     let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
-    let (retrieved, is_error, _) = server
-        .call("secondo_job_result", json!({"job_id": id}))
+    let (reply, _) = server
+        .request(
+            "tools/call",
+            json!({"name": "secondo_job_result", "arguments": {"job_id": id}}),
+        )
         .await;
-    assert!(!is_error, "{retrieved}");
+    let retrieved = &reply["structuredContent"];
+    assert_eq!(retrieved["ok"], true, "{retrieved}");
     let result = &retrieved["result"];
     assert_eq!(result["branch"], branch);
     assert_eq!(result["commit"], commit);
+    assert_eq!(result["take_uses_saved_patch"], true);
     assert_eq!(result["take"].as_array().unwrap().len(), 1, "{result}");
     assert!(result["take"][0].as_str().unwrap().contains("diff.patch"));
     assert!(result["take_note"].as_str().unwrap().contains(first_id));
+    let text = reply["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains(&format!("Diff since job `{first_id}`:")),
+        "{text}"
+    );
+    assert!(
+        text.contains("apply this continuation's saved patch"),
+        "{text}"
+    );
     assert!(
         retrieved["warnings"]
             .to_string()
@@ -5624,7 +5638,14 @@ async fn delegate_text_handoff_survives_worktree_removal() {
     );
     assert!(text.contains(&format!("`{example}`")), "{text}");
     assert!(text.contains(&format!("Branch: `{branch}`")), "{text}");
-    assert!(text.contains(result["diff"].as_str().unwrap()), "{text}");
+    assert!(
+        text.contains(&format!(
+            "Diff since job `{first_id}`: `{}`",
+            result["diff"].as_str().unwrap()
+        )),
+        "{text}"
+    );
+    assert!(text.contains("apply the whole delegate chain"), "{text}");
     let take = result["take"].as_array().unwrap();
     assert_eq!(take.len(), 2, "{result}");
     for command in take {
@@ -5662,7 +5683,14 @@ async fn delegate_text_handoff_survives_worktree_removal() {
     assert!(text.contains("`notes.txt:2`"), "{text}");
     assert!(!text.contains(&target), "{text}");
     assert!(!text.contains("Branch:"), "{text}");
-    assert!(text.contains(result["diff"].as_str().unwrap()), "{text}");
+    assert!(
+        text.contains(&format!("Diff since job `{first_id}`:")),
+        "{text}"
+    );
+    assert!(
+        text.contains("apply this continuation's saved patch"),
+        "{text}"
+    );
     assert!(
         text.contains(result["take_note"].as_str().unwrap()),
         "{text}"
