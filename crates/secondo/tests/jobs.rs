@@ -2748,8 +2748,7 @@ async fn stop_gate_sees_unstaged_case_only_renames() {
     git(&work, &["add", ".gitignore"]);
     git(&work, &["add", "-f", "SAMPLE.txt"]);
     git(&work, &["commit", "-qm", "add tracked sample"]);
-    let index = work.join(".git").join("index");
-    let before = std::fs::read(&index).unwrap();
+    let before = git(&work, &["ls-files", "--stage", "-z"]);
     std::fs::write(
         dir.path().join("config.toml"),
         "[review]\nauto_min_lines = 0\n[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\ninbox = false\n",
@@ -2789,7 +2788,8 @@ async fn stop_gate_sees_unstaged_case_only_renames() {
     assert!(stop("original").is_empty());
     assert!(hook(dir.path(), "claude", &event("SessionStart", "later"), &[]).1);
     assert!(stop("later").is_empty());
-    assert_eq!(std::fs::read(index).unwrap(), before);
+    // Git can refresh the stat cache without changing any staged entries.
+    assert_eq!(git(&work, &["ls-files", "--stage", "-z"]), before);
     server.close().await;
 }
 
