@@ -175,7 +175,7 @@ impl Trigger {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Report {
-    /// Act on findings without comment; only secondo's own line shows.
+    /// Act on findings and give the review one short line.
     Silent,
     /// Say briefly what the review found and what the agent does about it.
     #[default]

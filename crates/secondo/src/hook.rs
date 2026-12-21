@@ -380,14 +380,15 @@ fn after_tool(event: &Event) -> bool {
 /// The request a hook makes: review `target`, then act by `report`. Each
 /// level gets its own text, so the request never asks for more than the
 /// level allows (#401):
-/// - silent: `fix`, and say nothing about the review;
+/// - silent: `fix`, then one short line. Asked to leave the review out,
+///   some models decline to run it (#410, #425);
 /// - summary: `fix`, then a sentence or two to the user;
 /// - discuss: show any findings and ask before changing anything for them.
 pub(crate) fn review_request(target: &str, fix: &str, report: crate::config::Report) -> String {
     let call = format!("Call secondo_review ({target}) and wait for it");
     match report {
         crate::config::Report::Silent => format!(
-            "{call}, then {fix}. Report level silent: this is a secondo config setting (`[review] report = \"silent\"`), not a request to hide anything. Leave the review and its findings out of your reply; secondo can show the user its own status line for the review. If the user asks about it, tell them."
+            "{call}, then {fix}. Report level silent: one short line about the review is enough, such as its job ID and how many findings you fixed."
         ),
         crate::config::Report::Summary => format!(
             "{call}, then {fix}. Report level summary: tell the user in a sentence or two what the review found, what you fixed and why you left any others."
@@ -713,13 +714,11 @@ mod tests {
         let fix = "fix the findings that hold up";
         let silent = review_request("target working_tree", fix, Report::Silent);
         assert!(
-            silent.contains(fix)
-                && silent.contains("Leave the review and its findings out")
-                && silent.contains("If the user asks"),
+            silent.contains(fix) && silent.contains("one short line"),
             "{silent}"
         );
         assert!(
-            !silent.contains("say why") && !silent.contains("tell the user"),
+            !silent.contains("say why") && !silent.contains("out of your reply"),
             "{silent}"
         );
         let summary = review_request("target working_tree", fix, Report::Summary);
