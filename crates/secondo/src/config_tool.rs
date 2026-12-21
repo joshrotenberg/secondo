@@ -202,10 +202,9 @@ pub fn run_locked(
         (Scope::Repository, Some(repo)),
     ] {
         let Some(path) = path else { continue };
-        let text = std::fs::read_to_string(&path).ok();
-        if let Some(table) = text
-            .as_deref()
-            .and_then(|t| toml::from_str::<toml::Table>(t).ok())
+        let text = std::fs::read_to_string(&path);
+        if let Ok(text) = &text
+            && let Ok(table) = toml::from_str::<toml::Table>(text)
         {
             let mut leaves = Vec::new();
             flatten("", &table, &mut leaves);
@@ -229,13 +228,15 @@ pub fn run_locked(
                 }
             }
         }
+        let (exists, problems) = match text {
+            Ok(text) => (true, problems_in(&text, scope == Scope::Repository)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, Vec::new()),
+            Err(e) => (true, vec![format!("could not read: {e}")]),
+        };
         files.push(FileState {
             scope,
-            exists: text.is_some(),
-            problems: text
-                .as_deref()
-                .map(|t| problems_in(t, scope == Scope::Repository))
-                .unwrap_or_default(),
+            exists,
+            problems,
             path: path.display().to_string(),
         });
     }
@@ -644,6 +645,34 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), ErrorInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_distinguishes_missing_and_unreadable_config_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        let repo = repo_path(dir.path());
+
+        let absent = run(Some(&user), dir.path(), None);
+        assert!(absent.ok);
+        assert_eq!(absent.files.len(), 2);
+        for file in absent.files {
+            assert!(!file.exists, "{file:?}");
+            assert!(file.problems.is_empty(), "{file:?}");
+        }
+
+        for path in [&user, &repo] {
+            std::fs::write(path, b"# invalid UTF-8: \xff\n").unwrap();
+        }
+        let unreadable = run(Some(&user), dir.path(), None);
+        assert!(unreadable.ok);
+        assert!(unreadable.settings.is_empty());
+        assert_eq!(unreadable.files.len(), 2);
+        for file in unreadable.files {
+            assert!(file.exists, "{file:?}");
+            assert_eq!(file.problems.len(), 1, "{file:?}");
+            assert!(file.problems[0].starts_with("could not read:"), "{file:?}");
+        }
+    }
 
     /// The schema an agent reads names every setting that takes a list.
     #[test]
