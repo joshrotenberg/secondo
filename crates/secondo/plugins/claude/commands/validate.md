@@ -24,30 +24,41 @@ Claude when you are Claude Code and Codex when you are Codex.
 | Setup | always | no |
 | Ask, own provider | it is usable for `ask` | yes |
 | Ask, other provider | it is usable for `ask` | yes |
-| Review | a backend is usable for `review` | yes |
+| Review | the backend a call with none would use is usable | yes |
 | Hook line | an ask runs, and `hooks.inbox` is not `false` | no |
-| Automatic review request | you are Claude Code, `reviews.trigger` is `auto` or `both`, and `hooks.stop_review` is not set to `false` or `"note"` | no |
+| Automatic review request | you are Claude Code, and `setup.report` says `stop review gate: on, blocks the stop` | no |
 | Delegate | the user asked for it, as in `/secondo:validate delegate` | yes |
 | Clean state | always | no |
 
+The backend a review with none would use is `selection.configured.review` when
+set, else the first usable one in `selection.lists.review` when that is set,
+else `selection.default.backend`. If a configured one is not usable, the review
+check fails: say so and do not make the call.
+
 Skip every other check, and give the reason: the setting that rules it out, or
-a backend that is missing or signed out. When the user's `backends` list names
-a backend that is not usable, that check fails instead.
+a backend that is missing or signed out. If the environment has
+`SECONDO_DISABLE=1` or `SECONDO_DEPTH` of 1 or more, secondo's hooks do nothing
+here: skip both hook checks.
 
 Tell the user in a few lines which checks will run, which are skipped and why,
 and how many are paid. Then run them without waiting for an answer.
 
 ## Run them
 
-1. **Setup.** Passes when `setup.actions` is empty, `secondo_config` lists no
-   problems, and `secondo --version` matches the installed plugin's version up
-   to its `+`. A backend whose `version_status` is `untested` is a note, not a
-   failure.
-2. **Test repository.** Make one with `mktemp -d` and `git init`, and set a
-   test `user.name` and `user.email` in it only. If `secondo_config` shows
-   that the repository file exists, copy it in. Commit it with a `calc.py`
-   that has an `add(a, b)` function returning `a + b`. Then append this
-   without committing it:
+1. **Setup.** Passes when `secondo_config` lists no problems, no entry of
+   `setup.actions` is about the config, the state directory or your own host's
+   plugin, and `secondo --version` matches that plugin's version up to its `+`.
+   An entry about the other host's plugin, or a backend whose `version_status`
+   is `untested`, is a note, not a failure.
+2. **Test repository.** In one shell command that stops at the first error,
+   first `unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE`, so that git cannot act
+   on another repository. Then make a directory with `mktemp -d`, run
+   `git init` in it, and set a test `user.name` and `user.email`,
+   `commit.gpgsign` to `false` and `core.hooksPath` to `/dev/null` in that
+   repository only. If `secondo_config` shows that the repository file exists,
+   copy it in. Commit it with a `calc.py` that has an `add(a, b)` function
+   returning `a + b` and a line `CODE = <a random six-digit number>`. Then
+   append this without committing it:
 
    ```python
    def mean(xs):
@@ -59,20 +70,20 @@ and how many are paid. Then run them without waiting for an answer.
    `wait_for_slot_seconds: 300`, so that other running jobs do not get a call
    refused.
 3. **Asks.** For each ask that runs, call `secondo_ask` with
-   `wait_seconds: 0` and the question "What does add(2, 3) in calc.py return?
-   Answer with the number only." Use `mode: "fresh"` for your own provider and
+   `wait_seconds: 0` and the question "What is the value of CODE in calc.py?
+   Answer with the number only." Do not put the number in the question. Use `mode: "fresh"` for your own provider and
    `mode: "cross"` for the other. Do not collect them yet.
 4. **Review.** Call `secondo_review` with `target: "working_tree"` and
-   `wait_seconds: 300`, and no `backend` or `mode`. Passes when a finding
-   names the division by zero for an empty list and `job.backend` is the one
-   the config leads to: a configured one, else the first usable one in the
-   list for `review`, else the other provider when it is usable.
+   `wait_seconds: 300` and `max_findings: 10`, and no `backend` or `mode`.
+   Passes when a finding names the division by zero for an empty list and
+   `job.backend` is the one you worked out above.
 5. **Hook line.** Look in your context for a line that starts with
-   `[secondo]` and names an ask from step 3. If there is none, run one
-   harmless shell command and look again, up to three times. Passes when you
-   saw a line before collecting that ask. Quote it.
+   `[secondo]` and names an ask from step 3. If there is none, call
+   `secondo_job_status` until one of the asks has finished, for up to two
+   minutes, then run one harmless shell command and look again. Passes when
+   you saw a line before collecting that ask. Quote it.
 6. **Collect the asks** with `secondo_job_result` and `wait_seconds: 300`.
-   Each passes when the answer is 5 and `job.resolved.mode` is the mode you
+   Each passes when the answer is the value of `CODE` and `job.resolved.mode` is the mode you
    passed.
 7. **Automatic review request.** This sends secondo's hook a session start and
    a turn end for the test repository, with a temporary state directory, so
@@ -81,7 +92,8 @@ and how many are paid. Then run them without waiting for an answer.
    `reviews.auto_min_lines`:
 
    ```bash
-   export SECONDO_STATE_DIR="$(mktemp -d)"
+   SECONDO_STATE_DIR="$(mktemp -d)" && [ -d "$SECONDO_STATE_DIR" ] || exit 1
+   export SECONDO_STATE_DIR
    secondo serve </dev/null >/dev/null 2>&1
    event() { printf '{"hook_event_name":"%s","source":"startup","session_id":"validate","cwd":"%s"}' "$1" "$REPO"; }
    event SessionStart | secondo hook --host claude >/dev/null
@@ -99,6 +111,11 @@ and how many are paid. Then run them without waiting for an answer.
    has no `sub`.
 9. **Clean state.** Passes when `git status --short` in the test repository
    shows only `calc.py` as modified and `git worktree list` shows one entry.
+
+When a call returns a job that is still `running`, collect it with
+`secondo_job_result` before you judge it. If it has not finished after ten
+minutes, report the check as failed with the job's state, and skip the clean
+state check, since the job still has its worktree.
 
 If a call fails, keep its exact error, skip what depends on it and go on.
 

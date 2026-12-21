@@ -215,7 +215,19 @@ fn the_validate_hook_check_gets_a_review_request() {
             "x",
         ],
     ] {
-        let ok = Command::new("git").args(args).current_dir(&repo).status();
+        let ok = Command::new("git")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .current_dir(&repo)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .status();
         assert!(ok.unwrap().success());
     }
     let bin_dir = Path::new(env!("CARGO_BIN_EXE_secondo")).parent().unwrap();
@@ -245,6 +257,20 @@ fn the_validate_hook_check_gets_a_review_request() {
     assert!(out.contains(r#""decision":"block""#), "{out}");
     assert!(out.contains("secondo_review"), "{out}");
     assert_eq!(run("manual"), "");
+    // With no temporary directory it stops before it runs secondo. macOS's
+    // mktemp falls back to another directory, so a stub stands in for it.
+    let stub = dir.path().join("mktemp");
+    std::fs::write(&stub, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let out = Command::new("sh")
+        .args(["-c", block])
+        .env("PATH", format!("{}:{path}", dir.path().display()))
+        .env("REPO", &repo)
+        .env("LINES_NEEDED", "20")
+        .env("SECONDO_STATE_DIR", dir.path().join("user-state"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
     assert!(!dir.path().join("user-state").exists());
 }
 
