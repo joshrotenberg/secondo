@@ -4367,6 +4367,51 @@ async fn delegate_keeps_its_git_handoff_when_the_patch_cannot_be_saved() {
 }
 
 #[tokio::test]
+async fn a_delegate_diff_is_unavailable_until_collection_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let codex = "#version codex-cli 0.177.4\n#write first.txt=first edit\n#write second.txt=second edit\n#hang\n";
+    let mut server = Server::start(dir.path(), &claude_script(), codex, &[]).await;
+    let (running, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "add two notes", "backend": "codex", "include_uncommitted": false, "wait_seconds": 0}),
+        )
+        .await;
+    assert!(!is_error, "{running}");
+    assert_eq!(running["job"]["state"], "running");
+    let id = running["job"]["id"].as_str().unwrap();
+    server
+        .wait_for_file(&format!("state/worktrees/{id}/second.txt"))
+        .await;
+
+    // Model the first complete file diff reaching disk before collection ends.
+    let partial = "diff --git a/first.txt b/first.txt\nnew file mode 100644\n--- /dev/null\n+++ b/first.txt\n@@ -0,0 +1 @@\n+first edit\n";
+    std::fs::write(
+        dir.path().join(format!("state/jobs/{id}/diff.patch")),
+        partial,
+    )
+    .unwrap();
+    let uri = json!({"uri": format!("secondo://jobs/{id}/diff")});
+    let premature = server.raw_request("resources/read", uri.clone()).await;
+    assert_eq!(premature["error"]["code"], -32602, "{premature}");
+
+    // Cancellation collects the work the fake backend already wrote.
+    let (cancelled, is_error, _) = server
+        .call("secondo_job_cancel", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{cancelled}");
+    assert_eq!(cancelled["job"]["state"], "cancelled");
+    let (complete, _) = server.request("resources/read", uri).await;
+    let diff = complete["contents"][0]["text"].as_str().unwrap();
+    assert!(
+        diff.contains("+first edit") && diff.contains("+second edit"),
+        "{diff}"
+    );
+    server.close().await;
+}
+
+#[tokio::test]
 async fn a_truncated_saved_delegate_diff_is_neither_served_nor_offered_for_take() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());

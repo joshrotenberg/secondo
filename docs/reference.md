@@ -346,6 +346,7 @@ contains valid UTF-8. Oversized and non-UTF-8 patches return an error with the
 path to `jobs/<id>/diff.patch` on the machine running secondo. A delegate diff
 or uncapped review or challenge diff must match its recorded byte count when
 known. The error for a mismatch gives the expected and actual sizes.
+A delegate diff is available after the job records its collected result.
 For reviews and challenges of git changes, `coverage.truncated` indicates
 whether `max_diff_bytes` limited the saved patch before the model read it.
 
