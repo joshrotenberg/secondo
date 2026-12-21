@@ -50,6 +50,7 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 | Incomplete saved diffs | `a_truncated_saved_delegate_diff_is_neither_served_nor_offered_for_take`, `untruncated_review_and_challenge_diffs_must_match_the_recorded_size` |
 | Cancellation with a stale delegate handoff | `repeating_a_delegate_cancel_refreshes_its_saved_patch_handoff` |
 | Follow-up context with a stale delegate handoff | `from_job_refreshes_a_pruned_delegate_handoff` |
+| Prepared input coverage on backend failure | `a_backend_error_keeps_prepared_coverage_without_adding_findings` |
 | UTF-8 boundaries and byte budgets for context files | `a_context_file_cut_preserves_utf8_boundaries`, `context_file_limits_include_lossy_decoding` |
 | Context file byte-limit notices in the prompt and result | `context_file_budget_omissions_reach_the_prompt` |
 | Native reviews with unused context arguments | `native_review_skips_resolving_unused_context` |

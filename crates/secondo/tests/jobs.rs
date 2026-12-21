@@ -1289,6 +1289,63 @@ async fn an_unparseable_review_keeps_its_coverage() {
 }
 
 #[tokio::test]
+async fn a_backend_error_keeps_prepared_coverage_without_adding_findings() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    std::fs::write(work.join("extra.txt"), "extra input\n").unwrap();
+    let claude = format!(
+        "#version 2.1.353 (Claude Code)\n{}\n#exit 1\n",
+        json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+            "result": "synthetic backend failure"})
+    );
+    let codex = format!(
+        "#version codex-cli 0.177.4\n{}\n#exit 1\n",
+        json!({"type": "turn.failed", "error": {"message": "synthetic backend failure"}})
+    );
+    let mut server = Server::start(dir.path(), &claude, &codex, &[]).await;
+    for backend in ["claude", "codex"] {
+        for (tool, arguments) in [
+            ("secondo_review", json!({"backend": backend})),
+            (
+                "secondo_challenge",
+                json!({"backend": backend, "subject": {"target": "working_tree"}}),
+            ),
+        ] {
+            let (reply, _) = server
+                .request("tools/call", json!({"name": tool, "arguments": arguments}))
+                .await;
+            let envelope = &reply["structuredContent"];
+            assert_eq!(reply["isError"], true, "{envelope}");
+            assert_eq!(envelope["job"]["state"], "failed", "{envelope}");
+            assert_eq!(envelope["error"]["code"], "backend_failed", "{envelope}");
+            let result = &envelope["result"];
+            assert_eq!(
+                result["coverage"]["files_reviewed"],
+                json!(["extra.txt", "notes.txt"]),
+                "{envelope}"
+            );
+            assert!(
+                result.get("verdict").is_none() && result.get("findings").is_none(),
+                "{result}"
+            );
+            let text = reply["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.contains("The prepared diff includes changes from 2 files."),
+                "{text}"
+            );
+            let (stored, _, _) = server
+                .call(
+                    "secondo_job_result",
+                    json!({"job_id": envelope["job"]["id"]}),
+                )
+                .await;
+            assert_eq!(stored["result"], *result);
+        }
+    }
+    server.close().await;
+}
+
+#[tokio::test]
 async fn config_native_falls_back_to_claude_when_codex_is_missing() {
     let dir = tempfile::tempdir().unwrap();
     work_repo(dir.path());
