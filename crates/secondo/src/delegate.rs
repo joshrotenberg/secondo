@@ -2,6 +2,7 @@
 //! worktree. Its work is committed to a branch and returned as a diff;
 //! nothing is applied to the caller's tree.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -139,6 +140,9 @@ struct Origin {
     chain_root: String,
     base: String,
     includes_uncommitted: bool,
+    /// The job that supplied the changes this continuation started from.
+    #[serde(default)]
+    take_job: Option<String>,
 }
 
 /// Where a continued delegate job starts.
@@ -155,6 +159,7 @@ struct Continuation {
     /// The earlier job's own start, for `take`.
     origin_base: String,
     origin_includes_uncommitted: bool,
+    origin_take_job: Option<String>,
     /// The `worktree_copy` paths the earlier job asked for, copied again.
     worktree_copy: Vec<String>,
 }
@@ -256,22 +261,58 @@ fn continuation(
         .as_bool()
         .or(result["includes_uncommitted"].as_bool())
         .unwrap_or(false);
+    let chain_root = result["chain_root"].as_str().unwrap_or(id).to_string();
+    let worktree_copy = result["worktree_copy"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str().map(str::to_string))
+        .collect();
+    let origin_take_job = earlier_take_job(sup, id.to_string(), &commit, result);
     Ok(Continuation {
         job_id: id.to_string(),
-        chain_root: result["chain_root"].as_str().unwrap_or(id).to_string(),
+        chain_root,
         backend: resume.backend,
         session: resume.session,
         workspace,
         origin_base,
         origin_includes_uncommitted,
+        origin_take_job,
         commit,
-        worktree_copy: result["worktree_copy"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|p| p.as_str().map(str::to_string))
-            .collect(),
+        worktree_copy,
     })
+}
+
+/// Skip verification-only jobs to find the saved handoff for this starting
+/// commit. The earlier result can offer its current instructions after cleanup.
+fn earlier_take_job(
+    sup: &secondo_core::Supervisor,
+    mut job_id: String,
+    commit: &str,
+    mut result: Value,
+) -> Option<String> {
+    let mut seen = HashSet::new();
+    while seen.insert(job_id.clone()) {
+        if result["commit"].as_str() == Some(commit)
+            && result["take"]
+                .as_array()
+                .is_some_and(|commands| !commands.is_empty())
+        {
+            return Some(job_id);
+        }
+        // A job with a collected branch can deliberately have no take
+        // instructions, for example when it undid the entire chain.
+        if result["commit"].is_string() || result["branch"].is_string() {
+            return None;
+        }
+        job_id = result["continued_from"].as_str()?.to_string();
+        let record = sup.record(&job_id).ok()?;
+        if record.info.kind != "delegate" || !record.info.state.is_terminal() {
+            return None;
+        }
+        result = record.envelope?.result?;
+    }
+    None
 }
 
 /// The prompt for a continuation, which runs at `dir`: the chain's first
@@ -703,6 +744,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         chain_root: c.chain_root.clone(),
         base: c.origin_base.clone(),
         includes_uncommitted: c.origin_includes_uncommitted,
+        take_job: c.origin_take_job.clone(),
     });
     let diff_path = dir.join("diff.patch");
     // What collecting needs, so the work can still be collected if this
@@ -1146,11 +1188,11 @@ fn collect(
                 },
                 None => start.clone(),
             };
-            let no_net_changes = origin.is_some()
-                && changes
-                    .head
-                    .as_deref()
-                    .is_some_and(|head| git::same_tree(&start.repo_root, &take_from.base, head));
+            // When the job left no commit, its final tree is the one it
+            // started from. It may still contain earlier changes.
+            let final_head = changes.head.as_deref().unwrap_or(&start.base);
+            let no_net_changes =
+                origin.is_some() && git::same_tree(&start.repo_root, &take_from.base, final_head);
             // A recovered branch may have moved, even to another history:
             // only the tree diff from where the chain started, if there is
             // one, and no `commit`, so TTL pruning never deletes a branch
@@ -1167,11 +1209,20 @@ fn collect(
                 changes.branch.as_ref().map(|b| take_steps(&take_from, b))
             };
             let take_note = if no_net_changes {
-                Some("The delegate chain has no net changes to apply against its starting tree.")
+                Some(
+                    "The delegate chain has no net changes to apply against its starting tree."
+                        .to_string(),
+                )
+            } else if changes.changed_files.is_empty() && take.is_none() {
+                origin.and_then(|o| o.take_job.as_ref()).map(|job| {
+                    format!(
+                        "This continuation made no new changes. Call `secondo_job_result` with `job_id` set to `{job}` for the earlier take instructions."
+                    )
+                })
             } else {
                 take.as_ref()
                     .filter(|_| take_from.includes_uncommitted)
-                    .map(|_| TAKE_NOTE_UNCOMMITTED)
+                    .map(|_| TAKE_NOTE_UNCOMMITTED.to_string())
             };
             let commit = if branch_made {
                 None

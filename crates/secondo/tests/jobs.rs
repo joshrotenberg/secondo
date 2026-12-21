@@ -4520,6 +4520,108 @@ fn resolved(path: &Path) -> std::path::PathBuf {
 }
 
 #[tokio::test]
+async fn verification_only_continuations_point_to_the_latest_take_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=first pass\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (first, is_error, _) = server
+        .call("secondo_delegate", json!({"task": "edit the note"}))
+        .await;
+    assert!(!is_error, "{first}");
+    let first_id = first["job"]["id"].as_str().unwrap();
+
+    let script = dir.path().join("secondo-fake-codex.script");
+    std::fs::write(
+        &script,
+        format!("#version codex-cli 0.177.4\n#write report.txt=second pass\n{CODEX_FIXTURE}"),
+    )
+    .unwrap();
+    let (changed, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "add a report", "continue_from": first_id}),
+        )
+        .await;
+    assert!(!is_error, "{changed}");
+    let changed_id = changed["job"]["id"].as_str().unwrap();
+    let take = changed["result"]["take"][0].as_str().unwrap();
+    assert!(
+        take.contains(first["result"]["base"].as_str().unwrap()),
+        "{take}"
+    );
+
+    std::fs::write(&script, codex_script()).unwrap();
+    let mut previous = changed_id.to_string();
+    let expected = format!(
+        "This continuation made no new changes. Call `secondo_job_result` with `job_id` set to `{changed_id}` for the earlier take instructions."
+    );
+    for task in ["verify the edits", "verify again"] {
+        let (verified, is_error, _) = server
+            .call(
+                "secondo_delegate",
+                json!({"task": task, "continue_from": previous}),
+            )
+            .await;
+        assert!(!is_error, "{verified}");
+        let result = &verified["result"];
+        assert_eq!(result["continued_from"], previous);
+        assert_eq!(result["base"], changed["result"]["commit"]);
+        assert_eq!(result["changed_files"], json!([]));
+        assert!(
+            result["branch"].is_null() && result["diff"].is_null(),
+            "{result}"
+        );
+        assert!(result["take"].is_null(), "{result}");
+        assert_eq!(result["take_note"], expected, "{result}");
+        previous = verified["job"]["id"].as_str().unwrap().to_string();
+    }
+    let (reply, _) = server
+        .request(
+            "tools/call",
+            json!({"name": "secondo_job_result", "arguments": {"job_id": previous}}),
+        )
+        .await;
+    let text = reply["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains(&expected), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(work.join("notes.txt")).unwrap(),
+        "The answer is 42.\n"
+    );
+    assert!(!work.join("report.txt").exists());
+    server.close().await;
+
+    let state = dir.path().join("state");
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute("UPDATE jobs SET finished_at = 1", [])
+        .unwrap();
+    let sup = secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state)).unwrap();
+    let cleanup = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
+    assert_eq!(cleanup.branches_deleted, 2, "{cleanup:?}");
+    let stored = sup
+        .record(&previous)
+        .unwrap()
+        .envelope
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(stored["take_note"], expected);
+    let earlier = sup
+        .record(changed_id)
+        .unwrap()
+        .envelope
+        .unwrap()
+        .result
+        .unwrap();
+    assert!(earlier["branch"].is_null(), "{earlier}");
+    assert!(
+        earlier["take"][0].as_str().unwrap().contains("diff.patch"),
+        "{earlier}"
+    );
+}
+
+#[tokio::test]
 async fn a_net_empty_delegate_chain_has_no_take_command() {
     for (include_uncommitted, original) in [(true, "The answer is 42."), (false, "draft")] {
         let dir = tempfile::tempdir().unwrap();
@@ -4573,6 +4675,16 @@ async fn a_net_empty_delegate_chain_has_no_take_command() {
             std::fs::read_to_string(work.join("notes.txt")).unwrap(),
             "The answer is 42.\n"
         );
+        std::fs::write(dir.path().join("secondo-fake-codex.script"), codex_script()).unwrap();
+        let (checked, is_error, _) = server
+            .call(
+                "secondo_delegate",
+                json!({"task": "verify the original was restored", "continue_from": undo["job"]["id"]}),
+            )
+            .await;
+        assert!(!is_error, "{checked}");
+        assert!(checked["result"]["take"].is_null(), "{checked}");
+        assert_eq!(checked["result"]["take_note"], note, "{checked}");
         server.close().await;
 
         // Expiring the branches must preserve the cumulative no-op.
