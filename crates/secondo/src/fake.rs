@@ -15,7 +15,8 @@
 //!   write its PID to `<file stem>.child`), and `#write <path>=<text>`
 //!   (write `<text>` and a newline to `<path>`, relative to the working
 //!   directory, as a backend editing files would), and `#copy <from>=<to>`
-//!   (copy a file, so a test can see what the run could read).
+//!   (copy a file, so a test can see what the run could read), and
+//!   `#stdout-file <name>` (copy a sibling fixture file to stdout as bytes).
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -88,6 +89,10 @@ pub fn run(script: &Path) -> ExitCode {
         } else if let Some(code) = line.strip_prefix("#exit ") {
             let _ = out.flush();
             return ExitCode::from(code.trim().parse::<u8>().unwrap_or(1));
+        } else if let Some(name) = line.strip_prefix("#stdout-file ") {
+            if let Ok(mut fixture) = std::fs::File::open(script.with_file_name(name)) {
+                let _ = std::io::copy(&mut fixture, &mut out);
+            }
         } else if let Some(spec) = line.strip_prefix("#write ") {
             if let Some((path, body)) = spec.split_once('=') {
                 let _ = std::fs::write(path.trim(), format!("{body}\n"));

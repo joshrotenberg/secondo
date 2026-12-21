@@ -1283,10 +1283,13 @@ impl Supervisor {
         let deadline = tokio::time::Instant::now() + req.timeout;
         let mut stopped = None;
         let mut parser_panicked = false;
+        let mut invalid_stdout_lines = 0;
         if let Some(stdout) = tree.child.stdout.take() {
-            let mut lines = BufReader::new(stdout).lines();
+            let mut stdout = BufReader::new(stdout);
+            let mut line = Vec::new();
             loop {
-                tokio::select! {
+                line.clear();
+                let next = tokio::select! {
                     biased;
                     _ = cancel.notified() => {
                         stopped = Some(StopReason::Cancelled);
@@ -1296,35 +1299,43 @@ impl Supervisor {
                         stopped = Some(StopReason::Timeout);
                         break;
                     }
-                    next = tokio::time::timeout(self.idle_timeout(), lines.next_line()) => {
-                        match next {
-                            Err(_) => {
-                                stopped = Some(StopReason::Idle);
-                                break;
-                            }
-                            Ok(Ok(Some(line))) => {
-                                if let Some(file) = log.as_mut() {
-                                    let _ = file.write_all(line.as_bytes()).await;
-                                    let _ = file.write_all(b"\n").await;
-                                }
-                                let parsed = catch_unwind(AssertUnwindSafe(|| {
-                                    if let Some(message) = parser.line(&line) {
-                                        let _ = progress.send(Some(message));
-                                    }
-                                    if let Ok(mut s) = session.lock()
-                                        && s.is_none()
-                                    {
-                                        *s = parser.session();
-                                    }
-                                }));
-                                if parsed.is_err() {
-                                    parser_panicked = true;
-                                    break;
-                                }
-                            }
-                            Ok(Ok(None)) | Ok(Err(_)) => break,
-                        }
+                    next = tokio::time::timeout(self.idle_timeout(), stdout.read_until(b'\n', &mut line)) => next,
+                };
+                match next {
+                    Err(_) => {
+                        stopped = Some(StopReason::Idle);
+                        break;
                     }
+                    Ok(Ok(0) | Err(_)) => break,
+                    Ok(Ok(_)) => {}
+                }
+                // Keep the old CRLF and trailing newline handling, but save
+                // the bytes even when the line cannot be parsed.
+                let bytes = line
+                    .strip_suffix(b"\r\n")
+                    .or_else(|| line.strip_suffix(b"\n"))
+                    .unwrap_or(&line);
+                if let Some(file) = log.as_mut() {
+                    let _ = file.write_all(bytes).await;
+                    let _ = file.write_all(b"\n").await;
+                }
+                let Ok(line) = std::str::from_utf8(bytes) else {
+                    invalid_stdout_lines += 1;
+                    continue;
+                };
+                let parsed = catch_unwind(AssertUnwindSafe(|| {
+                    if let Some(message) = parser.line(line) {
+                        let _ = progress.send(Some(message));
+                    }
+                    if let Ok(mut s) = session.lock()
+                        && s.is_none()
+                    {
+                        *s = parser.session();
+                    }
+                }));
+                if parsed.is_err() {
+                    parser_panicked = true;
+                    break;
                 }
             }
         }
@@ -1401,6 +1412,16 @@ impl Supervisor {
             }
             failure
         });
+        if invalid_stdout_lines > 0 {
+            let unit = if invalid_stdout_lines == 1 {
+                "line"
+            } else {
+                "lines"
+            };
+            parsed.warnings.push(format!(
+                "skipped {invalid_stdout_lines} {unit} of backend stdout with invalid UTF-8"
+            ));
+        }
         let state = match stopped {
             Some(StopReason::Cancelled) => {
                 // A server shutting down cancels its jobs: say so, so a host

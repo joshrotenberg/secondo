@@ -1016,7 +1016,10 @@ fn record_commands(backend: BackendKind, job_dir: &Path, job_id: &str, envelope:
     let all = match std::fs::File::open(job_dir.join("log.jsonl")) {
         Ok(f) => secondo_backends::commands::commands(
             backend,
-            std::io::BufReader::new(f).lines().map_while(Result::ok),
+            std::io::BufReader::new(f)
+                .split(b'\n')
+                .map_while(Result::ok)
+                .filter_map(|line| String::from_utf8(line).ok()),
         ),
         Err(_) => Vec::new(),
     };

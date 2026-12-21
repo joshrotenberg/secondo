@@ -318,11 +318,16 @@ For clients that read MCP resources, each job's files are available by URI:
 | Resource | Contents |
 |---|---|
 | `secondo://jobs/{id}/result` | The result envelope as JSON: final once the job has finished, its current state while it runs |
-| `secondo://jobs/{id}/log` | The backend's raw output, one JSON event per line; the last 1 MiB |
+| `secondo://jobs/{id}/log` | Backend stdout, with the last 1 MiB rendered as text |
 | `secondo://jobs/{id}/diff` | The saved diff for a review, challenge of git changes, or delegate job, as UTF-8 text up to 1 MiB |
 | `secondo://jobs/{id}/commands` | The shell commands a delegate job's backend ran, as JSON |
 
 Resources are read on demand; secondo does not offer resource subscriptions.
+
+The saved job log retains the original bytes of non-UTF-8 stdout lines. The log
+resource displays replacement characters for those bytes. Secondo skips the
+undecodable lines when parsing backend events, continues reading stdout, and
+reports the number of skipped lines in the result warnings.
 
 The diff resource returns the entire saved patch when it fits in 1 MiB and
 contains valid UTF-8. For other patches, the error gives the path to

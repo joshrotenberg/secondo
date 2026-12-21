@@ -155,7 +155,7 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
             "Job log",
             "log.jsonl",
             "application/x-ndjson",
-            "The backend's raw output for a job, one JSON event per line; the last 1 MiB.",
+            "The last 1 MiB of a job's backend stdout, rendered as text.",
             Serve::Tail,
         ),
         file(
