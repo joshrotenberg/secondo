@@ -540,7 +540,8 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         &workspace,
         input.context_paths.as_deref(),
         input.from_job.as_deref(),
-    )?;
+    )
+    .await?;
 
     let id = sup.new_job_id();
     let dir = sup.job_dir(&id)?;

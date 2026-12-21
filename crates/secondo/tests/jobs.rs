@@ -1566,6 +1566,64 @@ async fn from_job_and_context_paths_reach_the_prompt() {
 }
 
 #[tokio::test]
+async fn from_job_refreshes_a_pruned_delegate_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n#write made.txt=delegated\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (delegate, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "add a file", "backend": "codex", "include_uncommitted": false}),
+        )
+        .await;
+    assert!(!is_error, "{delegate}");
+    let id = delegate["job"]["id"].as_str().unwrap();
+    let state = dir.path().join("state");
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute("UPDATE jobs SET finished_at = 1 WHERE id = ?1", [id])
+        .unwrap();
+    let patch = state.join("jobs").join(id).join("diff.patch");
+    let sup = secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state)).unwrap();
+    assert_eq!(
+        sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO)
+            .branches_deleted,
+        1
+    );
+
+    let input = json!({"question": "summarize the job", "backend": "claude", "from_job": id});
+    let (first, is_error, _) = server.call("secondo_ask", input.clone()).await;
+    assert!(!is_error, "{first}");
+    let prompt = server.file("secondo-fake-claude.stdin").unwrap();
+    assert!(prompt.contains("diff.patch"), "{prompt}");
+
+    std::fs::remove_file(patch).unwrap();
+    let (current, is_error, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{current}");
+    assert!(current["result"]["diff"].is_null(), "{current}");
+    assert!(current["result"]["take"].is_null(), "{current}");
+
+    let (second, is_error, _) = server.call("secondo_ask", input).await;
+    assert!(!is_error, "{second}");
+    let prompt = server.file("secondo-fake-claude.stdin").unwrap();
+    assert!(
+        prompt.contains("Result of an earlier secondo job"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("saved patch is unavailable"), "{prompt}");
+    assert!(!prompt.contains("take the diff instead"), "{prompt}");
+    assert!(!prompt.contains("diff.patch"), "{prompt}");
+    assert!(
+        !prompt.contains(&format!("secondo://jobs/{id}/diff")),
+        "{prompt}"
+    );
+    server.close().await;
+}
+
+#[tokio::test]
 async fn user_config_sets_backend_and_model_defaults() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(

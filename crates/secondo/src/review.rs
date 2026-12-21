@@ -566,7 +566,8 @@ async fn start_review(
         &workspace,
         input.common.context_paths.as_deref(),
         input.common.from_job.as_deref(),
-    )?;
+    )
+    .await?;
     let extra_context = packed.with_context(input.common.context.as_deref());
     let config = app.config(&workspace)?;
     let host = ctx.client_info().map(|i| i.name);
@@ -841,7 +842,8 @@ async fn start_challenge(
         &workspace,
         input.common.context_paths.as_deref(),
         input.common.from_job.as_deref(),
-    )?;
+    )
+    .await?;
     let extra_context = packed.with_context(input.common.context.as_deref());
     let context = extra_context.as_deref();
     let slot = slot(&sup)?;
