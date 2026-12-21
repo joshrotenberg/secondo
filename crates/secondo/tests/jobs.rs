@@ -6586,6 +6586,46 @@ async fn a_dismissed_finding_is_not_raised_again_until_undone() {
 }
 
 #[tokio::test]
+async fn backends_reports_selection_unavailable_with_invalid_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    std::fs::write(dir.path().join("config.toml"), "backends = [\"claude\"]\n").unwrap();
+    let claude_dir = dir.path().join("claude-home").display().to_string();
+    let mut server = Server::start(
+        dir.path(),
+        &claude_script(),
+        &codex_script(),
+        &[("CLAUDE_CONFIG_DIR", &claude_dir)],
+    )
+    .await;
+
+    let (valid, is_error, _) = server.call("secondo_backends", json!({})).await;
+    assert!(!is_error, "{valid}");
+    assert_eq!(
+        valid["selection"]["default"]["backend"], "claude",
+        "{valid}"
+    );
+
+    std::fs::write(work.join(".secondo.toml"), "wait_seconds = [\n").unwrap();
+    let (blocked, is_error, _) = server.call("secondo_backends", json!({})).await;
+    assert!(!is_error, "{blocked}");
+    let backends = blocked["backends"].as_array().unwrap();
+    assert_eq!(backends.len(), 2, "{blocked}");
+    assert!(
+        backends.iter().all(|backend| backend["installed"] == true),
+        "{blocked}"
+    );
+    assert_eq!(blocked["selection"]["strategy"], "unavailable", "{blocked}");
+    assert!(
+        blocked["selection"]["default"]["backend"].is_null(),
+        "{blocked}"
+    );
+    let reason = blocked["selection"]["default"]["reason"].as_str().unwrap();
+    assert!(reason.contains(".secondo.toml"), "{reason}");
+    server.close().await;
+}
+
+#[tokio::test]
 async fn backends_pins_a_project_to_one_provider() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
