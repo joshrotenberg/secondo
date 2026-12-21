@@ -51,6 +51,7 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 | Reporting layered per-tool backend lists | `user_per_tool_backend_lists_are_reported_as_part_of_layering` |
 | Removing an absent config setting | `removing_an_absent_setting_preserves_config_bytes` |
 | Removing a misplaced user-only setting | `removing_a_misplaced_user_only_setting_repairs_repository_config` |
+| Updating user job limits with an invalid default workspace config | `config_edit_refreshes_user_limits_with_an_invalid_default_workspace` |
 | Working-tree snapshots of unstaged case-only renames | `working_tree_snapshots_keep_unstaged_case_only_renames` |
 | Stop review of unstaged case-only renames | `stop_gate_sees_unstaged_case_only_renames` (case-insensitive volumes) |
 | Delegate case-only renames | `delegate_collects_case_only_file_and_directory_renames`, `delegate_collects_a_case_rename_with_a_precomposed_index` (case-insensitive volumes), `delegate_warns_about_case_only_paths_in_saved_and_cumulative_patches` (patch guidance) |
