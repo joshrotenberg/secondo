@@ -98,7 +98,8 @@ that job's branch.
 - Report the verdict and the findings you agree with to the user; do not
   paste the whole result. Follow the report level: the one a secondo hook
   request names, else `reviews.report` (or `reviews.challenge_report`) from
-  `secondo_backends`.
+  `secondo_backends`. In `summary` and `discuss`, report confirmed nonblocking
+  findings alongside an `approve` verdict.
   - `silent`: act on the findings and give the review one short line in your
     reply, with its job ID and how many findings you fixed. Do not describe
     the findings; the user can read them with `secondo_job_result`. The one

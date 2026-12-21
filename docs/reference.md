@@ -204,7 +204,10 @@ findings schema: `verdict`, `summary`, and findings with `severity`
 (`critical`, `high`, `medium`, `low`), `confidence`, `verified`, `file`, lines,
 `body` and `recommendation`, each with an `id` and a `fingerprint` that secondo
 adds. `verified` is false for a problem the reviewer reports but could not
-confirm from the code or its history, so the asking agent checks it.
+confirm from the code or its history, so the asking agent checks it. An
+`approve` verdict can include nonblocking findings. The MCP result retains
+them, and the host includes confirmed findings in `summary` and `discuss`
+reports.
 
 `secondo_dismiss` records findings the agent checked and found wrong for the
 repository, as `known` (already known or accepted) or `not_relevant` (not a
