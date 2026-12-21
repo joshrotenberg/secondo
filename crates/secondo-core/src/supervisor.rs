@@ -1163,21 +1163,30 @@ impl Supervisor {
         }
     }
 
-    /// Refresh take instructions for a retrieved result whose commit Git
-    /// has removed. This only changes the envelope returned to the caller.
+    /// Refresh saved-patch instructions in a retrieved result. This only
+    /// changes the envelope returned to the caller.
     pub async fn with_current_take(&self, mut envelope: Envelope) -> Envelope {
         let (Some(job), Some(result)) = (&envelope.job, &mut envelope.result) else {
             return envelope;
         };
-        if job.kind != "delegate" || !result["branch"].is_string() || !result["take"].is_array() {
+        if job.kind != "delegate" || !result["take"].is_array() {
             return envelope;
+        }
+        let diff = self.jobs_dir.join(&job.id).join("diff.patch");
+        match result.get("branch") {
+            // Cleanup recorded a patch command and cleared the branch.
+            Some(Value::Null) => {
+                use_saved_patch(result, &diff);
+                return envelope;
+            }
+            Some(Value::String(_)) => {}
+            _ => return envelope,
         }
         let Some(commit) = result["commit"].as_str().map(str::to_owned) else {
             return envelope;
         };
         let workspace = PathBuf::from(&job.workspace);
         let git_dir = result["repository"].as_str().map(PathBuf::from);
-        let diff = self.jobs_dir.join(&job.id).join("diff.patch");
         let saved_patch = diff.clone();
         let Ok(Some(has_patch)) = tokio::task::spawn_blocking(move || {
             crate::git::commit_is_missing(&workspace, git_dir.as_deref(), &commit)

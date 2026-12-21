@@ -4314,12 +4314,12 @@ async fn cleanup_removes_leftover_worktrees_and_expired_branches() {
 
 #[cfg(any(unix, windows))]
 #[tokio::test]
-async fn pruned_take_applies_a_quoted_patch_path_from_a_subdirectory() {
+async fn pruned_take_applies_the_relocated_patch_from_a_subdirectory() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
     let subdir = work.join("nested");
     std::fs::create_dir(&subdir).unwrap();
-    let state = dir.path().join("author's ‘draft’ $notes");
+    let state = dir.path().join("old state");
     let env = [("SECONDO_STATE_DIR", state.to_str().unwrap())];
     let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=applied\n{CODEX_FIXTURE}");
     let mut server = Server::start(dir.path(), &claude_script(), &codex, &env).await;
@@ -4349,11 +4349,47 @@ async fn pruned_take_applies_a_quoted_patch_path_from_a_subdirectory() {
         .call("secondo_job_result", json!({"job_id": id}))
         .await;
     assert!(!is_error, "{pruned}");
-    let result = &pruned["result"];
-    assert!(result["branch"].is_null(), "{result}");
+    assert!(pruned["result"]["branch"].is_null(), "{pruned}");
+    let original_take = pruned["result"]["take"].as_array().unwrap();
+    assert_eq!(original_take.len(), 1, "{pruned}");
+    assert!(original_take[0].as_str().unwrap().contains("old state"));
+    server.close().await;
+
+    let moved = dir.path().join("author's ‘draft’ $notes");
+    std::fs::rename(&state, &moved).unwrap();
+    let env = [("SECONDO_STATE_DIR", moved.to_str().unwrap())];
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &env).await;
+    let (relocated, is_error, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{relocated}");
+    assert_eq!(relocated["warnings"], pruned["warnings"]);
+    let result = &relocated["result"];
+    assert_eq!(result["branch"], pruned["result"]["branch"]);
+    assert_eq!(result["commit"], pruned["result"]["commit"]);
     let take = result["take"].as_array().unwrap();
+    assert_ne!(
+        take, original_take,
+        "take still points at the old state directory"
+    );
     let command = take[0].as_str().unwrap();
-    let patch = state.join("jobs").join(id).join("diff.patch");
+    let (resource, _) = server
+        .request(
+            "resources/read",
+            json!({"uri": format!("secondo://jobs/{id}/result")}),
+        )
+        .await;
+    let envelope: Value =
+        serde_json::from_str(resource["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["result"], *result);
+    let patch = moved.join("jobs").join(id).join("diff.patch");
+    let (diff, _) = server
+        .request("resources/read", json!({"uri": result["diff"]}))
+        .await;
+    assert_eq!(
+        diff["contents"][0]["text"],
+        std::fs::read_to_string(&patch).unwrap()
+    );
     git(&work, &["apply", "--check", patch.to_str().unwrap()]);
 
     #[cfg(unix)]
