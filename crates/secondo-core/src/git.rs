@@ -495,6 +495,31 @@ pub fn resolve_commit(root: &Path, rev: &str) -> Option<String> {
     .filter(|s| !s.is_empty())
 }
 
+/// True only when Git explicitly reports that the recorded object is missing.
+pub(crate) fn commit_is_missing(workspace: &Path, git_dir: Option<&Path>, commit: &str) -> bool {
+    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return false;
+    }
+    let mut cmd = git_command(git_dir.unwrap_or(workspace));
+    if git_dir.is_some() {
+        cmd.args(["--git-dir", "."]);
+    }
+    cmd.args(["cat-file", "--batch-check"])
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    run_git_input(
+        cmd,
+        Duration::from_secs(2),
+        Some(format!("{commit}\n").into_bytes()),
+    )
+    .is_ok_and(|output| {
+        output.status.success()
+            && output.stderr.is_empty()
+            && String::from_utf8_lossy(&output.stdout).trim() == format!("{commit} missing")
+    })
+}
+
 /// Whether both revisions resolve to the same tree.
 pub fn same_tree(root: &Path, left: &str, right: &str) -> bool {
     let left = format!("{left}^{{tree}}");

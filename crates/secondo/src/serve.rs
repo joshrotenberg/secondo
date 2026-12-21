@@ -620,7 +620,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
                     Ok(sup) => {
                         let wait = wait_duration(input.wait_seconds);
                         match sup.wait(&input.job_id, wait, progress_reporter(&ctx)).await {
-                            Ok(envelope) => envelope,
+                            Ok(envelope) => sup.with_current_take(envelope).await,
                             Err(e) => Envelope::error(e),
                         }
                     }

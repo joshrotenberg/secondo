@@ -82,7 +82,10 @@ When the job ends, secondo commits what is left in the worktree to the branch
 `git diff --no-relative ... | git -C "$(git rev-parse --show-toplevel)" apply`,
 which applies from the repository root so that a run from a subdirectory does
 not skip files outside it. Both commands use the collected commit even if
-the branch tip advances. Older recovered results without a recorded commit
+the branch tip advances. If Git confirms that the collected commit is gone,
+the retrieved result offers the saved patch when available. For a continuation,
+apply that patch to a tree that already contains the earlier job's changes.
+Older recovered results without a recorded commit
 warn if their commands still follow the branch. The saved patch and the apply
 command use Git's standard `a/` and `b/` prefixes and three lines of context,
 with terminal color disabled. The commands assume a POSIX shell or PowerShell. If a saved patch's path needs
