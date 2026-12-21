@@ -49,7 +49,7 @@ pub struct SetRequest {
     pub value: Value,
     /// The file to change. Default `user`. `max_jobs`, `idle_timeout_seconds`,
     /// `allow_extra_args`, `allow_full_access` and `hooks.stop_review*` can
-    /// only go in the user file.
+    /// only be assigned in the user file.
     #[serde(default)]
     pub file: Scope,
     /// Arguments this field does not have.
@@ -350,7 +350,7 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
         )));
     }
     let repository = req.file == Scope::Repository;
-    if repository && USER_ONLY.contains(&req.key.as_str()) {
+    if repository && !req.value.is_null() && USER_ONLY.contains(&req.key.as_str()) {
         return Err(invalid(format!(
             "{} can only be set in the user config file",
             req.key
@@ -1073,6 +1073,42 @@ mod tests {
             std::fs::read_to_string(&user).unwrap(),
             "wait_seconds = 60\n"
         );
+    }
+
+    #[test]
+    fn removing_a_misplaced_user_only_setting_repairs_repository_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        let repo = repo_path(dir.path());
+        std::fs::write(&user, "max_jobs = 4\n").unwrap();
+        let original = "# Local defaults\nmax_jobs = 2\nwait_seconds = 30\n";
+        std::fs::write(&repo, original).unwrap();
+
+        let assignment = run(
+            Some(&user),
+            dir.path(),
+            Some(&set("max_jobs", 3.into(), Scope::Repository)),
+        );
+        assert!(!assignment.ok);
+        assert_eq!(std::fs::read_to_string(&repo).unwrap(), original);
+
+        let repair = run(
+            Some(&user),
+            dir.path(),
+            Some(&set("max_jobs", Value::Null, Scope::Repository)),
+        );
+        assert!(repair.ok, "{:?}", repair.error);
+        let change = repair.changed.unwrap();
+        assert_eq!(change.before, 2);
+        assert!(change.after.is_null());
+        assert!(repair.files.iter().all(|file| file.problems.is_empty()));
+        assert_eq!(
+            std::fs::read_to_string(&repo).unwrap(),
+            "# Local defaults\nwait_seconds = 30\n"
+        );
+        let config = crate::config::load(Some(&user), Some(dir.path())).unwrap();
+        assert_eq!(config.max_jobs(), Some(4));
+        assert_eq!(config.wait_seconds(crate::config::Verb::Ask), Some(30));
     }
 
     #[test]
