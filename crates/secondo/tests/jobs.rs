@@ -1223,6 +1223,59 @@ async fn an_unparseable_review_keeps_its_coverage() {
 }
 
 #[tokio::test]
+async fn malformed_findings_are_raw_without_a_structured_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let malformed = json!({"verdict": "approve", "summary": "Malformed reply", "findings": null});
+    let claude = format!(
+        "#version 2.1.353 (Claude Code)\n{}\n",
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": "",
+            "structured_output": malformed})
+    );
+    let unknown_verdict =
+        json!({"verdict": "pending", "summary": "Malformed reply", "findings": []});
+    let codex = format!(
+        "#version codex-cli 0.177.4\n{}\n{}\n",
+        json!({"type": "item.completed", "item": {"type": "agent_message",
+            "phase": "final_answer", "text": unknown_verdict.to_string()}}),
+        json!({"type": "turn.completed"})
+    );
+    let mut server = Server::start(dir.path(), &claude, &codex, &[]).await;
+    for (tool, arguments, raw) in [
+        ("secondo_review", json!({"backend": "claude"}), malformed),
+        (
+            "secondo_challenge",
+            json!({"backend": "codex", "subject": {"target": "working_tree"}}),
+            unknown_verdict,
+        ),
+    ] {
+        let (reply, _) = server
+            .request("tools/call", json!({"name": tool, "arguments": arguments}))
+            .await;
+        let envelope = &reply["structuredContent"];
+        assert_eq!(envelope["ok"], true, "{envelope}");
+        assert!(envelope["result"].get("verdict").is_none(), "{envelope}");
+        assert_eq!(
+            envelope["result"]["coverage"]["files_reviewed"],
+            json!(["notes.txt"])
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(envelope["raw"].as_str().unwrap()).unwrap(),
+            raw
+        );
+        assert!(
+            envelope["warnings"]
+                .to_string()
+                .contains("output_unparseable"),
+            "{envelope}"
+        );
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("Verdict:"), "{text}");
+    }
+    server.close().await;
+}
+
+#[tokio::test]
 async fn a_backend_error_keeps_prepared_coverage_without_adding_findings() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());

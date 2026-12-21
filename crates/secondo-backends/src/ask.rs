@@ -755,9 +755,13 @@ impl Shape {
                 check_root,
                 dismissals,
             } => {
-                let value = structured.or_else(|| parse_json_text(&text));
+                let (value, text) = match structured {
+                    Some(value) if is_findings_reply(&value) => (Some(value), text),
+                    Some(value) if text.trim().is_empty() => (None, value.to_string()),
+                    _ => (parse_json_text(&text).filter(is_findings_reply), text),
+                };
                 match value {
-                    Some(value) if value.is_object() => {
+                    Some(value) => {
                         let (mut value, mut warnings) =
                             findings::normalize(value, *max_findings, extra, dismissals);
                         if let Some(root) = check_root {
@@ -1007,6 +1011,15 @@ fn keep_session_if(persist: bool, parser: Box<dyn OutputParser>) -> Box<dyn Outp
     } else {
         Box::new(NoSession(parser))
     }
+}
+
+fn is_findings_reply(value: &Value) -> bool {
+    matches!(
+        value["verdict"].as_str(),
+        Some("approve" | "needs_attention" | "block")
+    ) && value["findings"]
+        .as_array()
+        .is_some_and(|findings| findings.iter().all(Value::is_object))
 }
 
 /// JSON from a final message, allowing a fenced code block around it.
