@@ -866,6 +866,13 @@ pub fn problems_in(text: &str, repository: bool) -> Vec<String> {
     // Value problems name their own key.
     let check = |t: toml::Table, label: &str| -> Vec<String> {
         match toml::Value::Table(t).try_into::<File>() {
+            // A correct key can be newer than this process: the binary was
+            // not upgraded, or a session still runs the old one (#434).
+            Err(e) if e.message().starts_with("unknown field") => vec![format!(
+                "{label}: {} (this is secondo {}; a key from a newer version needs an upgrade and a new session)",
+                e.message(),
+                env!("CARGO_PKG_VERSION")
+            )],
             Err(e) => vec![format!("{label}: {}", e.message())],
             Ok(file) => file.value_problems(),
         }
@@ -1224,6 +1231,27 @@ mod tests {
         );
         assert!(toml::from_str::<File>("[review]\ntrigger = \"often\"\n").is_err());
         assert!(toml::from_str::<File>("[review]\nreport = \"loud\"\n").is_err());
+    }
+
+    #[test]
+    fn an_unknown_key_names_the_running_version() {
+        let version = format!("this is secondo {};", env!("CARGO_PKG_VERSION"));
+        for text in ["later = 1\n", "[review]\nlater = \"auto\"\n"] {
+            let found = problems_in(text, false);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(
+                found[0].contains("unknown field `later`") && found[0].contains(&version),
+                "{found:?}"
+            );
+        }
+        // A known key with a bad value is not a version problem.
+        let found = problems_in("[review]\nreport = \"loud\"\n", false);
+        assert!(!found[0].contains("this is secondo"), "{found:?}");
+        // The error a call gets says it too.
+        let dir = tempfile::tempdir().unwrap();
+        let user = write(dir.path(), "config.toml", "[review]\nlater = 1\n");
+        let error = load(Some(&user), None).unwrap_err();
+        assert!(error.message.contains(&version), "{}", error.message);
     }
 
     fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
