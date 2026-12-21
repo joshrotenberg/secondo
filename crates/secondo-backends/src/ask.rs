@@ -1763,7 +1763,6 @@ impl OutputParser for ClaudeParser {
                 if !self.unparsed.is_empty() && parsed.raw.is_none() {
                     parsed.raw = Some(self.unparsed.join("\n"));
                     parsed.warnings.push("output_unparseable".to_string());
-                    parsed.result = parsed.result.take().or_else(|| self.shape.known());
                 }
                 if exit.stopped.is_none() {
                     let printed = parsed.result.is_some() || parsed.raw.is_some();
@@ -1809,6 +1808,7 @@ impl OutputParser for ClaudeParser {
                 provider_id: id,
             });
         }
+        parsed.result = parsed.result.or_else(|| self.shape.known());
         parsed
     }
 }
@@ -1941,7 +1941,6 @@ impl OutputParser for CodexParser {
         if !self.unparsed.is_empty() && parsed.raw.is_none() {
             parsed.raw = Some(self.unparsed.join("\n"));
             parsed.warnings.push("output_unparseable".to_string());
-            parsed.result = parsed.result.take().or_else(|| shape.known());
         }
         let failure = self.failure.clone();
         if exit.stopped.is_none() {
@@ -1967,6 +1966,7 @@ impl OutputParser for CodexParser {
             "CODEX_API_KEY",
             true,
         );
+        parsed.result = parsed.result.or_else(|| shape.known());
         parsed
     }
 }
