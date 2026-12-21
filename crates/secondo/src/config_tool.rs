@@ -389,6 +389,12 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
         )));
     }
     let value = to_value(&req.value)?;
+    let unchanged = || Change {
+        key: req.key.clone(),
+        path: path.display().to_string(),
+        before: Value::Null,
+        after: Value::Null,
+    };
 
     // Walk to the table that holds the key: standard, dotted or inline.
     // Setting creates missing tables (inline inside an inline table);
@@ -399,12 +405,7 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
     for name in tables {
         if !table.contains_key(name) {
             if value.is_none() {
-                return Ok(Change {
-                    key: req.key.clone(),
-                    path: path.display().to_string(),
-                    before: Value::Null,
-                    after: Value::Null,
-                });
+                return Ok(unchanged());
             }
             let child = if inline {
                 toml_edit::Item::Value(toml_edit::Value::InlineTable(toml_edit::InlineTable::new()))
@@ -449,7 +450,8 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
                 path.display()
             )));
         }
-        (None, _) => {
+        (None, None) => return Ok(unchanged()),
+        (None, Some(_)) => {
             table.remove(last);
             // Drop tables the removal left empty.
             prune_empty(doc.as_table_mut(), tables);
@@ -1071,6 +1073,33 @@ mod tests {
             std::fs::read_to_string(&user).unwrap(),
             "wait_seconds = 60\n"
         );
+    }
+
+    #[test]
+    fn removing_an_absent_setting_preserves_config_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        let repo = repo_path(dir.path());
+        for (scope, file) in [(Scope::Repository, &repo), (Scope::User, &user)] {
+            for contents in [
+                "[ask] # Local ask settings\n",
+                "wait_seconds = 30\n\n[ask] # Local ask settings\n",
+            ] {
+                std::fs::write(file, contents).unwrap();
+                let result = run(
+                    Some(&user),
+                    dir.path(),
+                    Some(&set("ask.wait_seconds", Value::Null, scope)),
+                );
+                assert!(result.ok, "{:?}", result.error);
+                let change = result.changed.unwrap();
+                assert_eq!((change.before, change.after), (Value::Null, Value::Null));
+                assert_eq!(
+                    std::fs::read(file).ok().as_deref(),
+                    Some(contents.as_bytes())
+                );
+            }
+        }
     }
 
     #[test]
