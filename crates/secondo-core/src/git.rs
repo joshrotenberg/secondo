@@ -6,6 +6,8 @@
 //! and the worktree's metadata under `.git/worktrees` is the only thing
 //! added to the repository; it is removed with the worktree.
 
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -13,6 +15,7 @@ use std::time::Duration;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::envelope::{ErrorCode, ErrorInfo};
 
@@ -1467,6 +1470,157 @@ struct LinkCheck {
     unresolved: Vec<String>,
 }
 
+/// Directory entries indexed by their lowercase spelling. Keep the exact
+/// spelling too: a directory can contain more than one match for the key.
+type DirectoryNames = HashMap<Vec<u8>, Vec<OsString>>;
+
+fn folded_name(name: &OsStr, precompose: bool) -> Vec<u8> {
+    match name.to_str() {
+        Some(name) if precompose => name.to_lowercase().nfc().collect::<String>().into_bytes(),
+        Some(name) => name.to_lowercase().into_bytes(),
+        None => name.as_encoded_bytes().to_ascii_lowercase(),
+    }
+}
+
+/// Find the worktree spelling of an indexed path. Only use a different
+/// name when the indexed spelling is absent from the directory listing
+/// but still resolves on disk. Do not walk through links.
+fn worktree_spelling(
+    worktree: &Path,
+    path: &Path,
+    precompose: bool,
+    directories: &mut HashMap<PathBuf, DirectoryNames>,
+) -> Option<PathBuf> {
+    let mut actual = PathBuf::new();
+    for component in path.components() {
+        let name = component.as_os_str();
+        let directory = worktree.join(&actual);
+        let names = directories.entry(actual.clone()).or_insert_with(|| {
+            let mut names = DirectoryNames::new();
+            if std::fs::symlink_metadata(&directory).is_ok_and(|meta| meta.is_dir())
+                && let Ok(entries) = std::fs::read_dir(&directory)
+            {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    names
+                        .entry(folded_name(&name, precompose))
+                        .or_default()
+                        .push(name);
+                }
+            }
+            names
+        });
+        let candidates = names.get(&folded_name(name, precompose))?;
+        if candidates.iter().any(|candidate| candidate == name) {
+            actual.push(name);
+        } else if let [candidate] = candidates.as_slice()
+            && std::fs::symlink_metadata(directory.join(name)).is_ok()
+        {
+            actual.push(candidate);
+        } else {
+            return None;
+        }
+    }
+    Some(actual)
+}
+
+/// On a case-insensitive checkout, git add can keep the old spelling even
+/// though it stages the contents from the new one. Move that index entry to
+/// the spelling on disk, keeping Git's staged mode and object ID.
+fn stage_case_renames(worktree: &Path, precompose: bool, run: &RawGit<'_>) -> Result<(), String> {
+    let index = run(&["ls-files", "--stage", "-z"], None)?;
+    let indexed: HashMap<_, _> = index
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| {
+            let tab = entry.iter().position(|byte| *byte == b'\t')?;
+            Some((&entry[tab + 1..], &entry[..tab]))
+        })
+        .collect();
+    let mut directories = HashMap::new();
+    let mut renames = HashMap::new();
+    for (&old, &metadata) in &indexed {
+        let mut fields = metadata.split(|byte| *byte == b' ');
+        let (Some(mode), Some(oid), Some(b"0")) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if mode == b"160000" {
+            continue;
+        }
+        let old_path = path_from_bytes(old);
+        let Some(actual) = worktree_spelling(worktree, &old_path, precompose, &mut directories)
+        else {
+            continue;
+        };
+        if actual == old_path {
+            continue;
+        }
+        let new = if precompose && let Some(name) = actual.to_str() {
+            name.nfc().collect::<String>().into_bytes()
+        } else if cfg!(windows) {
+            git_spelling(&actual).into_bytes()
+        } else {
+            path_bytes(&actual)
+        };
+        if new != old {
+            // More than one indexed spelling can alias the same name.
+            // Collect no rename when there is no unique old entry.
+            renames
+                .entry(new)
+                .and_modify(|rename| *rename = None)
+                .or_insert(Some((old, metadata, oid.len())));
+        }
+    }
+
+    // Git can stage both spellings, for example when non-ASCII letters
+    // change case. Keep the new index entry and remove its stale alias
+    // unless both names were already tracked in HEAD.
+    let additions = if renames
+        .keys()
+        .any(|new| indexed.contains_key(new.as_slice()))
+    {
+        run(
+            &[
+                "diff",
+                "--cached",
+                "--name-only",
+                "--no-renames",
+                "--diff-filter=A",
+                "-z",
+            ],
+            None,
+        )?
+    } else {
+        Vec::new()
+    };
+    let added: HashSet<_> = additions.split(|byte| *byte == 0).collect();
+    let mut update = Vec::new();
+    for (new, rename) in renames {
+        let Some((old, metadata, oid_len)) = rename else {
+            continue;
+        };
+        let target_exists = indexed.contains_key(new.as_slice());
+        if target_exists && !(added.contains(old) || added.contains(new.as_slice())) {
+            continue;
+        }
+        update.extend_from_slice(b"0 ");
+        update.resize(update.len() + oid_len, b'0');
+        update.push(b'\t');
+        update.extend_from_slice(old);
+        update.push(0);
+        if !target_exists {
+            update.extend_from_slice(metadata);
+            update.push(b'\t');
+            update.extend_from_slice(&new);
+            update.push(0);
+        }
+    }
+    if !update.is_empty() {
+        run(&["update-index", "-z", "--index-info"], Some(&update))?;
+    }
+    Ok(())
+}
+
 /// After a delegate run: commit everything left in the worktree, point
 /// `branch` at the result, and write the diff from `start.base` to
 /// `diff_path`. Commits the backend made itself are kept.
@@ -1535,6 +1689,20 @@ pub fn collect_delegate(
             || start.git_dir.join("MERGE_HEAD").exists());
     let squash = own_commits_touch_links || copies;
     run_wt(&["add", "-A"], &[]).map_err(|e| fail("git add failed", e))?;
+    let run_raw = |args: &[&str], input: Option<&[u8]>| -> Result<Vec<u8>, String> {
+        let envs = in_wt(&[]);
+        let envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        git_raw(wt, args, &envs, input)
+    };
+    let ignore_case =
+        run_wt(&["config", "--bool", "core.ignoreCase"], &[]).is_ok_and(|v| v.trim() == "true");
+    if ignore_case {
+        let precompose = cfg!(target_os = "macos")
+            && run_wt(&["config", "--bool", "core.precomposeUnicode"], &[])
+                .is_ok_and(|v| v.trim() == "true");
+        stage_case_renames(wt, precompose, &run_raw)
+            .map_err(|e| fail("could not collect case-only renames", e))?;
+    }
     // Copies from worktree_copy never go in the commit, even if the run
     // changed .gitignore. Nothing under them was tracked at the base.
     let mut left_out_under_copies = Vec::new();
@@ -1588,8 +1756,6 @@ pub fn collect_delegate(
             let envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
             git_raw(wt, args, &envs, input)
         };
-        let ignore_case =
-            run_wt(&["config", "--bool", "core.ignoreCase"], &[]).is_ok_and(|v| v.trim() == "true");
         let lower: Vec<String> = paths.iter().map(|p| p.to_lowercase()).collect();
         // The filesystem can fold names, perhaps also Unicode forms that
         // lowercasing cannot compare (a decomposed `café` staged as
@@ -1761,11 +1927,6 @@ pub fn collect_delegate(
     // taking the result cannot create them: a new one is unstaged, a
     // changed tracked entry goes back to its base version. Fails closed: an
     // error, or a link still staged afterwards, stops the collection.
-    let run_raw = |args: &[&str], input: Option<&[u8]>| -> Result<Vec<u8>, String> {
-        let envs = in_wt(&[]);
-        let envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        git_raw(wt, args, &envs, input)
-    };
     let check = || {
         unsafe_symlinks(&run_raw, &start.base, root)
             .map_err(|e| fail("could not check the symlinks", e))
@@ -3410,6 +3571,110 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn delegate_collects_a_case_rename_with_a_precomposed_index() {
+        let repo = repo();
+        let root = repo.path();
+        let (_state, job, wt) = scratch();
+        let from = "cafe\u{301}.txt";
+        let to = "CAFE\u{301}.txt";
+        std::fs::write(root.join(from), "same\n").unwrap();
+        if !root.join(to).exists() {
+            return;
+        }
+        run(root, &["config", "core.ignoreCase", "true"]);
+        run(root, &["config", "core.precomposeUnicode", "true"]);
+        run(root, &["add", "-A"]);
+        run(root, &["commit", "-qm", "store the precomposed name"]);
+        let start = prepare_delegate(root, None, false, &job, &wt).unwrap();
+        std::fs::rename(wt.join(from), wt.join("temporary-name")).unwrap();
+        std::fs::rename(wt.join("temporary-name"), wt.join(to)).unwrap();
+        let branch = "secondo/j-unicode-case";
+        let changes = collect_delegate(&start, branch, "rename", &job.join("diff.patch")).unwrap();
+        assert_eq!(changes.changed_files, ["CAFÉ.txt", "café.txt"]);
+        assert_eq!(
+            git(root, &["ls-tree", "-rz", "--name-only", branch], &[]).unwrap(),
+            "CAFÉ.txt\0a.txt\0",
+        );
+        remove_worktree(root, &wt);
+    }
+
+    #[test]
+    fn delegate_collects_case_only_file_and_directory_renames() {
+        let repo = repo();
+        let root = repo.path();
+        let (_state, job, wt) = scratch();
+
+        // Exercise the aliasing behavior only where both names address the
+        // same entry. On a case-sensitive volume it is an ordinary rename.
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(job.join("case-probe"), "").unwrap();
+        if !job.join("CASE-PROBE").is_file() {
+            return;
+        }
+
+        std::fs::write(
+            root.join(".gitignore"),
+            "src/private.txt\nSRC/PRIVATE.txt\n",
+        )
+        .unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("sample.txt"), "same\n").unwrap();
+        std::fs::write(root.join("src/private.txt"), "tracked despite ignore\n").unwrap();
+        std::fs::write(root.join("src/keep.txt"), "keep\n").unwrap();
+        run(root, &["config", "core.ignoreCase", "true"]);
+        run(root, &["add", ".gitignore", "sample.txt", "src/keep.txt"]);
+        run(root, &["add", "-f", "src/private.txt"]);
+        run(root, &["commit", "-qm", "record original spellings"]);
+        std::fs::write(root.join("a.txt"), "caller's local edit\n").unwrap();
+        run(root, &["add", "a.txt"]);
+        let caller_index = std::fs::read(root.join(".git/index")).unwrap();
+
+        let start = prepare_delegate(root, None, false, &job, &wt).unwrap();
+        for (from, to) in [
+            ("sample.txt", "SAMPLE.txt"),
+            ("src", "SRC"),
+            ("SRC/private.txt", "SRC/PRIVATE.txt"),
+        ] {
+            std::fs::rename(wt.join(from), wt.join("temporary-name")).unwrap();
+            std::fs::rename(wt.join("temporary-name"), wt.join(to)).unwrap();
+        }
+        std::fs::write(wt.join("SRC/keep.txt"), "also changed\n").unwrap();
+        let branch = "secondo/j-case";
+        let changes = collect_delegate(&start, branch, "rename", &job.join("diff.patch")).unwrap();
+        assert_eq!(changes.branch.as_deref(), Some(branch));
+        assert_eq!(
+            changes.changed_files,
+            [
+                "SAMPLE.txt",
+                "SRC/PRIVATE.txt",
+                "SRC/keep.txt",
+                "sample.txt",
+                "src/keep.txt",
+                "src/private.txt"
+            ],
+        );
+        assert_eq!(
+            git_line(root, &["ls-tree", "-r", "--name-only", branch], &[]).unwrap(),
+            ".gitignore\nSAMPLE.txt\nSRC/PRIVATE.txt\nSRC/keep.txt\na.txt",
+        );
+        assert_eq!(
+            git_line(root, &["show", "secondo/j-case:SRC/keep.txt"], &[]).unwrap(),
+            "also changed",
+        );
+        assert_eq!(
+            std::fs::read(root.join(".git/index")).unwrap(),
+            caller_index
+        );
+        let names: Vec<_> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(names.contains(&"sample.txt".into()) && names.contains(&"src".into()));
+        remove_worktree(root, &wt);
     }
 
     #[cfg(unix)]
