@@ -566,11 +566,11 @@ fn numstat_lines(numstat: &str) -> u64 {
         .sum()
 }
 
-/// Lines added and removed in the uncommitted changes, untracked files
-/// counted in full. `None` when git fails.
+/// Lines added and removed across the uncommitted working tree, untracked
+/// files counted in full. `None` when git fails.
 fn changed_lines(cwd: &std::path::Path) -> Option<u64> {
-    let git = |args: &[&str]| {
-        let mut cmd = secondo_core::git::git_command(cwd);
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let mut cmd = secondo_core::git::git_command(dir);
         cmd.args(args)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
@@ -579,20 +579,23 @@ fn changed_lines(cwd: &std::path::Path) -> Option<u64> {
             .filter(|o| o.status.success())
             .map(|o| o.stdout)
     };
+    let top = git(cwd, &["rev-parse", "--show-toplevel"])?;
+    let top = secondo_core::git::path_from_git_line(&top);
     // Against HEAD, staged and not; a repository with no commit yet has
     // only staged and untracked files.
-    let numstat =
-        git(&["diff", "--numstat", "HEAD"]).or_else(|| git(&["diff", "--numstat", "--cached"]))?;
+    let numstat = git(&top, &["diff", "--numstat", "HEAD"])
+        .or_else(|| git(&top, &["diff", "--numstat", "--cached"]))?;
     let mut total = numstat_lines(&String::from_utf8_lossy(&numstat));
-    let top = git(&["rev-parse", "--show-toplevel"])?;
-    let top = secondo_core::git::path_from_git_line(&top);
-    if let Some(untracked) = git(&[
-        "ls-files",
-        "--others",
-        "--exclude-standard",
-        "--full-name",
-        "-z",
-    ]) {
+    if let Some(untracked) = git(
+        &top,
+        &[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--full-name",
+            "-z",
+        ],
+    ) {
         for path in untracked.split(|b| *b == 0).filter(|p| !p.is_empty()) {
             let path = top.join(String::from_utf8_lossy(path).as_ref());
             // A large file counts as large without reading it all.

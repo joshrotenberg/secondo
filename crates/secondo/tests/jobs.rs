@@ -2644,6 +2644,59 @@ async fn stop_gate_sees_edits_in_new_directories_and_from_subdirectories() {
     server.close().await;
 }
 
+#[tokio::test]
+async fn stop_gate_counts_root_untracked_files_from_subdirectories() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    git(&work, &["restore", "--", "notes.txt"]);
+    let nested = work.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[review]\nauto_min_lines = 3\n[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\ninbox = false\n",
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let event = |name: &str, session: &str, cwd: &Path| {
+        json!({"session_id": session, "cwd": cwd, "hook_event_name": name,
+            "source": "startup", "stop_hook_active": false})
+    };
+    let stop = |session: &str, cwd: &Path| {
+        let (out, ok) = hook(dir.path(), "claude", &event("Stop", session, cwd), &[]);
+        assert!(ok, "{out}");
+        out
+    };
+    let sessions = [
+        ("nested-session", nested.as_path()),
+        ("root-session", work.as_path()),
+    ];
+    for (session, cwd) in sessions {
+        assert!(
+            hook(
+                dir.path(),
+                "claude",
+                &event("SessionStart", session, cwd),
+                &[]
+            )
+            .1
+        );
+    }
+
+    std::fs::write(work.join("new.txt"), "one\ntwo\n").unwrap();
+    for (session, cwd) in sessions {
+        assert!(stop(session, cwd).is_empty());
+    }
+    std::fs::write(nested.join("new.txt"), "three\n").unwrap();
+    for (session, cwd) in sessions {
+        let out = stop(session, cwd);
+        assert!(
+            out.contains("block") && out.contains("3 changed lines"),
+            "{session}: {out:?}"
+        );
+    }
+    server.close().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn stop_gate_preserves_a_trailing_space_in_the_repository_path() {
