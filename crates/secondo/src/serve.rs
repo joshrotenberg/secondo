@@ -962,7 +962,8 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
         &workspace,
         input.context_paths.as_deref(),
         input.from_job.as_deref(),
-    )?;
+    )
+    .await?;
 
     let job = ask_job(AskRequest {
         git_reads: None,

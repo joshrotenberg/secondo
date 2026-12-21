@@ -44,7 +44,7 @@ impl Packed {
 }
 
 /// Build the extra context for a call.
-pub(crate) fn pack(
+pub(crate) async fn pack(
     sup: &Supervisor,
     workspace: &Path,
     context_paths: Option<&[String]>,
@@ -52,7 +52,7 @@ pub(crate) fn pack(
 ) -> Result<Packed, ErrorInfo> {
     let mut packed = Packed::default();
     if let Some(id) = from_job {
-        packed.text.push_str(&from_job_text(sup, id)?);
+        packed.text.push_str(&from_job_text(sup, id).await?);
     }
     if let Some(paths) = context_paths.filter(|p| !p.is_empty()) {
         let (text, warnings) = pack_paths(workspace, paths)?;
@@ -66,7 +66,7 @@ pub(crate) fn pack(
 }
 
 /// An earlier job's result, rendered as it is shown to the host.
-fn from_job_text(sup: &Supervisor, id: &str) -> Result<String, ErrorInfo> {
+async fn from_job_text(sup: &Supervisor, id: &str) -> Result<String, ErrorInfo> {
     let record = sup.record(id)?;
     let Some(envelope) = record.envelope else {
         return Err(ErrorInfo::new(
@@ -78,6 +78,7 @@ fn from_job_text(sup: &Supervisor, id: &str) -> Result<String, ErrorInfo> {
             serde_json::json!({"job_id": id}),
         )));
     };
+    let envelope = sup.with_current_take(envelope).await;
     let mut body = render_markdown(&envelope, Some(sup));
     if body.len() > MAX_FROM_JOB_BYTES {
         body.truncate(floor_char_boundary(&body, MAX_FROM_JOB_BYTES));
