@@ -1163,6 +1163,42 @@ impl Supervisor {
         }
     }
 
+    /// Refresh take instructions for a retrieved result whose commit Git
+    /// has removed. This only changes the envelope returned to the caller.
+    pub async fn with_current_take(&self, mut envelope: Envelope) -> Envelope {
+        let (Some(job), Some(result)) = (&envelope.job, &mut envelope.result) else {
+            return envelope;
+        };
+        if job.kind != "delegate" || !result["branch"].is_string() || !result["take"].is_array() {
+            return envelope;
+        }
+        let Some(commit) = result["commit"].as_str().map(str::to_owned) else {
+            return envelope;
+        };
+        let workspace = PathBuf::from(&job.workspace);
+        let git_dir = result["repository"].as_str().map(PathBuf::from);
+        let diff = self.jobs_dir.join(&job.id).join("diff.patch");
+        let saved_patch = diff.clone();
+        let Ok(Some(has_patch)) = tokio::task::spawn_blocking(move || {
+            crate::git::commit_is_missing(&workspace, git_dir.as_deref(), &commit)
+                .then(|| saved_patch.is_file())
+        })
+        .await
+        else {
+            return envelope;
+        };
+        let warning = if has_patch {
+            use_saved_patch(result, &diff);
+            "The collected commit is missing from the repository. Take uses the saved patch."
+        } else {
+            result["take"] = Value::Null;
+            result["take_note"] = Value::Null;
+            "The collected commit is missing from the repository and the saved patch is unavailable."
+        };
+        envelope.warnings.push(warning.to_string());
+        envelope
+    }
+
     /// Recent jobs, newest first.
     pub fn list(&self, running_only: bool, limit: usize) -> Result<Vec<JobInfo>, ErrorInfo> {
         self.db
@@ -1695,6 +1731,32 @@ fn saved_patch_take(diff: &Path) -> (Vec<String>, Option<&'static str>) {
     }
 }
 
+fn use_saved_patch(result: &mut Value, diff: &Path) {
+    let (take, shell_note) = saved_patch_take(diff);
+    // The saved diff starts from this job's own base. A continuation
+    // patch expects the earlier job's result to be present.
+    let mut take_note = if let Some(earlier) = result["continued_from"].as_str() {
+        format!(
+            "The diff starts from the result of job {earlier}, so apply it to a tree that \
+             already has that job's changes."
+        )
+    } else if result["includes_uncommitted"].as_bool() == Some(true) {
+        "The diff starts from a snapshot of your uncommitted changes, so apply it to a \
+         tree that still has them."
+            .to_string()
+    } else {
+        String::new()
+    };
+    if let Some(shell_note) = shell_note {
+        if !take_note.is_empty() {
+            take_note.push(' ');
+        }
+        take_note.push_str(shell_note);
+    }
+    result["take_note"] = serde_json::json!((!take_note.is_empty()).then_some(take_note));
+    result["take"] = serde_json::json!(take);
+}
+
 /// A delegate result whose branch cleanup deleted, or that was gone
 /// already: `branch` is null and `take` applies the whole patch from the
 /// job's directory (the diff resource refuses one over 1 MiB).
@@ -1705,29 +1767,7 @@ fn pruned_envelope(record: &JobRecord, diff: &Path, deleted: bool) -> Option<Env
     // An explicit null take can describe a chain with no net changes.
     let offer_patch = !result.get("take").is_some_and(serde_json::Value::is_null);
     if offer_patch {
-        let (take, shell_note) = saved_patch_take(diff);
-        // The saved diff starts from this job's own base. A continuation
-        // patch expects the earlier job's result to be present.
-        let mut take_note = if let Some(earlier) = result["continued_from"].as_str() {
-            format!(
-                "The diff starts from the result of job {earlier}, so apply it to a tree that \
-                 already has that job's changes."
-            )
-        } else if result["includes_uncommitted"].as_bool() == Some(true) {
-            "The diff starts from a snapshot of your uncommitted changes, so apply it to a \
-             tree that still has them."
-                .to_string()
-        } else {
-            String::new()
-        };
-        if let Some(shell_note) = shell_note {
-            if !take_note.is_empty() {
-                take_note.push(' ');
-            }
-            take_note.push_str(shell_note);
-        }
-        result["take_note"] = serde_json::json!((!take_note.is_empty()).then_some(take_note));
-        result["take"] = serde_json::json!(take);
+        use_saved_patch(result, diff);
     }
     result["branch"] = serde_json::Value::Null;
     let reason = if deleted {

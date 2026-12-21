@@ -109,6 +109,7 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
                     let envelope = record
                         .envelope
                         .unwrap_or_else(|| Envelope::running(record.info));
+                    let envelope = sup.with_current_take(envelope).await;
                     let text = serde_json::to_string_pretty(&envelope)
                         .map_err(|e| tower_mcp::Error::internal(e.to_string()))?;
                     Ok(ReadResourceResult::text_with_mime(

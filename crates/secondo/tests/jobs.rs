@@ -3400,6 +3400,134 @@ async fn delegate_take_keeps_the_collected_commit_when_the_branch_moves() {
 }
 
 #[tokio::test]
+async fn delegate_result_offers_the_saved_patch_after_the_collected_commit_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    git(&work, &["restore", "--", "notes.txt"]);
+    let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=first pass\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (first, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "first", "include_uncommitted": false}),
+        )
+        .await;
+    assert!(!is_error, "{first}");
+    let first_id = first["job"]["id"].as_str().unwrap();
+    let base = first["result"]["commit"].as_str().unwrap();
+    let codex =
+        format!("#version codex-cli 0.177.4\n#write notes.txt=second pass\n{CODEX_FIXTURE}");
+    std::fs::write(dir.path().join("secondo-fake-codex.script"), &codex).unwrap();
+    let (second, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "second", "continue_from": first_id}),
+        )
+        .await;
+    assert!(!is_error, "{second}");
+    let id = second["job"]["id"].as_str().unwrap();
+    let branch = second["result"]["branch"].as_str().unwrap();
+    let commit = second["result"]["commit"].as_str().unwrap();
+    assert_eq!(second["result"]["base"], base);
+    let (intact, _, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert_eq!(intact["result"]["take"], second["result"]["take"]);
+    server.close().await;
+
+    git(&work, &["branch", "-f", branch, base]);
+    git(&work, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&work, &["gc", "-q", "--prune=now"]);
+    assert_eq!(git(&work, &["rev-parse", branch]).trim(), base);
+    assert!(
+        !std::process::Command::new("git")
+            .args(["cat-file", "-e", commit])
+            .current_dir(&work)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (retrieved, is_error, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{retrieved}");
+    let result = &retrieved["result"];
+    assert_eq!(result["branch"], branch);
+    assert_eq!(result["commit"], commit);
+    assert_eq!(result["take"].as_array().unwrap().len(), 1, "{result}");
+    assert!(result["take"][0].as_str().unwrap().contains("diff.patch"));
+    assert!(result["take_note"].as_str().unwrap().contains(first_id));
+    assert!(
+        retrieved["warnings"]
+            .to_string()
+            .contains("collected commit is missing"),
+        "{retrieved}"
+    );
+
+    let (resource, _) = server
+        .request(
+            "resources/read",
+            json!({"uri": format!("secondo://jobs/{id}/result")}),
+        )
+        .await;
+    let envelope: Value =
+        serde_json::from_str(resource["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["result"], retrieved["result"]);
+    assert_eq!(envelope["warnings"], retrieved["warnings"]);
+
+    let patch = dir
+        .path()
+        .join("state")
+        .join("jobs")
+        .join(id)
+        .join("diff.patch");
+    let apply_in = dir.path().join("apply");
+    git(
+        &work,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            apply_in.to_str().unwrap(),
+            base,
+        ],
+    );
+    git(&apply_in, &["apply", patch.to_str().unwrap()]);
+    assert_eq!(
+        std::fs::read_to_string(apply_in.join("notes.txt"))
+            .unwrap()
+            .trim(),
+        "second pass"
+    );
+    assert_eq!(git(&work, &["status", "--porcelain"]), "");
+    std::fs::remove_file(patch).unwrap();
+    let (no_patch, is_error, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{no_patch}");
+    assert!(no_patch["result"]["take"].is_null(), "{no_patch}");
+    assert!(
+        no_patch["warnings"]
+            .to_string()
+            .contains("saved patch is unavailable"),
+        "{no_patch}"
+    );
+
+    // A repository that cannot be opened provides no evidence of object expiry.
+    std::fs::rename(work.join(".git"), work.join("saved-git")).unwrap();
+    let (unavailable, is_error, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{unavailable}");
+    assert_eq!(unavailable["result"]["take"], intact["result"]["take"]);
+    assert_eq!(unavailable["warnings"], intact["warnings"]);
+    server.close().await;
+}
+
+#[tokio::test]
 async fn delegate_take_applies_binary_files() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
