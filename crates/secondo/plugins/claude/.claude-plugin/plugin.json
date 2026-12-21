@@ -1,6 +1,6 @@
 {
   "name": "secondo",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Second opinions from Codex or Claude Code: review, challenge, ask and delegate, with background jobs",
   "author": {
     "name": "Josh Rotenberg"
