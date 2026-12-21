@@ -179,10 +179,20 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
                         })?,
                         Serve::Whole => std::fs::read_to_string(&path).map_err(io_error)?,
                         Serve::Diff => {
-                            let expected_size = record
-                                .envelope
-                                .and_then(|envelope| envelope.result)
-                                .and_then(|result| match record.info.kind.as_str() {
+                            let result = record.envelope.and_then(|envelope| envelope.result);
+                            if record.info.kind == "delegate"
+                                && result.as_ref().is_some_and(|result| {
+                                    result["branch"].is_string()
+                                        && result["diff"].is_null()
+                                        && result["diff_bytes"].as_u64() == Some(0)
+                                })
+                            {
+                                return Err(tower_mcp::Error::invalid_params(format!(
+                                    "the delegate patch for job {id} could not be saved"
+                                )));
+                            }
+                            let expected_size =
+                                result.and_then(|result| match record.info.kind.as_str() {
                                     "delegate" => result["diff_bytes"].as_u64(),
                                     "review" | "challenge"
                                         if result["coverage"]["truncated"].as_bool()

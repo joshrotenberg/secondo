@@ -4298,6 +4298,75 @@ async fn an_oversized_diff_is_an_error_not_a_partial_patch() {
 }
 
 #[tokio::test]
+async fn delegate_keeps_its_git_handoff_when_the_patch_cannot_be_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!(
+        "#version codex-cli 0.177.4\n#write saved-note.txt=synthetic edit\n#sleep 2000\n{CODEX_FIXTURE}"
+    );
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (started, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "add a note", "backend": "codex", "include_uncommitted": false, "wait_seconds": 0}),
+        )
+        .await;
+    assert!(!is_error, "{started}");
+    let id = started["job"]["id"].as_str().unwrap();
+    let patch = dir
+        .path()
+        .join("state")
+        .join("jobs")
+        .join(id)
+        .join("diff.patch");
+    std::fs::create_dir(&patch).unwrap();
+
+    let (finished, is_error, _) = server
+        .call(
+            "secondo_job_result",
+            json!({"job_id": id, "wait_seconds": 10}),
+        )
+        .await;
+    assert!(!is_error, "{finished}");
+    let branch = format!("secondo/{id}");
+    let commit = git(&work, &["rev-parse", "--verify", &branch]);
+    let commit = commit.trim();
+    assert_eq!(
+        git(&work, &["show", &format!("{commit}:saved-note.txt")]).trim(),
+        "synthetic edit"
+    );
+    let result = &finished["result"];
+    assert_eq!(result["branch"], branch, "{finished}");
+    assert_eq!(result["commit"], commit);
+    assert_eq!(result["changed_files"], json!(["saved-note.txt"]));
+    let base = result["base"].as_str().unwrap();
+    assert_eq!(
+        result["take"][0],
+        format!("git cherry-pick {base}..{commit}")
+    );
+    assert_eq!(result["diff"], Value::Null);
+    assert_eq!(result["diff_bytes"], 0);
+    assert!(
+        finished["warnings"]
+            .to_string()
+            .contains("could not save the delegate patch"),
+        "{finished}"
+    );
+
+    // An empty file left by a failed write is not a complete saved patch.
+    std::fs::remove_dir(&patch).unwrap();
+    std::fs::write(&patch, "").unwrap();
+    let response = server
+        .raw_request(
+            "resources/read",
+            json!({"uri": format!("secondo://jobs/{id}/diff")}),
+        )
+        .await;
+    assert_eq!(response["error"]["code"], -32602, "{response}");
+    server.close().await;
+}
+
+#[tokio::test]
 async fn a_truncated_saved_delegate_diff_is_neither_served_nor_offered_for_take() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());

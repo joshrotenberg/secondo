@@ -89,6 +89,8 @@ apply that patch to a tree that already contains the earlier job's changes.
 Secondo checks a saved patch against its recorded byte count before serving
 it or offering it as a take command. The result reports an unavailable or
 incomplete saved patch when the handoff file is missing or has a size mismatch.
+If saving the patch fails during collection, the result warns and still
+provides the branch, commit, and Git take commands.
 Older recovered results without a recorded commit
 warn if their commands still follow the branch. The saved patch and the apply
 command use Git's standard `a/` and `b/` prefixes and three lines of context,
