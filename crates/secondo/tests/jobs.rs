@@ -3958,6 +3958,96 @@ async fn cleanup_removes_leftover_worktrees_and_expired_branches() {
     server.close().await;
 }
 
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn pruned_take_applies_a_quoted_patch_path_from_a_subdirectory() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let subdir = work.join("nested");
+    std::fs::create_dir(&subdir).unwrap();
+    let state = dir.path().join("author's ‘draft’ $notes");
+    let env = [("SECONDO_STATE_DIR", state.to_str().unwrap())];
+    let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=applied\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &env).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "edit the note", "backend": "codex"}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert!(envelope["result"]["branch"].is_string(), "{envelope}");
+    let id = envelope["job"]["id"].as_str().unwrap();
+    server.close().await;
+
+    let db = rusqlite::Connection::open(state.join("state.db")).unwrap();
+    db.execute("UPDATE jobs SET finished_at = 1 WHERE id = ?1", [id])
+        .unwrap();
+    drop(db);
+    let sup =
+        secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state.clone())).unwrap();
+    let report = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
+    assert_eq!(report.branches_deleted, 1, "{report:?}");
+    drop(sup);
+
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &env).await;
+    let (pruned, is_error, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{pruned}");
+    let result = &pruned["result"];
+    assert!(result["branch"].is_null(), "{result}");
+    let take = result["take"].as_array().unwrap();
+    let command = take[0].as_str().unwrap();
+    let patch = state.join("jobs").join(id).join("diff.patch");
+    git(&work, &["apply", "--check", patch.to_str().unwrap()]);
+
+    #[cfg(unix)]
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", command])
+        .current_dir(&subdir)
+        .output()
+        .unwrap();
+    #[cfg(windows)]
+    let output = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "& ([scriptblock]::Create($env:SECONDO_TEST_PRUNED_APPLY)); exit $LASTEXITCODE",
+        ])
+        .env("SECONDO_TEST_PRUNED_APPLY", command)
+        .current_dir(&subdir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{command}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("notes.txt")).unwrap(),
+        "applied\n"
+    );
+    assert_eq!(take.len(), 2, "{result}");
+    let note = result["take_note"].as_str().unwrap();
+    assert!(
+        note.contains("snapshot of your uncommitted changes"),
+        "{note}"
+    );
+    #[cfg(unix)]
+    assert!(
+        note.contains("first command in a POSIX shell and the second in PowerShell"),
+        "{note}"
+    );
+    #[cfg(windows)]
+    assert!(
+        note.contains("first command in PowerShell and the second in a POSIX shell"),
+        "{note}"
+    );
+    server.close().await;
+}
+
 #[tokio::test]
 async fn cleanup_prunes_a_branch_after_its_linked_worktree_is_removed() {
     let dir = tempfile::tempdir().unwrap();

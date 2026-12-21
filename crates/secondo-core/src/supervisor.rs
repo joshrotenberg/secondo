@@ -1662,6 +1662,39 @@ fn repository(record: &JobRecord) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(&record.info.workspace))
 }
 
+/// Render the saved patch as a literal argument in both supported shells.
+/// When their spellings differ, put the command for this platform first.
+fn saved_patch_take(diff: &Path) -> (Vec<String>, Option<&'static str>) {
+    let path = diff.to_string_lossy();
+    let posix = format!("'{}'", path.replace('\'', "'\"'\"'"));
+    let mut powershell = String::from("'");
+    for ch in path.chars() {
+        // PowerShell also recognizes these smart quotes as delimiters.
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+            powershell.push(ch);
+        }
+        powershell.push(ch);
+    }
+    powershell.push('\'');
+
+    // From a subdirectory, plain git apply skips paths outside it.
+    let apply =
+        |argument| format!("git -C \"$(git rev-parse --show-toplevel)\" apply -- {argument}");
+    if posix == powershell {
+        (vec![apply(posix)], None)
+    } else if cfg!(windows) {
+        (
+            vec![apply(powershell), apply(posix)],
+            Some("Use the first command in PowerShell and the second in a POSIX shell."),
+        )
+    } else {
+        (
+            vec![apply(posix), apply(powershell)],
+            Some("Use the first command in a POSIX shell and the second in PowerShell."),
+        )
+    }
+}
+
 /// A delegate result whose branch cleanup deleted, or that was gone
 /// already: `branch` is null and `take` applies the whole patch from the
 /// job's directory (the diff resource refuses one over 1 MiB).
@@ -1672,28 +1705,28 @@ fn pruned_envelope(record: &JobRecord, diff: &Path, deleted: bool) -> Option<Env
     // An explicit null take can describe a chain with no net changes.
     let offer_patch = !result.get("take").is_some_and(serde_json::Value::is_null);
     if offer_patch {
-        // From the repository root: from a subdirectory, plain `git apply`
-        // skips every path outside it and exits 0.
-        let take = vec![format!(
-            "git -C \"$(git rev-parse --show-toplevel)\" apply '{}'",
-            diff.display()
-        )];
-        // `take` holds only commands; the note goes beside it, rewritten with
-        // `take`: the saved diff starts from this job's own base, which for a
-        // continuation is the earlier job's result, not the chain's start.
-        result["take_note"] = if let Some(earlier) = result["continued_from"].as_str() {
-            serde_json::json!(format!(
+        let (take, shell_note) = saved_patch_take(diff);
+        // The saved diff starts from this job's own base. A continuation
+        // patch expects the earlier job's result to be present.
+        let mut take_note = if let Some(earlier) = result["continued_from"].as_str() {
+            format!(
                 "The diff starts from the result of job {earlier}, so apply it to a tree that \
                  already has that job's changes."
-            ))
-        } else if result["includes_uncommitted"].as_bool() == Some(true) {
-            serde_json::json!(
-                "The diff starts from a snapshot of your uncommitted changes, so apply it to a \
-                 tree that still has them."
             )
+        } else if result["includes_uncommitted"].as_bool() == Some(true) {
+            "The diff starts from a snapshot of your uncommitted changes, so apply it to a \
+             tree that still has them."
+                .to_string()
         } else {
-            serde_json::Value::Null
+            String::new()
         };
+        if let Some(shell_note) = shell_note {
+            if !take_note.is_empty() {
+                take_note.push(' ');
+            }
+            take_note.push_str(shell_note);
+        }
+        result["take_note"] = serde_json::json!((!take_note.is_empty()).then_some(take_note));
         result["take"] = serde_json::json!(take);
     }
     result["branch"] = serde_json::Value::Null;
