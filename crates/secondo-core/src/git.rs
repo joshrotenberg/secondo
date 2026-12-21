@@ -530,6 +530,8 @@ pub(crate) fn commit_is_missing(workspace: &Path, git_dir: Option<&Path>, commit
     if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return false;
     }
+    // A checkout can still resolve objects after its Git directory moves.
+    let git_dir = git_dir.filter(|path| path.is_dir());
     let mut cmd = git_command(git_dir.unwrap_or(workspace));
     if git_dir.is_some() {
         cmd.args(["--git-dir", "."]);

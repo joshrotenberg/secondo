@@ -4287,6 +4287,25 @@ async fn delegate_result_offers_the_saved_patch_after_the_collected_commit_expir
         "second pass"
     );
     assert_eq!(git(&work, &["status", "--porcelain"]), "");
+
+    // Moving the Git directory leaves the same checkout available.
+    git(
+        &work,
+        &["worktree", "remove", "--force", apply_in.to_str().unwrap()],
+    );
+    let moved_git = dir.path().join("relocated git directory");
+    git(
+        &work,
+        &["init", "--separate-git-dir", moved_git.to_str().unwrap()],
+    );
+    assert!(!Path::new(result["repository"].as_str().unwrap()).is_dir());
+    let (relocated, is_error, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{relocated}");
+    assert_eq!(relocated["result"], retrieved["result"], "{relocated}");
+    assert_eq!(relocated["warnings"], retrieved["warnings"]);
+
     std::fs::remove_file(patch).unwrap();
     let (no_patch, is_error, _) = server
         .call("secondo_job_result", json!({"job_id": id}))
