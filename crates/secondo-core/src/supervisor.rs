@@ -954,13 +954,19 @@ impl Supervisor {
                 .run(job, req, job_dir.clone(), cancel, progress_tx, session)
                 .await;
             if let Some(f) = after_run {
+                // Keep the completed backend's job info if the collector fails.
+                let job = envelope.job.clone();
                 envelope = tokio::task::spawn_blocking(move || {
                     f(&mut envelope);
                     envelope
                 })
                 .await
-                .unwrap_or_else(|e| {
-                    Envelope::error(ErrorInfo::new(
+                .unwrap_or_else(|e| Envelope {
+                    job: job.map(|mut job| {
+                        job.state = JobState::Failed;
+                        job
+                    }),
+                    ..Envelope::error(ErrorInfo::new(
                         ErrorCode::Internal,
                         format!("collecting the result failed: {e}"),
                     ))
@@ -974,7 +980,7 @@ impl Supervisor {
                 serde_json::to_vec_pretty(&envelope).unwrap_or_default(),
             );
             let _ = sup.db.finish(&envelope, now_ms());
-            sup.lock_running().remove(&envelope_id(&envelope));
+            sup.lock_running().remove(&id);
             let _ = done_tx.send(Some(envelope));
         });
         Ok(info)
@@ -1405,14 +1411,6 @@ impl Supervisor {
     }
 }
 
-fn envelope_id(envelope: &Envelope) -> String {
-    envelope
-        .job
-        .as_ref()
-        .map(|j| j.id.clone())
-        .unwrap_or_default()
-}
-
 fn finished(info: &JobInfo, started: Instant, state: JobState, parsed: Parsed) -> Envelope {
     let mut job = info.clone();
     job.state = state;
@@ -1780,6 +1778,98 @@ mod state_dir_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_panicked_collector_releases_the_job_slot() {
+        struct FixtureParser;
+
+        impl OutputParser for FixtureParser {
+            fn line(&mut self, _: &str) -> Option<String> {
+                None
+            }
+
+            fn session(&self) -> Option<SessionInfo> {
+                None
+            }
+
+            fn finish(self: Box<Self>, exit: &Exit) -> Parsed {
+                assert_eq!(exit.code, Some(0), "{exit:?}");
+                Parsed {
+                    model: Some("fixture-model".to_string()),
+                    ..Parsed::default()
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = SupervisorConfig::new(dir.path().join("state"));
+        config.max_jobs = 1;
+        let sup = Supervisor::open(config).unwrap();
+        let request = || JobRequest {
+            id: None,
+            kind: "delegate".to_string(),
+            backend: "fixture".to_string(),
+            workspace: dir.path().to_path_buf(),
+            resolved: Resolved::default(),
+            spec: ProcessSpec {
+                // Run one harmless test as the backend process on every platform.
+                program: std::env::current_exe().unwrap(),
+                args: vec![
+                    "--exact".to_string(),
+                    "supervisor::state_dir_tests::the_default_idle_limit_is_ten_minutes"
+                        .to_string(),
+                ],
+                env: Vec::new(),
+                cwd: dir.path().to_path_buf(),
+                stdin: None,
+            },
+            timeout: Duration::from_secs(15),
+            parser: Box::new(FixtureParser),
+            on_finish: None,
+            host_session: None,
+            after_run: None,
+        };
+
+        let mut first = request();
+        first.after_run = Some(Box::new(|_| panic!("fixture collector panic")));
+        let first = sup.start(first).unwrap();
+        let failure = sup
+            .wait(&first.id, Duration::from_secs(15), |_| {})
+            .await
+            .unwrap();
+        assert!(!failure.ok, "{failure:?}");
+        let job = failure
+            .job
+            .as_ref()
+            .expect("collector failure must identify the job");
+        assert_eq!(job.id, first.id);
+        assert_eq!(job.state, JobState::Failed);
+        assert_eq!(job.resolved.model.as_deref(), Some("fixture-model"));
+        let error = failure.error.as_ref().unwrap();
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(
+            error.message.contains("fixture collector panic"),
+            "{error:?}"
+        );
+        let record = sup.record(&first.id).unwrap();
+        assert_eq!(record.info.state, JobState::Failed);
+        assert_eq!(record.envelope.as_ref(), Some(&failure));
+        assert!(!sup.lock_running().contains_key(&first.id));
+        assert_eq!(
+            sup.wait(&first.id, Duration::ZERO, |_| {}).await.unwrap(),
+            failure
+        );
+
+        let next = sup
+            .start(request())
+            .expect("the failed collector must free its slot");
+        assert!(
+            sup.wait(&next.id, Duration::from_secs(15), |_| {})
+                .await
+                .unwrap()
+                .ok
+        );
     }
 
     /// The default idle limit outlasts a Codex review that reasons for
