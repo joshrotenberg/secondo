@@ -105,7 +105,9 @@ So the user knows secondo is in the loop even when `report = "silent"`.
 findings. Each request a hook makes is worded for the level, and
 `secondo_backends` reports it under `reviews`. The skill follows it:
 
-- `silent`: act on the findings and say nothing about the review;
+- `silent`: act on the findings and give the review one short line. It does
+  not ask for no mention at all: some models take that as being asked to
+  hide the review, and decline it (#425);
 - `summary` (the default): a sentence or two on what was found and what the
   agent does about it;
 - `discuss`: show the findings and ask before acting.
