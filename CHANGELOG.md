@@ -2,6 +2,121 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.0] - 2026-12-21
+
+### Bug Fixes
+
+- **review:** Count a commit or pull request behind an env prefix or wrapper ([#416](https://github.com/joshrotenberg/secondo/pull/416))
+- **review:** Read commands after a heredoc's terminator ([#417](https://github.com/joshrotenberg/secondo/pull/417))
+- **review:** Map a native review's single comment to a finding ([#370](https://github.com/joshrotenberg/secondo/pull/370))
+- **core:** Retry state database setup while another process holds it ([#372](https://github.com/joshrotenberg/secondo/pull/372))
+- **mcp:** Return terminal results when a job wait expires
+- **mcp:** Stop polling closed job progress channels
+- **mcp:** Finalize jobs when result collection panics
+- **delegate:** Preserve case-only renames during collection
+- **review:** Serve a Claude reviewer's file reads from the snapshot only ([#369](https://github.com/joshrotenberg/secondo/pull/369))
+- **review:** Match a dismissed finding the reviewer rewords, by its repeat tag ([#373](https://github.com/joshrotenberg/secondo/pull/373))
+- **challenge:** Serve a Claude challenge's file reads through secondo and load no repository settings ([#376](https://github.com/joshrotenberg/secondo/pull/376))
+- **dismiss:** Tell hosts a dismissal is repository-wide and not for off-topic findings ([#377](https://github.com/joshrotenberg/secondo/pull/377))
+- **codex:** Confine Codex reviews and challenges to the repository with a permission profile ([#381](https://github.com/joshrotenberg/secondo/pull/381))
+- **config:** A pinned refusal of continue_from no longer tells the caller to leave out backend ([#383](https://github.com/joshrotenberg/secondo/pull/383))
+- **config:** Name backends among the settings that take a list ([#386](https://github.com/joshrotenberg/secondo/pull/386))
+- **config:** A removal that empties the repository file deletes it ([#387](https://github.com/joshrotenberg/secondo/pull/387))
+- **config:** The default's reason names the backends list that decided it ([#396](https://github.com/joshrotenberg/secondo/pull/396))
+- **mcp:** A mode conflict names the argument that brought the backend in ([#398](https://github.com/joshrotenberg/secondo/pull/398))
+- **review:** Count quiet git commits in the commit trigger ([#403](https://github.com/joshrotenberg/secondo/pull/403))
+- **review:** Read a secondo envelope sent as a JSON string in tool_response ([#405](https://github.com/joshrotenberg/secondo/pull/405))
+- **review:** Word each hook request for its report level ([#406](https://github.com/joshrotenberg/secondo/pull/406))
+- **review:** Show a completion line only for a job secondo recorded ([#411](https://github.com/joshrotenberg/secondo/pull/411))
+- **review:** Word report = silent as a config setting the agent can follow ([#415](https://github.com/joshrotenberg/secondo/pull/415))
+- **review:** A Bash call that commits and then fails still asks for a commit review ([#423](https://github.com/joshrotenberg/secondo/pull/423))
+- **config:** A repository backends list narrows the user's and cannot add to it ([#424](https://github.com/joshrotenberg/secondo/pull/424))
+- **review:** Report = "silent" asks for one short line, not for no mention ([#428](https://github.com/joshrotenberg/secondo/pull/428))
+- **cli:** The status line finds reviews when cwd goes through a symlink ([#429](https://github.com/joshrotenberg/secondo/pull/429))
+- **mcp:** Cancel leaves no command running when a backend is slow to stop ([#432](https://github.com/joshrotenberg/secondo/pull/432))
+- **review:** The silent request asks not to describe the findings ([#433](https://github.com/joshrotenberg/secondo/pull/433))
+- **config:** An unknown key's error names the running version ([#435](https://github.com/joshrotenberg/secondo/pull/435))
+- **mcp:** The slot wait error uses the singular for one job ([#437](https://github.com/joshrotenberg/secondo/pull/437))
+- **review:** A run that ends without its closing event is failed, not completed ([#441](https://github.com/joshrotenberg/secondo/pull/441))
+- **mcp:** Refuse oversized diff resources ([#447](https://github.com/joshrotenberg/secondo/pull/447))
+- **delegate:** Generate portable Git patches
+- **mcp:** Reject non-UTF-8 text patches
+- **delegate:** Omit take commands when a chain has no net changes
+- **delegate:** Show durable handoff details in text results
+- **mcp:** Finalize jobs when the output parser panics
+- **mcp:** Keep reading backend stdout after invalid UTF-8
+- **review:** Preserve case-only renames in working-tree snapshots
+- **delegate:** Quote apostrophes in pruned patch paths
+- **delegate:** Point no-op continuations to earlier take guidance
+- **delegate:** Pin take commands to the collected commit
+- **mcp:** Report job logs with no complete retained line
+- **delegate:** Offer the saved patch when the collected commit expires
+- **delegate:** Resolve pruned take paths from current state
+- **delegate:** Preserve trailing spaces in repository paths
+- **review:** Preserve trailing spaces in stop hook repository paths
+- **review:** Count repository-wide changes for the stop hook
+- **review:** Count unterminated lines for the stop review threshold
+- **delegate:** Explain case-only patch failures
+- **review:** Detect case-only renames in the stop hook
+- **review:** Count binary files consistently for stop review
+- **delegate:** Render literal working-directory links
+- **review:** Skip large untracked binaries at the stop-review threshold
+- **delegate:** Distinguish continuation diffs from cumulative take commands
+- **delegate:** Clear pruned take commands when the saved patch is missing
+- **delegate:** Keep expired result branches when the saved patch is missing
+- **mcp:** Reject incomplete saved job diffs
+- **mcp:** Refresh delegate handoffs in cancellation responses
+- **mcp:** Refresh delegate handoffs in from_job context
+- **mcp:** Enforce context file byte limits after decoding
+- **mcp:** Disclose context file omissions in backend prompts
+- **review:** Skip unused context validation for native Codex reviews
+- **config:** Report unreadable configuration files
+- **config:** Report layered per-tool backend lists accurately
+- **config:** Preserve files when removing an absent setting
+- **config:** Allow removing misplaced user-only settings
+- **config:** Apply user job limits with an invalid default workspace config
+- **mcp:** Report backend selection as blocked by invalid config
+- **mcp:** Explain the default backend for an unknown client provider
+- **mcp:** Give valid mode recovery instructions for unknown clients
+- **delegate:** Describe expired continuation commits accurately
+- **delegate:** Point stale continuation retries to the latest job
+- **delegate:** Retain result branch metadata when saving the patch fails
+- **mcp:** Withhold delegate diffs while collection writes the patch
+- **delegate:** Preserve collected edits in retries without a saved session
+- **delegate:** Offer the saved patch when a recovered head expires
+- **delegate:** Offer the saved patch when a recovered base expires
+- **delegate:** Refresh the saved patch fallback after the Git directory moves
+- **delegate:** Point expired continuation retries to the saved patch
+- **review:** Retain prepared input coverage after backend errors
+- **review:** Keep malformed findings replies as raw output
+
+### Documentation
+
+- Add logo to README ([#407](https://github.com/joshrotenberg/secondo/pull/407))
+
+### Features
+
+- **review:** Remember dismissed findings ([#362](https://github.com/joshrotenberg/secondo/pull/362))
+- **config:** Pin backends and skip a signed-out default ([#380](https://github.com/joshrotenberg/secondo/pull/380))
+- **config:** Backends order as preference, per-call mode, skipped backends ([#391](https://github.com/joshrotenberg/secondo/pull/391))
+- **review:** Review trigger, visible lines, status line and report levels ([#393](https://github.com/joshrotenberg/secondo/pull/393))
+
+### Miscellaneous Tasks
+
+- **review:** Keep nonblocking findings visible on approval
+
+### Performance
+
+- **review:** Skip stop fingerprints below the line threshold
+- **review:** Bound memory while fingerprinting the working tree
+
+### Testing
+
+- **delegate:** Retry cleanup while another test's fork holds the claim lock ([#414](https://github.com/joshrotenberg/secondo/pull/414))
+- **review:** Rename fake backends into place instead of rewriting them ([#427](https://github.com/joshrotenberg/secondo/pull/427))
+
+
+
 ## [0.3.0] - 2026-12-20
 
 ### Bug Fixes
