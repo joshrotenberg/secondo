@@ -133,6 +133,8 @@ impl Tree {
     }
 
     /// Stop the whole tree: a polite signal, a grace period, then a kill.
+    /// A backend killed after the grace period has not stopped the commands
+    /// it runs in their own process groups, so those are killed too (#430).
     pub(crate) async fn kill(&mut self, grace: Duration) {
         #[cfg(unix)]
         {
@@ -141,7 +143,18 @@ impl Tree {
                 .await
                 .is_err()
             {
+                // Read before the kill: after it, they have another parent.
+                let groups = match self.pid {
+                    Some(pid) => descendant_groups(pid).await,
+                    None => Vec::new(),
+                };
                 let _ = self.child.start_kill();
+                for group in groups {
+                    let _ = nix::sys::signal::killpg(
+                        nix::unistd::Pid::from_raw(group),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                }
             }
             self.signal_group(nix::sys::signal::Signal::SIGKILL);
             let _ = self.child.wait().await;
@@ -180,5 +193,156 @@ impl Tree {
         {
             let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), signal);
         }
+    }
+}
+
+/// The process groups, other than its own, of everything `pid` started.
+/// Empty when the process table cannot be read in time.
+#[cfg(unix)]
+async fn descendant_groups(pid: u32) -> Vec<i32> {
+    let Ok(pid) = i32::try_from(pid) else {
+        return Vec::new();
+    };
+    match tokio::time::timeout(Duration::from_secs(2), process_table()).await {
+        Ok(table) => groups_below(pid, nix::unistd::getpgrp().as_raw(), &table),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The groups of `pid`'s descendants in a table of PID, parent PID and
+/// process group. `pid` leads its own group, which is left out, as is
+/// `own`, this server's.
+#[cfg(unix)]
+fn groups_below(pid: i32, own: i32, table: &[(i32, i32, i32)]) -> Vec<i32> {
+    let mut tree = vec![pid];
+    let mut groups = Vec::new();
+    let mut next = 0;
+    while let Some(&parent) = tree.get(next) {
+        next += 1;
+        for &(child, _, group) in table.iter().filter(|(_, p, _)| *p == parent) {
+            if tree.contains(&child) {
+                continue;
+            }
+            tree.push(child);
+            if group > 1 && group != pid && group != own && !groups.contains(&group) {
+                groups.push(group);
+            }
+        }
+    }
+    groups
+}
+
+/// Every process's PID, parent PID and process group.
+#[cfg(target_os = "linux")]
+async fn process_table() -> Vec<(i32, i32, i32)> {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            // A command name need not be UTF-8.
+            let stat = std::fs::read(entry.path().join("stat")).ok()?;
+            let stat = String::from_utf8_lossy(&stat);
+            // Fields 4 and 5, counted after the command name, which may
+            // hold spaces.
+            let mut rest = stat[stat.rfind(')')? + 1..].split_whitespace().skip(1);
+            Some((pid, rest.next()?.parse().ok()?, rest.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
+/// Every process's PID, parent PID and process group, from one `ps` run,
+/// which is killed if the caller stops waiting.
+#[cfg(all(unix, not(target_os = "linux")))]
+async fn process_table() -> Vec<(i32, i32, i32)> {
+    let Ok(out) = tokio::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,pgid="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace().map(str::parse);
+            Some((
+                fields.next()?.ok()?,
+                fields.next()?.ok()?,
+                fields.next()?.ok()?,
+            ))
+        })
+        .collect()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// Run `script` with `/bin/bash` in `dir` and wait for it to write the
+    /// PID of a command it started, in its own process group, to `pid`.
+    async fn start(dir: &std::path::Path, script: &str) -> (Tree, i32) {
+        let tree = Tree::spawn(&ProcessSpec {
+            program: "/bin/bash".into(),
+            args: vec!["-c".into(), script.into()],
+            env: Vec::new(),
+            cwd: dir.into(),
+            stdin: None,
+        })
+        .unwrap();
+        for _ in 0..1000 {
+            if let Ok(text) = std::fs::read_to_string(dir.join("pid"))
+                && text.ends_with('\n')
+            {
+                return (tree, text.trim().parse().unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the command did not start");
+    }
+
+    async fn gone(pid: i32) -> bool {
+        for _ in 0..200 {
+            if !crate::running(pid.try_into().unwrap()) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    /// A backend that ignores SIGTERM never stops its command, which is in
+    /// a process group of its own (#430).
+    #[tokio::test]
+    async fn a_backend_killed_after_the_grace_period_leaves_no_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = "trap '' TERM; set -m; sleep 300 & echo $! > pid; while :; do sleep 0.1; done";
+        let (mut tree, command) = start(dir.path(), script).await;
+        let group = nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(command))).unwrap();
+        assert_eq!(group.as_raw(), command, "the command leads its own group");
+        tree.kill(Duration::from_millis(200)).await;
+        assert!(gone(command).await, "command {command} was left running");
+    }
+
+    #[test]
+    fn only_groups_of_descendants_are_listed() {
+        // PID, parent, group. 10 is the backend; 20 is another process.
+        let table = [
+            (10, 1, 10),
+            (11, 10, 10),
+            (12, 11, 12),
+            (13, 12, 12),
+            (14, 13, 14),
+            (20, 1, 20),
+            (21, 20, 21),
+            // Moved into the server's group.
+            (15, 10, 5),
+        ];
+        assert_eq!(groups_below(10, 5, &table), vec![12, 14]);
+        assert!(groups_below(99, 5, &table).is_empty());
     }
 }

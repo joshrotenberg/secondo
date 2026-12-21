@@ -498,6 +498,47 @@ async fn closing_stdin_cancels_running_jobs() {
     assert_eq!(result["job"]["state"], "cancelled");
 }
 
+/// Two backends that do not answer SIGTERM get their grace periods at the
+/// same time, not one after the other (#430).
+#[cfg(unix)]
+#[tokio::test]
+async fn server_exit_stops_slow_backends_together() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let slow = format!("#sleep 60000\n{}", codex_script());
+    // Ignoring a signal is inherited through exec.
+    let wrapper = dir.path().join("ignores-term");
+    let fake = dir.path().join(exe_name("secondo-fake-codex"));
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ntrap '' TERM\nexec '{}' \"$@\"\n",
+            fake.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut server = Server::start(
+        dir.path(),
+        &claude_script(),
+        &slow,
+        &[("SECONDO_CODEX_BIN", wrapper.to_str().unwrap())],
+    )
+    .await;
+    let (_, first) = slow_job(&mut server, dir.path()).await;
+    let (_, second) = slow_job(&mut server, dir.path()).await;
+    assert_ne!(first, second);
+    // Past the shell, so the trap is set.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let start = std::time::Instant::now();
+    server.close().await;
+    let took = start.elapsed();
+    assert!(gone(first).await && gone(second).await);
+    // One grace period is 5 s; two in a row are 10 s.
+    assert!(took >= Duration::from_secs(5), "exit took {took:?}");
+    assert!(took < Duration::from_secs(9), "exit took {took:?}");
+}
+
 #[tokio::test]
 async fn concurrency_limit_refuses_extra_jobs() {
     let dir = tempfile::tempdir().unwrap();
