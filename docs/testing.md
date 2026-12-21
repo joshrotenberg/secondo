@@ -61,4 +61,5 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 | Delegate text after worktree or branch cleanup, including working-directory links | `delegate_text_handoff_survives_worktree_removal`, `delegate_text_resolves_working_directory_links` |
 | Delegate continuation result | `delegate_continues_an_earlier_delegate_on_its_branch`, `verification_only_continuations_point_to_the_latest_take_job`, `a_net_empty_delegate_chain_has_no_take_command` |
 | Continuing a delegate after its recorded commit expires | `continuing_a_job_whose_commit_is_gone_says_so`, `continuation_reports_an_expired_commit_after_the_branch_moves` |
+| Retrying a stale delegate continuation | `retrying_a_stale_delegate_points_to_the_latest_job_in_the_chain` |
 | Delegate escaping its worktree | `delegate_commits_to_a_branch_and_leaves_the_caller_alone`, `protected_git_paths_cover_the_whole_common_dir`, `collect_removes_a_planted_submodule_repository`, `delegate_runs_none_of_the_repositorys_hooks`, `delegate_refuses_a_claude_code_too_old_to_require_its_sandbox` |

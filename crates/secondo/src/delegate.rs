@@ -185,14 +185,22 @@ fn continuation(
         ));
     }
     let resume = crate::context::resolve_continue(sup, id, input.backend, "secondo_delegate")?;
-    if let Some(newer) = sup.continued_by(id) {
+    if let Some(mut latest) = sup.continued_by(id) {
+        let mut seen = HashSet::from([id.to_string(), latest.clone()]);
+        while let Some(next) = sup.continued_by(&latest) {
+            if !seen.insert(next.clone()) {
+                return Err(invalid(format!(
+                    "job {id} cannot be continued because its continuation chain contains a cycle"
+                )));
+            }
+            latest = next;
+        }
         return Err(invalid(format!(
-            "job {id} was already continued by {newer}, whose session holds that work; continue \
-             {newer} instead"
+            "job {id} was already continued. Continue {latest}, which holds the latest session in the chain"
         ))
         .next_step(secondo_core::NextStep::tool(
             "secondo_delegate",
-            json!({"continue_from": newer}),
+            json!({"continue_from": latest}),
         )));
     }
     let record = sup.record(id)?;
