@@ -90,7 +90,7 @@ Secondo checks a saved patch against its recorded byte count before serving
 it or offering it as a take command. The result reports an unavailable or
 incomplete saved patch when the handoff file is missing or has a size mismatch.
 When a result was recovered from a branch after the server exited, Secondo
-can also fall back to its saved patch if the recovered commit expires.
+can also fall back to its saved patch if either commit in its Git diff command expires.
 If saving the patch fails during collection, the result warns and still
 provides the branch, commit, and Git take commands.
 Older recovered results without a recorded commit

@@ -2416,6 +2416,100 @@ async fn a_branch_made_before_the_server_died_gets_its_patch_and_result() {
     third.close().await;
 }
 
+#[tokio::test]
+async fn a_recovered_delegate_offers_its_patch_after_the_starting_snapshot_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex =
+        format!("#version codex-cli 0.177.4\n#write made.txt=recovered edit\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (mut envelope, is_error, _) = server
+        .call("secondo_delegate", json!({"task": "add a file"}))
+        .await;
+    assert!(!is_error, "{envelope}");
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    let branch = envelope["result"]["branch"].as_str().unwrap().to_string();
+    let base = envelope["result"]["base"].as_str().unwrap().to_string();
+    assert_eq!(envelope["result"]["includes_uncommitted"], true);
+
+    // Recreate the same result tree on a different parent, as if the
+    // branch moved before collection and recovery recorded that tip.
+    let other = dir.path().join("other");
+    git(
+        &work,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            other.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    std::fs::copy(work.join("notes.txt"), other.join("notes.txt")).unwrap();
+    std::fs::write(other.join("made.txt"), "recovered edit\n").unwrap();
+    git(&other, &["add", "-A"]);
+    git(&other, &["commit", "-qm", "replacement result"]);
+    let head = git(&other, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&work, &["branch", "-f", &branch, &head]);
+    git(&work, &["worktree", "remove", other.to_str().unwrap()]);
+
+    let take = envelope["result"]["take"][0]
+        .as_str()
+        .unwrap()
+        .replace(envelope["result"]["commit"].as_str().unwrap(), &head);
+    envelope["result"]["commit"] = Value::Null;
+    envelope["result"]["take"] = json!([take]);
+    let state = dir.path().join("state");
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET envelope = ?1 WHERE id = ?2",
+            [envelope.to_string(), id.clone()],
+        )
+        .unwrap();
+
+    git(
+        &work,
+        &[
+            "reflog",
+            "expire",
+            "--expire=now",
+            "--expire-unreachable=now",
+            "--all",
+        ],
+    );
+    git(&work, &["gc", "-q", "--prune=now"]);
+    assert_eq!(git(&work, &["rev-parse", &branch]).trim(), head);
+    assert!(
+        !std::process::Command::new("git")
+            .args(["cat-file", "-e", &base])
+            .current_dir(&work)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let (result, _, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert_eq!(result["result"]["take_uses_saved_patch"], true, "{result}");
+    assert_eq!(result["result"]["branch"], branch, "{result}");
+    assert!(
+        result["warnings"].to_string().contains("starting commit"),
+        "{result}"
+    );
+    assert!(
+        result["result"]["take_note"]
+            .as_str()
+            .unwrap()
+            .contains("uncommitted changes")
+    );
+    let patch = state.join("jobs").join(&id).join("diff.patch");
+    git(&work, &["apply", "--check", patch.to_str().unwrap()]);
+    server.close().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn continuing_again_collects_an_orphaned_continuation_first() {
