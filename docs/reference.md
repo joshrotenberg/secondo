@@ -323,6 +323,8 @@ For clients that read MCP resources, each job's files are available by URI:
 | `secondo://jobs/{id}/commands` | The shell commands a delegate job's backend ran, as JSON |
 
 Resources are read on demand; secondo does not offer resource subscriptions.
+Repeated `secondo_job_cancel` calls for a finished delegate return the same
+current handoff details as `secondo_job_result`.
 
 The saved job log retains the original bytes of non-UTF-8 stdout lines. The log
 resource displays replacement characters for those bytes. Secondo skips the

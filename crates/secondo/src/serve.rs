@@ -633,7 +633,9 @@ pub fn router(app: Arc<App>) -> McpRouter {
 
     let job_cancel = ToolBuilder::new("secondo_job_cancel")
         .title("Cancel job")
-        .description("Free. Cancels a running job and kills its process tree.")
+        .description(
+            "Free. Cancels a running job and kills its process tree. Returns the job's current result.",
+        )
         .destructive()
         .idempotent()
         .output_schema_for::<Envelope>()
@@ -646,7 +648,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
                 }
                 let mut envelope = match app.supervisor() {
                     Ok(sup) => match sup.cancel(&input.job_id).await {
-                        Ok(envelope) => envelope,
+                        Ok(envelope) => sup.with_current_take(envelope).await,
                         Err(e) => Envelope::error(e),
                     },
                     Err(e) => Envelope::error(e),

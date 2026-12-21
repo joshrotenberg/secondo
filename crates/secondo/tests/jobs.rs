@@ -472,6 +472,71 @@ async fn cancel_kills_the_process_tree() {
 }
 
 #[tokio::test]
+async fn repeating_a_delegate_cancel_refreshes_its_saved_patch_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = "#version codex-cli 0.177.4\n#write made.txt=partial work\n#hang\n";
+    let mut server = Server::start(dir.path(), &claude_script(), codex, &[]).await;
+    let (running, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "write a note and wait", "backend": "codex", "wait_seconds": 0}),
+        )
+        .await;
+    assert!(!is_error, "{running}");
+    let id = running["job"]["id"].as_str().unwrap();
+    let relative_worktree = format!("state/worktrees/{id}");
+    assert_eq!(
+        server
+            .wait_for_file(&format!("{relative_worktree}/made.txt"))
+            .await,
+        "partial work\n"
+    );
+    let (cancelled, is_error, _) = server
+        .call("secondo_job_cancel", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{cancelled}");
+    assert_eq!(cancelled["job"]["state"], "cancelled");
+    let branch = cancelled["result"]["branch"].as_str().unwrap();
+    assert_eq!(
+        git(&work, &["show", &format!("{branch}:made.txt")]),
+        "partial work\n"
+    );
+    assert!(!dir.path().join(relative_worktree).exists());
+
+    let state = dir.path().join("state");
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute("UPDATE jobs SET finished_at = 1 WHERE id = ?1", [id])
+        .unwrap();
+    let sup =
+        secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state.clone())).unwrap();
+    assert_eq!(
+        sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO)
+            .branches_deleted,
+        1
+    );
+    std::fs::remove_file(state.join("jobs").join(id).join("diff.patch")).unwrap();
+    let (retrieved, is_error, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert_eq!(code_of(&retrieved, is_error), "job_cancelled");
+    assert!(retrieved["result"]["take"].is_null(), "{retrieved}");
+    assert!(retrieved["result"]["diff"].is_null(), "{retrieved}");
+
+    let (repeated, is_error, _) = server
+        .call("secondo_job_cancel", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{repeated}");
+    assert_eq!(repeated["ok"], true);
+    assert_eq!(repeated["job"]["state"], "cancelled");
+    assert!(repeated["error"].is_null(), "{repeated}");
+    assert_eq!(repeated["result"], retrieved["result"], "{repeated}");
+    assert_eq!(repeated["warnings"], retrieved["warnings"], "{repeated}");
+    server.close().await;
+}
+
+#[tokio::test]
 async fn closing_stdin_cancels_running_jobs() {
     let dir = tempfile::tempdir().unwrap();
     let mut server = Server::start(dir.path(), "#child\n#hang\n", &codex_script(), &[]).await;
