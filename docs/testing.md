@@ -33,6 +33,7 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 | Output and rendering | `claude_garbage_is_returned_raw`, `findings_text_that_is_not_json_is_raw`, `fenced_json_is_accepted`, `output_is_host_json_and_capped`, `an_oversized_diff_is_an_error_not_a_partial_patch`, `lists_tools_with_output_schemas` |
 | CI broken by CLI releases | `unreadable_version_is_a_problem_not_a_failure`, `versions_below_the_minimum_are_too_old`, `parses_claude_version`, `parses_codex_version`, `unreadable_output_is_unknown_with_the_cli_message` |
 | Recursion | `ask_refuses_inside_a_job`, `ask_refuses_when_an_ancestor_is_a_running_job`, `config_set_refuses_inside_a_job`, `setup_and_argument_failures_have_their_own_codes` |
+| Delegate patch portability | `take_apply_from_a_subdirectory_applies_every_file` (POSIX shell), `delegate_take_applies_binary_files` (saved and generated patches) |
 | Delegate escaping its worktree | `delegate_commits_to_a_branch_and_leaves_the_caller_alone`, `protected_git_paths_cover_the_whole_common_dir`, `collect_removes_a_planted_submodule_repository`, `delegate_runs_none_of_the_repositorys_hooks`, `delegate_refuses_a_claude_code_too_old_to_require_its_sandbox` |
 
 ## Error codes not reached by a test

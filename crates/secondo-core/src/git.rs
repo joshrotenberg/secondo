@@ -663,6 +663,20 @@ pub fn prepare(
     })
 }
 
+/// Options shared by saved delegate patches and generated apply commands.
+pub const PATCH_DIFF_ARGS: &[&str] = &[
+    "--binary",
+    "--no-relative",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-renames",
+    "--no-textconv",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--unified=3",
+    "--submodule=short",
+];
+
 /// Stream the diff straight into a file, never through a pipe buffer.
 /// `binary` adds `--binary`, so the diff applies with `git apply` when it
 /// holds binary files; a diff a model reads leaves it out.
@@ -675,21 +689,22 @@ fn write_diff(
 ) -> Result<u64, ErrorInfo> {
     let file =
         File::create(path).map_err(|e| internal(format!("could not create the diff file: {e}")))?;
-    let mut args = vec![
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-renames",
-        "--no-textconv",
-        // One header per submodule, whatever diff.submodule says, so the
-        // headers of a cut diff line up with `--raw`.
-        "--submodule=short",
-    ];
-    if binary {
-        args.push("--binary");
-    }
+    let args = if binary {
+        PATCH_DIFF_ARGS
+    } else {
+        &[
+            "--no-color",
+            "--no-ext-diff",
+            "--no-renames",
+            "--no-textconv",
+            // One header per submodule, so the headers of a cut diff line
+            // up with `--raw`.
+            "--submodule=short",
+        ]
+    };
     let mut cmd = git_command(root);
-    cmd.args(args)
+    cmd.arg("diff")
+        .args(args)
         .args([from, to])
         .stdout(Stdio::from(file))
         .stderr(Stdio::null());

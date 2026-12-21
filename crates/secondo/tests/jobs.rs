@@ -3014,6 +3014,8 @@ async fn stop_review_note_mode_suggests_a_review_on_the_next_prompt() {
 async fn delegate_take_applies_binary_files() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
+    git(&work, &["config", "diff.noprefix", "true"]);
+    git(&work, &["config", "color.ui", "always"]);
     // Marked binary, so git diffs it as a binary file.
     std::fs::write(work.join(".gitattributes"), "*.bin binary\n").unwrap();
     git(&work, &["add", ".gitattributes"]);
@@ -3030,30 +3032,7 @@ async fn delegate_take_applies_binary_files() {
     let take = result["take"][0].as_str().unwrap();
     assert!(take.starts_with("git diff --binary "), "{take}");
 
-    // The take command applies in the caller's tree.
-    let base = result["base"].as_str().unwrap();
-    let branch = format!("secondo/{id}");
-    let patch = std::process::Command::new("git")
-        .args(["diff", "--binary", base, &branch])
-        .current_dir(&work)
-        .output()
-        .unwrap()
-        .stdout;
-    let mut apply = std::process::Command::new("git")
-        .args(["apply"])
-        .current_dir(&work)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    use std::io::Write as _;
-    apply.stdin.take().unwrap().write_all(&patch).unwrap();
-    assert!(apply.wait().unwrap().success());
-    assert_eq!(
-        std::fs::read_to_string(work.join("img.bin")).unwrap(),
-        "PNG-ish bytes\n"
-    );
-
-    // The saved diff holds the binary patch too.
+    // The patch returned to MCP callers is directly applicable.
     let (resource, _) = server
         .request(
             "resources/read",
@@ -3062,6 +3041,39 @@ async fn delegate_take_applies_binary_files() {
         .await;
     let text = resource["contents"][0]["text"].as_str().unwrap();
     assert!(text.contains("GIT binary patch"), "{text}");
+
+    // The generated step produces the same patch on each platform. The
+    // subdirectory test covers the whole pipeline through a POSIX shell.
+    let (diff, _) = take.split_once(" | ").unwrap();
+    let mut words = diff.split_ascii_whitespace();
+    assert_eq!(words.next(), Some("git"));
+    let generated = std::process::Command::new("git")
+        .args(words)
+        .current_dir(&work)
+        .output()
+        .unwrap();
+    assert!(generated.status.success(), "{generated:?}");
+    assert_eq!(generated.stdout, text.as_bytes());
+
+    let mut apply = std::process::Command::new("git")
+        .args(["apply"])
+        .current_dir(&work)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write as _;
+    apply
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    assert!(apply.wait().unwrap().success());
+    assert_eq!(
+        std::fs::read_to_string(work.join("img.bin")).unwrap(),
+        "PNG-ish bytes\n"
+    );
+
     server.close().await;
 }
 

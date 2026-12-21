@@ -81,7 +81,9 @@ When the job ends, secondo commits what is left in the worktree to the branch
 `take`, the commands to bring the change in: `git cherry-pick` or
 `git diff --no-relative ... | git -C "$(git rev-parse --show-toplevel)" apply`,
 which applies from the repository root so that a run from a subdirectory does
-not skip files outside it. The commands assume a POSIX shell or PowerShell.
+not skip files outside it. The saved patch and the apply command use Git's
+standard `a/` and `b/` prefixes and three lines of context, with terminal color
+disabled. The commands assume a POSIX shell or PowerShell.
 `take` holds only commands; `take_note`, when set, says what to know before
 running them, such as that a job with `include_uncommitted` must be applied to
 a tree that still has those changes. A job that changed nothing makes no branch. Work
