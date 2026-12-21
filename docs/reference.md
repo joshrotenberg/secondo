@@ -333,11 +333,12 @@ resource returns an error with the path to the complete saved log on the
 machine running secondo.
 
 The diff resource returns the entire saved patch when it fits in 1 MiB and
-contains valid UTF-8. For other patches, the error gives the path to
-`jobs/<id>/diff.patch` in the state directory on the machine running secondo.
-For reviews and challenges of git
-changes, `coverage.truncated` indicates whether `max_diff_bytes` limited
-the saved patch before the model read it.
+contains valid UTF-8. Oversized and non-UTF-8 patches return an error with the
+path to `jobs/<id>/diff.patch` on the machine running secondo. A delegate diff
+or uncapped review or challenge diff must match its recorded byte count when
+known. The error for a mismatch gives the expected and actual sizes.
+For reviews and challenges of git changes, `coverage.truncated` indicates
+whether `max_diff_bytes` limited the saved patch before the model read it.
 
 For hosts without the plugin's slash commands, the server also offers one MCP
 prompt per verb. Each returns an instruction to call the matching tool:

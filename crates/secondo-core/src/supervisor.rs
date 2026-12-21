@@ -381,10 +381,20 @@ impl Supervisor {
     /// exists. The ID is checked first, so no path escapes the jobs
     /// directory.
     pub fn job_file(&self, id: &str, name: &str) -> Result<Option<PathBuf>, ErrorInfo> {
+        self.job_file_and_record(id, name)
+            .map(|file| file.map(|(path, _)| path))
+    }
+
+    /// A saved file and its job record, for readers that need metadata.
+    pub fn job_file_and_record(
+        &self,
+        id: &str,
+        name: &str,
+    ) -> Result<Option<(PathBuf, JobRecord)>, ErrorInfo> {
         check_job_id(id)?;
-        self.record(id)?;
+        let record = self.record(id)?;
         let path = self.jobs_dir.join(id).join(name);
-        Ok(path.is_file().then_some(path))
+        Ok(path.is_file().then_some((path, record)))
     }
 
     /// Remove what finished delegate and review jobs left behind: worktree
@@ -535,14 +545,7 @@ impl Supervisor {
                 (Some(branch), Some(commit)) => {
                     let repo = repository(&record);
                     let expected_size = result.and_then(|r| r["diff_bytes"].as_u64());
-                    let patch_available = || {
-                        diff.metadata().is_ok_and(|metadata| {
-                            metadata.is_file()
-                                && metadata.len() > 0
-                                && expected_size.is_none_or(|size| size == metadata.len())
-                                && std::fs::File::open(&diff).is_ok()
-                        })
-                    };
+                    let patch_available = || saved_patch_available(&diff, expected_size);
                     match crate::git::prune_branch_if(&repo, branch, commit, patch_available) {
                         // Git may refuse the git directory itself (a bare
                         // repository with safe.bareRepository=explicit).
@@ -1195,10 +1198,11 @@ impl Supervisor {
             return envelope;
         }
         let diff = self.jobs_dir.join(&job.id).join("diff.patch");
+        let expected_size = result["diff_bytes"].as_u64();
         match result.get("branch") {
             // Cleanup recorded a patch command and cleared the branch.
             Some(Value::Null) => {
-                if diff.is_file() {
+                if saved_patch_available(&diff, expected_size) {
                     use_saved_patch(result, &diff);
                 } else {
                     clear_unavailable_patch(result);
@@ -1209,7 +1213,7 @@ impl Supervisor {
                         }
                     }
                     envelope.warnings.push(
-                        "The delegate branch is gone and the saved patch is unavailable."
+                        "The delegate branch is gone and the saved patch is unavailable or incomplete."
                             .to_string(),
                     );
                 }
@@ -1226,7 +1230,7 @@ impl Supervisor {
         let saved_patch = diff.clone();
         let Ok(Some(has_patch)) = tokio::task::spawn_blocking(move || {
             crate::git::commit_is_missing(&workspace, git_dir.as_deref(), &commit)
-                .then(|| saved_patch.is_file())
+                .then(|| saved_patch_available(&saved_patch, expected_size))
         })
         .await
         else {
@@ -1237,7 +1241,7 @@ impl Supervisor {
             "The collected commit is missing from the repository. Take uses the saved patch."
         } else {
             clear_unavailable_patch(result);
-            "The collected commit is missing from the repository and the saved patch is unavailable."
+            "The collected commit is missing from the repository and the saved patch is unavailable or incomplete."
         };
         envelope.warnings.push(warning.to_string());
         envelope
@@ -1780,6 +1784,15 @@ pub const CASE_ONLY_PATCH_WARNING: &str = "The changes include paths that differ
     Git apply can reject patches with those paths on a case-insensitive checkout. \
     For a case-only rename, use the cherry-pick option if it is listed, or apply the patch \
     in a case-sensitive checkout.";
+
+fn saved_patch_available(path: &Path, expected_size: Option<u64>) -> bool {
+    path.metadata().is_ok_and(|metadata| {
+        metadata.is_file()
+            && metadata.len() > 0
+            && expected_size.is_none_or(|size| size == metadata.len())
+            && std::fs::File::open(path).is_ok()
+    })
+}
 
 fn use_saved_patch(result: &mut Value, diff: &Path) {
     let (take, shell_note) = saved_patch_take(diff);

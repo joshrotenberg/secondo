@@ -69,7 +69,12 @@ fn log_tail(path: &std::path::Path) -> std::io::Result<Option<String>> {
 
 /// Read a complete UTF-8 patch, with one extra byte to detect oversized files
 /// even if they grow during the read.
-fn read_diff(path: &std::path::Path, id: &str) -> Result<String, tower_mcp::Error> {
+fn read_diff(
+    path: &std::path::Path,
+    id: &str,
+    expected_size: Option<u64>,
+) -> Result<String, tower_mcp::Error> {
+    let io_error = |e: std::io::Error| tower_mcp::Error::internal(e.to_string());
     let patch_error = |reason| {
         tower_mcp::Error::invalid_params(format!(
             "the diff of job {id} {reason}. The complete saved patch is on the machine \
@@ -77,11 +82,30 @@ fn read_diff(path: &std::path::Path, id: &str) -> Result<String, tower_mcp::Erro
             path.display()
         ))
     };
+    let mut file = std::fs::File::open(path).map_err(io_error)?;
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(MAX_DIFF_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|e| tower_mcp::Error::internal(e.to_string()))?;
-    if bytes.len() as u64 > MAX_DIFF_BYTES {
+    file.by_ref()
+        .take(MAX_DIFF_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    let actual_size = bytes.len() as u64;
+    if let Some(expected) = expected_size {
+        // Below the limit, validate what was read. Otherwise, the open
+        // file's size distinguishes a large complete patch from a mismatch.
+        let saved_size = if actual_size <= MAX_DIFF_BYTES {
+            actual_size
+        } else {
+            file.metadata().map_err(io_error)?.len().max(actual_size)
+        };
+        if saved_size != expected {
+            return Err(tower_mcp::Error::invalid_params(format!(
+                "the saved diff of job {id} does not match its recorded size: expected {expected} bytes, \
+                 found {saved_size}. Restore the saved patch at {} and retry",
+                path.display()
+            )));
+        }
+    }
+    if actual_size > MAX_DIFF_BYTES {
         return Err(patch_error("exceeds the 1 MiB resource limit"));
     }
     String::from_utf8(bytes).map_err(|_| patch_error("contains invalid UTF-8"))
@@ -137,7 +161,9 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
                 async move {
                     let id = job_id(&vars)?;
                     let sup = app.supervisor().map_err(mcp_error)?;
-                    let Some(path) = sup.job_file(&id, file).map_err(mcp_error)? else {
+                    let Some((path, record)) =
+                        sup.job_file_and_record(&id, file).map_err(mcp_error)?
+                    else {
                         return Err(tower_mcp::Error::invalid_params(format!(
                             "job {id} has no {name}"
                         )));
@@ -152,7 +178,22 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
                             ))
                         })?,
                         Serve::Whole => std::fs::read_to_string(&path).map_err(io_error)?,
-                        Serve::Diff => read_diff(&path, &id)?,
+                        Serve::Diff => {
+                            let expected_size = record
+                                .envelope
+                                .and_then(|envelope| envelope.result)
+                                .and_then(|result| match record.info.kind.as_str() {
+                                    "delegate" => result["diff_bytes"].as_u64(),
+                                    "review" | "challenge"
+                                        if result["coverage"]["truncated"].as_bool()
+                                            == Some(false) =>
+                                    {
+                                        result["coverage"]["diff_bytes"].as_u64()
+                                    }
+                                    _ => None,
+                                });
+                            read_diff(&path, &id, expected_size)?
+                        }
                     };
                     Ok(ReadResourceResult::text_with_mime(uri, text, mime))
                 }
@@ -176,7 +217,8 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
             "text/x-diff",
             "The diff a review job (or a challenge of git changes) read, or the change a delegate \
              job made. UTF-8 diffs up to 1 MiB are returned in full. An error for larger or \
-             non-UTF-8 diffs gives the path to the saved diff.patch on the machine running secondo.",
+             non-UTF-8 diffs gives the path to the saved diff.patch on the machine running secondo. \
+             A delegate diff or uncapped review or challenge diff must match its recorded byte count, when known.",
             Serve::Diff,
         ),
         file(
@@ -356,11 +398,11 @@ mod tests {
         let path = dir.path().join("diff.patch");
         let mut bytes = vec![b'a'; MAX_DIFF_BYTES as usize];
         std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(read_diff(&path, "j-test").unwrap().len(), bytes.len());
+        assert_eq!(read_diff(&path, "j-test", None).unwrap().len(), bytes.len());
 
         bytes.push(b'a');
         std::fs::write(&path, &bytes).unwrap();
-        let error = read_diff(&path, "j-test").unwrap_err();
+        let error = read_diff(&path, "j-test", None).unwrap_err();
         assert!(error.to_string().contains("1 MiB"), "{error}");
     }
 

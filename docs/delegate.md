@@ -86,8 +86,9 @@ the branch tip advances. If Git confirms that the collected commit is gone,
 the retrieved result offers the saved patch when available. For a continuation,
 apply that patch to a tree that already contains the earlier job's changes.
 `take_uses_saved_patch` identifies these saved-patch commands.
-The result reports an unavailable saved patch when its handoff file is
-missing.
+Secondo checks a saved patch against its recorded byte count before serving
+it or offering it as a take command. The result reports an unavailable or
+incomplete saved patch when the handoff file is missing or has a size mismatch.
 Older recovered results without a recorded commit
 warn if their commands still follow the branch. The saved patch and the apply
 command use Git's standard `a/` and `b/` prefixes and three lines of context,
