@@ -95,6 +95,10 @@ pub struct Setting {
     pub value: Value,
     /// The file it comes from; the repository file wins over the user file.
     pub source: Scope,
+    /// For a repository `backends` list: cut to the backends the user's
+    /// list also allows, as the value shows (#420).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub narrowed: bool,
     /// For a per-tool key in the user file: the repository file's
     /// top-level key that applies instead, because each file is resolved
     /// before the next.
@@ -192,6 +196,7 @@ pub fn run_locked(
     }
     let mut files = Vec::new();
     let mut settings: Vec<Setting> = Vec::new();
+    let mut user_values: Vec<(String, Value)> = Vec::new();
     for (scope, path) in [
         (Scope::User, user.map(Path::to_path_buf)),
         (Scope::Repository, Some(repo)),
@@ -206,6 +211,9 @@ pub fn run_locked(
             flatten("", &table, &mut leaves);
             for (key, value) in leaves {
                 let value = serde_json::to_value(value).unwrap_or(Value::Null);
+                if scope == Scope::User {
+                    user_values.push((key.clone(), value.clone()));
+                }
                 match settings.iter_mut().find(|s| s.key == key) {
                     Some(s) => {
                         s.value = value;
@@ -215,6 +223,7 @@ pub fn run_locked(
                         key,
                         value,
                         source: scope,
+                        narrowed: false,
                         shadowed_by: None,
                     }),
                 }
@@ -241,6 +250,37 @@ pub fn run_locked(
             && from_repo.contains(&top)
         {
             s.shadowed_by = Some(top);
+        }
+    }
+    // A repository `backends` list is cut to what the user's allows: for
+    // `<tool>.backends`, the user's own list for the tool, else theirs at
+    // the top level.
+    let user_value = |key: &str| user_values.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+    for s in &mut settings {
+        if s.source != Scope::Repository || !(s.key == "backends" || s.key.ends_with(".backends")) {
+            continue;
+        }
+        let Some(user_list) = user_value(&s.key)
+            .or_else(|| user_value("backends"))
+            .and_then(Value::as_array)
+            .filter(|l| !l.is_empty())
+        else {
+            continue;
+        };
+        let Some(repo_list) = s.value.as_array() else {
+            continue;
+        };
+        let kept: Vec<Value> = repo_list
+            .iter()
+            .filter(|b| user_list.contains(b))
+            .cloned()
+            .collect();
+        if kept.is_empty() {
+            s.value = Value::Array(user_list.clone());
+            s.source = Scope::User;
+        } else if kept.len() < repo_list.len() {
+            s.value = Value::Array(kept);
+            s.narrowed = true;
         }
     }
     settings.sort_by(|a, b| a.key.cmp(&b.key));
@@ -763,6 +803,49 @@ mod tests {
         assert_eq!(shadow("review.codex.model").as_deref(), Some("codex.model"));
         assert_eq!(shadow("ask.wait_seconds"), None);
         assert_eq!(shadow("review.codex.effort"), None);
+    }
+
+    #[test]
+    fn a_repository_backends_list_is_reported_as_the_users_narrows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        std::fs::write(&user, "backends = [\"claude\"]\n").unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(ws.join(".git").join("refs")).unwrap();
+        std::fs::write(ws.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let report = |repo: &str| {
+            std::fs::write(ws.join(".secondo.toml"), repo).unwrap();
+            run(Some(&user), &ws, None).settings
+        };
+        let find = |settings: &[Setting], key: &str| {
+            let s = settings.iter().find(|s| s.key == key).unwrap();
+            (s.value.clone(), s.source, s.narrowed)
+        };
+        let settings = report(
+            "backends = [\"codex\", \"claude\"]\n[review]\nbackends = [\"codex\", \"claude\"]\n",
+        );
+        assert_eq!(
+            find(&settings, "backends"),
+            (serde_json::json!(["claude"]), Scope::Repository, true)
+        );
+        // A tool's list is cut by the user's top-level one.
+        assert_eq!(
+            find(&settings, "review.backends"),
+            (serde_json::json!(["claude"]), Scope::Repository, true)
+        );
+        // Nothing in common: the user's list is the one in effect.
+        let settings = report("backends = [\"codex\"]\n");
+        assert_eq!(
+            find(&settings, "backends"),
+            (serde_json::json!(["claude"]), Scope::User, false)
+        );
+        // Already within the user's list: unchanged.
+        let settings = report("backends = [\"claude\"]\n");
+        assert_eq!(
+            find(&settings, "backends"),
+            (serde_json::json!(["claude"]), Scope::Repository, false)
+        );
     }
 
     /// A set then a remove leaves no empty `.secondo.toml` behind (#384).

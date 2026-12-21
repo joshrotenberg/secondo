@@ -567,14 +567,15 @@ impl Config {
         self.backends_for(verb).is_none_or(|b| b.contains(&kind))
     }
 
-    /// The file that sets the top-level `backends`, for messages; both
-    /// files when the user's list narrows the repository's.
+    /// The file that sets the top-level `backends`, for messages; both,
+    /// "REPO, as narrowed by USER", when the user's list narrows the
+    /// repository's.
     pub fn backends_source(&self) -> String {
         let Some((_, used)) = self.layered_backends(|f| f.backends.clone()) else {
             return self.source_of(|f| f.backends.is_some());
         };
         let names = self.layer_names();
-        join_sources(used.iter().map(|&i| format!("`backends` in {}", names[i])))
+        join_sources(used.iter().map(|&i| names[i].clone()))
     }
 
     /// The file and key that set the verb's `backends` list, for messages;
