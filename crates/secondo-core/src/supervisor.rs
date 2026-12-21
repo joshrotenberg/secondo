@@ -1169,7 +1169,20 @@ impl Supervisor {
         let (Some(job), Some(result)) = (&envelope.job, &mut envelope.result) else {
             return envelope;
         };
-        if job.kind != "delegate" || !result["take"].is_array() {
+        if job.kind != "delegate" {
+            return envelope;
+        }
+        // Older results may describe a case-only change without its warning.
+        if !envelope
+            .warnings
+            .iter()
+            .any(|warning| warning == CASE_ONLY_PATCH_WARNING)
+            && let Some(paths) = result["changed_files"].as_array()
+            && crate::git::paths_differ_only_by_case(paths.iter().filter_map(Value::as_str))
+        {
+            envelope.warnings.push(CASE_ONLY_PATCH_WARNING.to_string());
+        }
+        if !result["take"].is_array() {
             return envelope;
         }
         let diff = self.jobs_dir.join(&job.id).join("diff.patch");
@@ -1739,6 +1752,12 @@ fn saved_patch_take(diff: &Path) -> (Vec<String>, Option<&'static str>) {
         )
     }
 }
+
+/// Advisory for saved or cumulative delegate patches with case-only paths.
+pub const CASE_ONLY_PATCH_WARNING: &str = "The changes include paths that differ only by case. \
+    Git apply can reject patches with those paths on a case-insensitive checkout. \
+    For a case-only rename, use the cherry-pick option if it is listed, or apply the patch \
+    in a case-sensitive checkout.";
 
 fn use_saved_patch(result: &mut Value, diff: &Path) {
     let (take, shell_note) = saved_patch_take(diff);
