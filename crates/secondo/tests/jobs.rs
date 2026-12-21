@@ -2734,6 +2734,65 @@ async fn stop_gate_counts_the_unterminated_final_line_of_an_untracked_file() {
     server.close().await;
 }
 
+#[tokio::test]
+async fn stop_gate_sees_unstaged_case_only_renames() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    git(&work, &["restore", "--", "notes.txt"]);
+    std::fs::write(work.join("SAMPLE.txt"), "original\n").unwrap();
+    if !work.join("sample.txt").is_file() {
+        return;
+    }
+    git(&work, &["config", "core.ignoreCase", "true"]);
+    std::fs::write(work.join(".gitignore"), "*.txt\nignored/\n").unwrap();
+    git(&work, &["add", ".gitignore"]);
+    git(&work, &["add", "-f", "SAMPLE.txt"]);
+    git(&work, &["commit", "-qm", "add tracked sample"]);
+    let before = git(&work, &["ls-files", "--stage", "-z"]);
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[review]\nauto_min_lines = 0\n[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\ninbox = false\n",
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let event = |name: &str, session: &str| {
+        json!({"session_id": session, "cwd": work, "hook_event_name": name,
+            "source": "startup", "stop_hook_active": false})
+    };
+    let stop = |session: &str| {
+        let (out, ok) = hook(dir.path(), "claude", &event("Stop", session), &[]);
+        assert!(ok, "{out}");
+        out
+    };
+    assert!(
+        hook(
+            dir.path(),
+            "claude",
+            &event("SessionStart", "original"),
+            &[]
+        )
+        .1
+    );
+    std::fs::create_dir(work.join("IGNORED")).unwrap();
+    std::fs::write(work.join("IGNORED").join("output.log"), "ignored\n").unwrap();
+    assert!(stop("original").is_empty());
+
+    std::fs::rename(work.join("SAMPLE.txt"), work.join("temporary")).unwrap();
+    std::fs::rename(work.join("temporary"), work.join("sample.txt")).unwrap();
+    assert!(git(&work, &["--no-optional-locks", "status", "--porcelain"]).is_empty());
+    let output = stop("original");
+    assert!(
+        output.contains("block") && output.contains("0 changed lines"),
+        "{output:?}"
+    );
+    assert!(stop("original").is_empty());
+    assert!(hook(dir.path(), "claude", &event("SessionStart", "later"), &[]).1);
+    assert!(stop("later").is_empty());
+    // Git can refresh the stat cache without changing any staged entries.
+    assert_eq!(git(&work, &["ls-files", "--stage", "-z"]), before);
+    server.close().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn stop_gate_preserves_a_trailing_space_in_the_repository_path() {

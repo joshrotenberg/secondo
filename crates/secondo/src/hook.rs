@@ -168,7 +168,7 @@ fn handle(host: Host) -> Option<String> {
                 && matches!(event.source.as_deref(), None | Some("startup"))
                 && let Some(id) = &event.session_id
             {
-                let tree = tree_fingerprint(&cwd).unwrap_or_default();
+                let tree = tree_fingerprint(&cwd, true).unwrap_or_default();
                 let _ = db.record_stop_baseline(host.as_str(), id, &tree);
             }
             if inbox_on && let Some(pid) = host_process {
@@ -190,7 +190,7 @@ fn handle(host: Host) -> Option<String> {
                     .flatten()
                     .is_some()
                 && db
-                    .take_stop_note(host.as_str(), id, tree_fingerprint(&cwd).is_some())
+                    .take_stop_note(host.as_str(), id, tree_fingerprint(&cwd, true).is_some())
                     .unwrap_or(false)
             {
                 lines.push(STOP_REVIEW_NOTE.to_string());
@@ -329,10 +329,11 @@ fn handle(host: Host) -> Option<String> {
             if reviewing {
                 return None;
             }
-            let tree = tree_fingerprint(&cwd)?;
+            let min_lines = config.auto_min_lines();
+            let tree = tree_fingerprint(&cwd, min_lines == 0)?;
             // Small changes do not ask for a paid review.
             let changed = changed_lines(&cwd).unwrap_or(0);
-            if changed < config.auto_min_lines() {
+            if changed < min_lines {
                 return None;
             }
             let interval_ms =
@@ -618,7 +619,7 @@ fn changed_lines(cwd: &std::path::Path) -> Option<u64> {
 /// included: `git status` with the hash of each changed file's content, so
 /// an edit to an already changed file counts as new. `None` when `cwd` is
 /// not a git repository, has no changes, or git fails.
-fn tree_fingerprint(cwd: &std::path::Path) -> Option<String> {
+fn tree_fingerprint(cwd: &std::path::Path, include_rename_only: bool) -> Option<String> {
     // A hook must answer quickly; a stuck git only skips the gate.
     let git = |dir: &std::path::Path, args: &[&str]| {
         let mut cmd = secondo_core::git::git_command(dir);
@@ -639,7 +640,23 @@ fn tree_fingerprint(cwd: &std::path::Path) -> Option<String> {
         &top,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
     )?;
-    if status.is_empty() {
+    // Spelling-only changes have zero diff lines. A Stop with a positive
+    // threshold can skip the index scan when Git sees no other changes.
+    if status.is_empty() && !include_rename_only {
+        return None;
+    }
+    let enabled = |name: &str| {
+        git(&top, &["config", "--bool", name]).is_some_and(|value| value.trim_ascii() == b"true")
+    };
+    let case_renames = if enabled("core.ignoreCase") {
+        let precompose = cfg!(target_os = "macos") && enabled("core.precomposeUnicode");
+        git(&top, &["ls-files", "--stage", "-z"])
+            .map(|index| secondo_core::git::unstaged_case_renames(&top, precompose, &index))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if status.is_empty() && case_renames.is_empty() {
         return None;
     }
     // Only compared with the last value this binary stored, so the
@@ -647,6 +664,9 @@ fn tree_fingerprint(cwd: &std::path::Path) -> Option<String> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     status.hash(&mut hasher);
+    if !case_renames.is_empty() {
+        case_renames.hash(&mut hasher);
+    }
     // Each changed path's contents; renames list the new path first. A path
     // that cannot be read (removed, a directory, a submodule) adds only a
     // marker, so it never hides edits to the others.
