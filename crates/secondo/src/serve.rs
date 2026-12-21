@@ -1942,6 +1942,31 @@ mod tests {
     }
 
     #[test]
+    fn approved_reviews_render_nonblocking_findings() {
+        let mut text = String::new();
+        render_findings(
+            &mut text,
+            &json!({
+                "verdict": "approve",
+                "summary": "The change can ship.",
+                "findings": [{
+                    "id": "f-1",
+                    "severity": "low",
+                    "verified": true,
+                    "title": "Cover the retry boundary",
+                    "file": "retry.rs",
+                    "line_start": 12
+                }]
+            }),
+        );
+        assert!(text.contains("Verdict: **approve**"), "{text}");
+        assert!(
+            text.contains("**f-1 low** `retry.rs:12`: Cover the retry boundary"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn coverage_text_counts_files_cut_by_the_size_limit() {
         let result = json!({
             "coverage": {
