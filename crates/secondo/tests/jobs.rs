@@ -2224,6 +2224,77 @@ async fn sandbox_inherit_only_in_a_snapshot_and_no_write_sandboxes() {
 }
 
 #[tokio::test]
+async fn non_utf8_backend_stdout_keeps_later_events_and_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let events = CODEX_FIXTURE.lines().collect::<Vec<_>>().join("\r\n");
+    let (before_finish, finish) = events.rsplit_once("\r\n").unwrap();
+    let mut stdout = b"R\xe9sum\xe9 du lanceur\r\n".to_vec();
+    stdout.extend_from_slice(before_finish.as_bytes());
+    // Both malformed events would be valid JSON if decoded with replacements.
+    stdout.extend_from_slice(
+        b"\r\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\
+          \"text\":\"bad \xe9 answer\",\"phase\":\"final_answer\"}}\r\n\
+          {\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\
+          \"id\":\"bad-command\",\"command\":\"bad \xe9 command\",\"exit_code\":0,\"status\":\"completed\"}}\r\n",
+    );
+    stdout.extend_from_slice(finish.as_bytes());
+    std::fs::write(dir.path().join("stdout.bin"), &stdout).unwrap();
+
+    let codex =
+        "#version codex-cli 0.177.4\n#write notes.txt=Collected edit\n#stdout-file stdout.bin\n";
+    let mut server = Server::start(dir.path(), &claude_script(), codex, &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "edit the note", "backend": "codex"}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["state"], "completed");
+    assert_eq!(envelope["usage"]["output_tokens"], 142, "{envelope}");
+    let id = envelope["job"]["id"].as_str().unwrap();
+    let result = &envelope["result"];
+    assert_eq!(
+        result["answer"], "The number in `notes.txt` is 42.",
+        "{result}"
+    );
+    assert_eq!(result["commands_total"], 1, "{result}");
+    assert!(
+        result["commands"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("cat notes.txt")
+    );
+    assert_eq!(result["changed_files"], json!(["notes.txt"]));
+    let warnings = envelope["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|warning| warning
+            .as_str()
+            .unwrap()
+            .contains("3 lines of backend stdout with invalid UTF-8")),
+        "{envelope}"
+    );
+
+    let saved = std::fs::read(dir.path().join("state/jobs").join(id).join("log.jsonl")).unwrap();
+    let mut expected: Vec<_> = stdout.into_iter().filter(|&byte| byte != b'\r').collect();
+    expected.push(b'\n');
+    assert_eq!(saved, expected);
+    let (log, _) = server
+        .request(
+            "resources/read",
+            json!({"uri": format!("secondo://jobs/{id}/log")}),
+        )
+        .await;
+    let log = log["contents"][0]["text"].as_str().unwrap();
+    assert!(
+        log.contains("R�sum� du lanceur") && log.contains("turn.completed"),
+        "{log}"
+    );
+    server.close().await;
+}
+
+#[tokio::test]
 async fn job_files_are_resources_and_verbs_are_prompts() {
     let dir = tempfile::tempdir().unwrap();
     work_repo(dir.path());
