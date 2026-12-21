@@ -3065,6 +3065,70 @@ async fn delegate_take_applies_binary_files() {
     server.close().await;
 }
 
+/// A diff over the resource's 1 MiB limit is an error that names the saved
+/// patch, never a successful read of its last part (#443).
+#[tokio::test]
+async fn an_oversized_diff_is_an_error_not_a_partial_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let big = "x".repeat(1_150_000);
+    let codex = format!(
+        "#version codex-cli 0.177.4\n#write a.txt=first\n#write b.txt={big}\n#write c.txt=last\n{CODEX_FIXTURE}"
+    );
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (envelope, is_error, _) = server
+        .call("secondo_delegate", json!({"task": "add three files"}))
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(
+        envelope["result"]["changed_files"],
+        json!(["a.txt", "b.txt", "c.txt"])
+    );
+    let id = envelope["job"]["id"].as_str().unwrap();
+
+    // The job saved the whole patch, and it is over the limit.
+    let path = dir
+        .path()
+        .join("state")
+        .join("jobs")
+        .join(id)
+        .join("diff.patch");
+    let patch = std::fs::read_to_string(&path).unwrap();
+    assert!(patch.len() > 1024 * 1024, "{} bytes", patch.len());
+    assert!(patch.contains("\n+first\n"));
+    assert!(patch.contains(&big));
+    assert!(patch.contains("\n+last\n"));
+
+    let response = server
+        .raw_request(
+            "resources/read",
+            json!({"uri": format!("secondo://jobs/{id}/diff")}),
+        )
+        .await;
+    assert!(response.get("result").is_none(), "{response}");
+    assert_eq!(response["error"]["code"], -32602, "{response}");
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("1 MiB") && message.contains(&path.display().to_string()),
+        "{message}"
+    );
+
+    // A client learns of the limit before it reads.
+    let (templates, _) = server.request("resources/templates/list", json!({})).await;
+    let diff = templates["resourceTemplates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "job-diff")
+        .unwrap();
+    let description = diff["description"].as_str().unwrap();
+    assert!(
+        description.contains("1 MiB") && description.contains("diff.patch"),
+        "{description}"
+    );
+    server.close().await;
+}
+
 #[tokio::test]
 async fn delegate_from_a_subdirectory_runs_there() {
     let dir = tempfile::tempdir().unwrap();
