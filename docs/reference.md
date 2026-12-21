@@ -298,7 +298,8 @@ default choice among the installed backends. Without Codex installed, the
 review runs on Claude Code without `native`. Codex's reviewer reports no confidence,
 verification or recommendation field (`confidence` and `verified` are null), and it takes no instructions together with a commit or
 base, so `focus`, `context`, `context_paths` and `from_job` are dropped with a
-warning.
+warning. Secondo reads context files and looks up earlier jobs only for
+prompt-based reviews.
 
 ## Context and sessions
 

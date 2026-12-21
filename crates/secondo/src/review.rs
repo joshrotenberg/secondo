@@ -561,14 +561,6 @@ async fn start_review(
     }
     let sup = Arc::clone(app.supervisor()?);
     let workspace = resolve_workspace(input.common.workspace.as_deref(), &app.default_workspace)?;
-    let packed = crate::context::pack(
-        &sup,
-        &workspace,
-        input.common.context_paths.as_deref(),
-        input.common.from_job.as_deref(),
-    )
-    .await?;
-    let extra_context = packed.with_context(input.common.context.as_deref());
     let config = app.config(&workspace)?;
     let host = ctx.client_info().map(|i| i.name);
     // The backend that would run without `native`: the call's, the
@@ -605,6 +597,21 @@ async fn start_review(
     let native = input
         .native
         .unwrap_or_else(|| config.native() && has_native(would_run));
+    let (extra_context, warnings) = if native {
+        (None, Vec::new())
+    } else {
+        let packed = crate::context::pack(
+            &sup,
+            &workspace,
+            input.common.context_paths.as_deref(),
+            input.common.from_job.as_deref(),
+        )
+        .await?;
+        (
+            packed.with_context(input.common.context.as_deref()),
+            packed.warnings,
+        )
+    };
     // A backend with no built-in reviewer gives way to Codex when the call
     // asks for `native`; say so.
     let mut switched = None;
@@ -709,7 +716,7 @@ async fn start_review(
         max_findings: input.max_findings.or(config.max_findings(Verb::Review)),
         extra: coverage_extra(&target, &prepared),
         cleanup: Some((prepared.repo_root.clone(), prepared.worktree.clone())),
-        warnings: packed.warnings.clone(),
+        warnings,
         persist_session: false,
         resume: None,
         read_paths: Vec::new(),
@@ -723,7 +730,19 @@ async fn start_review(
             .insert("reviewer".into(), json!("codex exec review"));
     }
     run.warnings.extend(switched);
-    if native && extra_context.is_some() {
+    if native
+        && (input
+            .common
+            .context
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+            || input
+                .common
+                .context_paths
+                .as_ref()
+                .is_some_and(|paths| !paths.is_empty())
+            || input.common.from_job.is_some())
+    {
         run.warnings.push(
             "`context`, `context_paths` and `from_job` were not passed: codex exec review takes no instructions together with a commit or base"
                 .to_string(),
