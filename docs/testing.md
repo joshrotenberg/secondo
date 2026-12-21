@@ -40,6 +40,7 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 | Stop-review line counts and early threshold check | `stop_gate_counts_root_untracked_files_from_subdirectories`, `stop_gate_counts_the_unterminated_final_line_of_an_untracked_file`, `stop_gate_uses_git_binary_settings_for_untracked_files`, `stop_gate_skips_fingerprinting_below_the_line_threshold` |
 | Working-tree fingerprint compatibility and partial reads | `working_tree_fingerprint_matches_the_previous_file_hash`, `working_tree_fingerprint_discards_a_partial_file_hash` |
 | Delegate take uses the collected commit | `delegate_take_keeps_the_collected_commit_when_the_branch_moves` (including stored results and cleanup), `a_branch_made_before_the_server_died_gets_its_patch_and_result` (recovered commit), `delegate_result_offers_the_saved_patch_after_the_collected_commit_expires` (saved patch when Git removed the commit) |
+| Retrying delegate work without a session | `a_retry_without_a_session_starts_from_the_collected_commit` |
 | Delegate patch write failure | `delegate_keeps_its_git_handoff_when_the_patch_cannot_be_saved` |
 | Cleanup with a missing or incomplete delegate patch | `cleanup_keeps_an_expired_delegate_branch_until_its_patch_is_restored` |
 | Delegate diff during collection | `a_delegate_diff_is_unavailable_until_collection_is_recorded` |

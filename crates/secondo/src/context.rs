@@ -207,16 +207,17 @@ pub(crate) fn resolve_continue(
     let fresh = || NextStep::tool(tool, serde_json::json!({"continue_from": null}));
     // A fresh call that keeps the earlier job: its result as `from_job`,
     // run where and on what it ran.
-    let fresh_from = |record: &secondo_core::db::JobRecord| {
-        NextStep::tool(
-            tool,
-            serde_json::json!({
-                "continue_from": null,
-                "from_job": record.info.id,
-                "workspace": record.info.workspace,
-                "backend": record.info.backend,
-            }),
-        )
+    let fresh_from = |record: &secondo_core::db::JobRecord, base: Option<&str>| {
+        let mut arguments = serde_json::json!({
+            "continue_from": null,
+            "from_job": record.info.id,
+            "workspace": record.info.workspace,
+            "backend": record.info.backend,
+        });
+        if let Some(base) = base {
+            arguments["base"] = serde_json::json!(base);
+        }
+        NextStep::tool(tool, arguments)
     };
     if id.is_empty() {
         return Err(ErrorInfo::new(
@@ -283,28 +284,34 @@ pub(crate) fn resolve_continue(
                 workspace: Some(PathBuf::from(&record.info.workspace)),
             }),
             None if record.info.kind == "delegate" => {
-                // A delegate job keeps its session unless it ended first; the
-                // job it continued, if any, still holds the work.
-                let earlier = record
-                    .envelope
-                    .as_ref()
-                    .and_then(|e| e.result.as_ref())
-                    .and_then(|r| r["continued_from"].as_str())
-                    .map(str::to_string);
+                let result = record.envelope.as_ref().and_then(|e| e.result.as_ref());
+                let commit = result
+                    .and_then(|r| r["commit"].as_str())
+                    .and_then(|commit| {
+                        secondo_core::git::resolve_commit(Path::new(&record.info.workspace), commit)
+                    });
+                let earlier = result.and_then(|r| r["continued_from"].as_str());
                 let message = format!(
                     "job {id} ended before its backend saved a session, so it cannot be continued"
                 );
-                Err(match earlier {
-                    Some(earlier) => ErrorInfo::new(
+                Err(if let Some(commit) = commit {
+                    ErrorInfo::new(
+                        ErrorCode::SessionNotFound,
+                        format!("{message}. Start a fresh delegate job from its saved commit"),
+                    )
+                    .next_step(fresh_from(&record, Some(&commit)))
+                } else if let Some(earlier) = earlier {
+                    ErrorInfo::new(
                         ErrorCode::SessionNotFound,
                         format!("{message}; continue {earlier}, the job it continued, instead"),
                     )
                     .next_step(NextStep::tool(
                         tool,
                         serde_json::json!({"continue_from": earlier}),
-                    )),
-                    None => ErrorInfo::new(ErrorCode::SessionNotFound, message)
-                        .next_step(fresh_from(&record)),
+                    ))
+                } else {
+                    ErrorInfo::new(ErrorCode::SessionNotFound, message)
+                        .next_step(fresh_from(&record, None))
                 })
             }
             None => Err(ErrorInfo::new(
@@ -314,7 +321,7 @@ pub(crate) fn resolve_continue(
                     record.info.kind
                 ),
             )
-            .next_step(fresh_from(&record))),
+            .next_step(fresh_from(&record, None))),
         };
     }
     match requested {
