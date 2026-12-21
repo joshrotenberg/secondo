@@ -604,7 +604,7 @@ async fn a_call_can_wait_for_a_free_job_slot() {
     assert!(
         refused["error"]["message"]
             .to_string()
-            .contains("after waiting 1 s"),
+            .contains("1 job was still running after waiting 1 s for it to end"),
         "{refused}"
     );
 
