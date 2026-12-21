@@ -2644,6 +2644,52 @@ async fn stop_gate_sees_edits_in_new_directories_and_from_subdirectories() {
     server.close().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_gate_preserves_a_trailing_space_in_the_repository_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    git(&work, &["restore", "--", "notes.txt"]);
+    let spaced = dir.path().join("work ");
+    std::fs::rename(work, &spaced).unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[review]\nauto_min_lines = 2\n[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\ninbox = false\n",
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let event = |name: &str| {
+        json!({"session_id": "s-1", "cwd": spaced, "hook_event_name": name,
+            "source": "startup", "stop_hook_active": false})
+    };
+    let stop_output = || {
+        let (out, ok) = hook(dir.path(), "claude", &event("Stop"), &[]);
+        assert!(ok, "{out}");
+        out
+    };
+    assert!(hook(dir.path(), "claude", &event("SessionStart"), &[]).1);
+
+    std::fs::write(spaced.join("notes.txt"), "edited\n").unwrap();
+    let tracked = stop_output();
+    assert!(
+        tracked.contains("block") && tracked.contains("2 changed lines"),
+        "{tracked:?}"
+    );
+    git(&spaced, &["restore", "--", "notes.txt"]);
+
+    let untracked = spaced.join("untracked.txt");
+    std::fs::write(&untracked, "one\n").unwrap();
+    assert!(stop_output().is_empty());
+    std::fs::write(&untracked, "one\ntwo\n").unwrap();
+    let output = stop_output();
+    assert!(
+        output.contains("block") && output.contains("2 changed lines"),
+        "{output:?}"
+    );
+    assert!(stop_output().is_empty());
+    server.close().await;
+}
+
 #[tokio::test]
 async fn stop_gate_ignores_changes_made_before_the_session() {
     let dir = tempfile::tempdir().unwrap();

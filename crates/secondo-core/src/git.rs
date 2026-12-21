@@ -379,11 +379,15 @@ fn git_line(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String, 
 
 fn git_path(dir: &Path, args: &[&str]) -> Result<PathBuf, String> {
     let out = git_raw(dir, args, &[], None)?;
-    // Strip the line ending Git added. A pathname can end in whitespace.
-    let path = out.strip_suffix(b"\n").unwrap_or(&out);
+    Ok(path_from_git_line(&out))
+}
+
+/// Decode a single path printed by Git, preserving whitespace in its name.
+pub fn path_from_git_line(line: &[u8]) -> PathBuf {
+    let path = line.strip_suffix(b"\n").unwrap_or(line);
     #[cfg(windows)]
     let path = path.strip_suffix(b"\r").unwrap_or(path);
-    Ok(path_from_bytes(path))
+    path_from_bytes(path)
 }
 
 fn internal(message: String) -> ErrorInfo {

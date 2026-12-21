@@ -585,7 +585,7 @@ fn changed_lines(cwd: &std::path::Path) -> Option<u64> {
         git(&["diff", "--numstat", "HEAD"]).or_else(|| git(&["diff", "--numstat", "--cached"]))?;
     let mut total = numstat_lines(&String::from_utf8_lossy(&numstat));
     let top = git(&["rev-parse", "--show-toplevel"])?;
-    let top = std::path::PathBuf::from(String::from_utf8_lossy(&top).trim_end());
+    let top = secondo_core::git::path_from_git_line(&top);
     if let Some(untracked) = git(&[
         "ls-files",
         "--others",
@@ -628,7 +628,7 @@ fn tree_fingerprint(cwd: &std::path::Path) -> Option<String> {
     };
     // Status paths are relative to the top level, whatever `cwd` is.
     let top = git(cwd, &["rev-parse", "--show-toplevel"])?;
-    let top = std::path::PathBuf::from(String::from_utf8_lossy(&top).trim_end());
+    let top = secondo_core::git::path_from_git_line(&top);
     // Every untracked file, not just its directory, so edits inside a new
     // directory change the fingerprint.
     let status = git(
