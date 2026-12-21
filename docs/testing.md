@@ -35,6 +35,7 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 | CI broken by CLI releases | `unreadable_version_is_a_problem_not_a_failure`, `versions_below_the_minimum_are_too_old`, `parses_claude_version`, `parses_codex_version`, `unreadable_output_is_unknown_with_the_cli_message` |
 | Recursion | `ask_refuses_inside_a_job`, `ask_refuses_when_an_ancestor_is_a_running_job`, `config_set_refuses_inside_a_job`, `setup_and_argument_failures_have_their_own_codes` |
 | Delegate patch portability | `take_apply_from_a_subdirectory_applies_every_file` (POSIX shell), `delegate_take_applies_binary_files` (saved and generated patches) |
+| Working-tree snapshots of unstaged case-only renames | `working_tree_snapshots_keep_unstaged_case_only_renames` |
 | Delegate collection of case-only renames | `delegate_collects_case_only_file_and_directory_renames`, `delegate_collects_a_case_rename_with_a_precomposed_index` (case-insensitive volumes) |
 | Delegate text after worktree or branch cleanup | `delegate_text_handoff_survives_worktree_removal` |
 | Delegate continuation result | `delegate_continues_an_earlier_delegate_on_its_branch`, `a_net_empty_delegate_chain_has_no_take_command` |

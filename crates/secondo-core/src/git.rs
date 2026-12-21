@@ -562,7 +562,7 @@ fn snapshot_commit(
     let tmp = tmp_index.display().to_string();
     let env = [("GIT_INDEX_FILE", tmp.as_str())];
     if all {
-        git(root, &["add", "-A"], &env)?;
+        stage_working_tree(root, &env)?;
     }
     let tree = git_line(root, &["write-tree"], &env)?;
     let mut args = vec!["commit-tree", tree.as_str(), "-m", "secondo snapshot"];
@@ -1621,6 +1621,23 @@ fn stage_case_renames(worktree: &Path, precompose: bool, run: &RawGit<'_>) -> Re
     Ok(())
 }
 
+/// Stage the working tree into the index selected by `env`. Return whether
+/// Git ignores case, which delegate collection also uses to exclude copies.
+fn stage_working_tree(worktree: &Path, env: &[(&str, &str)]) -> Result<bool, String> {
+    git(worktree, &["add", "-A"], env).map_err(|e| format!("git add failed: {e}"))?;
+    let enabled = |key| {
+        git_line(worktree, &["config", "--bool", key], env).is_ok_and(|value| value == "true")
+    };
+    let ignore_case = enabled("core.ignoreCase");
+    if ignore_case {
+        let precompose = cfg!(target_os = "macos") && enabled("core.precomposeUnicode");
+        let run = |args: &[&str], input: Option<&[u8]>| git_raw(worktree, args, env, input);
+        stage_case_renames(worktree, precompose, &run)
+            .map_err(|e| format!("could not stage case-only renames: {e}"))?;
+    }
+    Ok(ignore_case)
+}
+
 /// After a delegate run: commit everything left in the worktree, point
 /// `branch` at the result, and write the diff from `start.base` to
 /// `diff_path`. Commits the backend made itself are kept.
@@ -1688,21 +1705,10 @@ pub fn collect_delegate(
             != "0"
             || start.git_dir.join("MERGE_HEAD").exists());
     let squash = own_commits_touch_links || copies;
-    run_wt(&["add", "-A"], &[]).map_err(|e| fail("git add failed", e))?;
-    let run_raw = |args: &[&str], input: Option<&[u8]>| -> Result<Vec<u8>, String> {
-        let envs = in_wt(&[]);
-        let envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        git_raw(wt, args, &envs, input)
-    };
-    let ignore_case =
-        run_wt(&["config", "--bool", "core.ignoreCase"], &[]).is_ok_and(|v| v.trim() == "true");
-    if ignore_case {
-        let precompose = cfg!(target_os = "macos")
-            && run_wt(&["config", "--bool", "core.precomposeUnicode"], &[])
-                .is_ok_and(|v| v.trim() == "true");
-        stage_case_renames(wt, precompose, &run_raw)
-            .map_err(|e| fail("could not collect case-only renames", e))?;
-    }
+    let envs = in_wt(&[]);
+    let envs: Vec<_> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let ignore_case = stage_working_tree(wt, &envs).map_err(internal)?;
+    let run_raw = |args: &[&str], input: Option<&[u8]>| git_raw(wt, args, &envs, input);
     // Copies from worktree_copy never go in the commit, even if the run
     // changed .gitignore. Nothing under them was tracked at the base.
     let mut left_out_under_copies = Vec::new();
