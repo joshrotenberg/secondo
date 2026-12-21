@@ -838,6 +838,10 @@ impl Supervisor {
     /// The `concurrency_limit` error, after waiting `waited` if given.
     fn full_error(&self, waited: Option<Duration>) -> ErrorInfo {
         let message = match (self.max_jobs(), waited) {
+            (1, Some(w)) => format!(
+                "1 job was still running after waiting {} s for it to end",
+                w.as_secs()
+            ),
             (n, Some(w)) => format!(
                 "{n} jobs were still running after waiting {} s for one to end",
                 w.as_secs()
