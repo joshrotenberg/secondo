@@ -1222,9 +1222,14 @@ impl Supervisor {
             Some(Value::String(_)) => {}
             _ => return envelope,
         }
-        let Some(commit) = result["commit"].as_str().map(str::to_owned) else {
+        let recorded_commit = result["commit"].as_str();
+        let Some(commit) = recorded_commit
+            .or_else(|| recovered_take_head(result))
+            .map(str::to_owned)
+        else {
             return envelope;
         };
+        let recovered = recorded_commit.is_none();
         let workspace = PathBuf::from(&job.workspace);
         let git_dir = result["repository"].as_str().map(PathBuf::from);
         let saved_patch = diff.clone();
@@ -1236,6 +1241,10 @@ impl Supervisor {
         else {
             return envelope;
         };
+        // A recovered branch's current tip cannot stand in for the expired head.
+        if recovered {
+            result["branch"] = Value::Null;
+        }
         let warning = if has_patch {
             use_saved_patch(result, &diff);
             "The collected commit is missing from the repository. Take uses the saved patch."
@@ -1784,6 +1793,21 @@ pub const CASE_ONLY_PATCH_WARNING: &str = "The changes include paths that differ
     Git apply can reject patches with those paths on a case-insensitive checkout. \
     For a case-only rename, use the cherry-pick option if it is listed, or apply the patch \
     in a case-sensitive checkout.";
+
+// A branch recovered after an interruption has no recorded `commit` for
+// pruning, but its Git diff command can still pin the head it was saved from.
+fn recovered_take_head(result: &Value) -> Option<&str> {
+    let [command] = result["take"].as_array()?.as_slice() else {
+        return None;
+    };
+    let (diff, _) = command.as_str()?.split_once(" | ")?;
+    let mut args = diff.strip_prefix("git diff ")?.split_whitespace().rev();
+    let head = args.next()?;
+    let base = result["chain_base"]
+        .as_str()
+        .or_else(|| result["base"].as_str())?;
+    (args.next()? == base).then_some(head)
+}
 
 fn saved_patch_available(path: &Path, expected_size: Option<u64>) -> bool {
     path.metadata().is_ok_and(|metadata| {
