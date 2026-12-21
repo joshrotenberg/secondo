@@ -6737,6 +6737,40 @@ async fn backends_explains_generic_client_defaults_and_fallback() {
 }
 
 #[tokio::test]
+async fn generic_client_mode_error_explains_a_working_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+
+    for mode in ["cross", "fresh"] {
+        for input in [
+            json!({"question": "Read the note", "mode": mode}),
+            json!({"question": "Read the note", "mode": mode, "backend": "claude"}),
+        ] {
+            let (result, is_error, _) = server.call("secondo_ask", input).await;
+            assert!(is_error, "{result}");
+            assert_eq!(result["error"]["code"], "invalid_argument", "{result}");
+            let message = result["error"]["message"].as_str().unwrap();
+            assert!(message.contains("Omit `mode`."), "{message}");
+            assert!(
+                message.contains("name a provider with `backend`"),
+                "{message}"
+            );
+        }
+    }
+
+    let (retried, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "Read the note", "backend": "claude"}),
+        )
+        .await;
+    assert!(!is_error, "{retried}");
+    assert_eq!(retried["job"]["state"], "completed", "{retried}");
+    assert_eq!(retried["job"]["backend"], "claude", "{retried}");
+    server.close().await;
+}
+
+#[tokio::test]
 async fn a_signed_out_default_gives_way_to_the_host_provider() {
     let dir = tempfile::tempdir().unwrap();
     work_repo(dir.path());
