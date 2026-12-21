@@ -714,7 +714,9 @@ mod tests {
         let fix = "fix the findings that hold up";
         let silent = review_request("target working_tree", fix, Report::Silent);
         assert!(
-            silent.contains(fix) && silent.contains("one short line"),
+            silent.contains(fix)
+                && silent.contains("one short line")
+                && silent.contains("do not describe them"),
             "{silent}"
         );
         assert!(

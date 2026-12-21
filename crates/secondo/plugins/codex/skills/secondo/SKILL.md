@@ -101,7 +101,9 @@ that job's branch.
   `secondo_backends`.
   - `silent`: act on the findings and give the review one short line in your
     reply, with its job ID and how many findings you fixed. Do not describe
-    the findings; the user can read them with `secondo_job_result`.
+    the findings; the user can read them with `secondo_job_result`. The one
+    exception is a finding you dismissed or left unfixed: name it and say
+    why, briefly.
   - `summary` (the default): say in a sentence or two what was found and what
     you are doing about it.
   - `discuss`: show the findings and ask the user before acting on them.
