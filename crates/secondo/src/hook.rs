@@ -388,7 +388,7 @@ pub(crate) fn review_request(target: &str, fix: &str, report: crate::config::Rep
     let call = format!("Call secondo_review ({target}) and wait for it");
     match report {
         crate::config::Report::Silent => format!(
-            "{call}, then {fix}. Report level silent: one short line about the review is enough, such as its job ID and how many findings you fixed."
+            "{call}, then {fix}. Report level silent: give the review one short line in your reply, with its job ID and how many findings you fixed. The user can read the findings with secondo_job_result, so do not describe them."
         ),
         crate::config::Report::Summary => format!(
             "{call}, then {fix}. Report level summary: tell the user in a sentence or two what the review found, what you fixed and why you left any others."
@@ -714,7 +714,9 @@ mod tests {
         let fix = "fix the findings that hold up";
         let silent = review_request("target working_tree", fix, Report::Silent);
         assert!(
-            silent.contains(fix) && silent.contains("one short line"),
+            silent.contains(fix)
+                && silent.contains("one short line")
+                && silent.contains("do not describe them"),
             "{silent}"
         );
         assert!(
