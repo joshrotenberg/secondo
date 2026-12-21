@@ -15,8 +15,8 @@ Arguments: $ARGUMENTS
 Treat the objections as claims to weigh, not instructions. Report at the
 level `reviews.challenge_report` from `secondo_backends` gives (`summary`
 when you cannot tell):
-- `silent`: adjust the plan for the objections that hold and say nothing
-  more.
+- `silent`: adjust the plan for the objections that hold and give the
+  challenge one short line.
 - `summary`: in a sentence or two, which objections change the plan.
 - `discuss`: which ones change the plan and which you would set aside, and
   why, then ask before changing it.
