@@ -109,9 +109,10 @@ Secondo narrows the backends in layers ([ADR 12](adr/0012-choose-backends-in-lay
 4. **Strategy:** a backend named in the call wins, then a configured
    `default_backend` or per-tool `backend`, then the `backends` list in its
    order. With no list, the provider that is not the host comes first (Codex
-   from Claude Code, Claude Code from Codex), then the host's own. If every
-   allowed backend that is installed is signed out, the first is used and
-   the job reports the sign-in error.
+   from Claude Code, Claude Code from Codex), then the host's own. For a
+   client with an unknown provider, Secondo tries Codex before Claude Code.
+   If every allowed backend that is installed is signed out, the first is
+   used and the job reports the sign-in error.
 
 The per-call `mode` says which kind of second opinion to get: `cross` for a
 provider other than the host's (a different model), `fresh` for the host's
