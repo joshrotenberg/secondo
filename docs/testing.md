@@ -32,8 +32,8 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 | Commands hidden from the agent | `slash_commands_call_real_tools_and_stay_visible_to_the_agent`, `both_plugins_ship_the_same_skill` |
 | Review input crashes | `binary_files_are_skipped_and_large_diffs_cut`, `symlinks_and_submodules_are_skipped`, `root_commit_diffs_against_the_empty_tree`, `findings_citing_lines_past_the_file_lose_their_lines`, `empty_working_tree_is_nothing_to_review` |
 | Output and rendering | `claude_garbage_is_returned_raw`, `non_utf8_backend_stdout_keeps_later_events_and_the_log`, `findings_text_that_is_not_json_is_raw`, `fenced_json_is_accepted`, `output_is_host_json_and_capped`, `an_oversized_diff_is_an_error_not_a_partial_patch`, `a_non_utf8_diff_reports_where_to_find_the_original_patch`, `a_review_diff_cut_inside_utf8_can_still_be_read`, `approved_reviews_render_nonblocking_findings`, `lists_tools_with_output_schemas` |
-| Malformed structured findings | `malformed_findings_are_raw_without_a_structured_verdict` |
 | Bounded job logs | `job_log_keeps_complete_lines_and_reports_when_none_fit` |
+| Malformed structured findings | `malformed_findings_are_raw_without_a_structured_verdict` |
 | CI broken by CLI releases | `unreadable_version_is_a_problem_not_a_failure`, `versions_below_the_minimum_are_too_old`, `parses_claude_version`, `parses_codex_version`, `unreadable_output_is_unknown_with_the_cli_message` |
 | Recursion | `ask_refuses_inside_a_job`, `ask_refuses_when_an_ancestor_is_a_running_job`, `config_set_refuses_inside_a_job`, `setup_and_argument_failures_have_their_own_codes` |
 | Delegate patch portability | `take_apply_from_a_subdirectory_applies_every_file` (POSIX shell), `delegate_take_applies_binary_files` (saved and generated patches), `pruned_take_applies_the_relocated_patch_from_a_subdirectory` (state move and shell quoting) |
