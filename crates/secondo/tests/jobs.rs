@@ -6702,6 +6702,41 @@ async fn a_pinned_backend_that_is_missing_is_reported_as_missing() {
 }
 
 #[tokio::test]
+async fn backends_explains_generic_client_defaults_and_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let claude_dir = dir.path().join("claude-home").display().to_string();
+    let mut server = Server::start(
+        dir.path(),
+        &claude_script(),
+        &codex_script(),
+        &[("CLAUDE_CONFIG_DIR", &claude_dir)],
+    )
+    .await;
+
+    let (initial, is_error, _) = server.call("secondo_backends", json!({})).await;
+    assert!(!is_error, "{initial}");
+    let default = &initial["selection"]["default"];
+    assert_eq!(default["backend"], "codex", "{default}");
+    let reason = default["reason"].as_str().unwrap();
+    assert!(reason.contains("client provider is unknown"), "{reason:?}");
+    assert!(reason.contains("Codex before Claude Code"), "{reason:?}");
+
+    std::fs::write(
+        dir.path().join("secondo-fake-codex.script"),
+        format!("#version codex-cli 0.177.4\n#signed-out\n{CODEX_FIXTURE}"),
+    )
+    .unwrap();
+    let (fallback, is_error, _) = server.call("secondo_backends", json!({})).await;
+    assert!(!is_error, "{fallback}");
+    let default = &fallback["selection"]["default"];
+    assert_eq!(default["backend"], "claude", "{default}");
+    let reason = default["reason"].as_str().unwrap();
+    assert!(reason.contains("Codex before Claude Code"), "{reason:?}");
+    assert!(reason.contains("codex is signed out"), "{reason:?}");
+    server.close().await;
+}
+
+#[tokio::test]
 async fn a_signed_out_default_gives_way_to_the_host_provider() {
     let dir = tempfile::tempdir().unwrap();
     work_repo(dir.path());

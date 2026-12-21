@@ -1434,6 +1434,11 @@ pub(crate) async fn default_choice(
                     why.push("it is the provider that is not the host".into());
                 } else if relation(host, kind) == Some("fresh") {
                     why.push("the host's own provider, in a fresh context".into());
+                } else {
+                    why.push(
+                        "the client provider is unknown, so Secondo tries Codex before Claude Code"
+                            .into(),
+                    );
                 }
                 if mode != Mode::Any {
                     why.push(format!(
