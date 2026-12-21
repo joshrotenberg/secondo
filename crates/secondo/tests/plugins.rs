@@ -180,6 +180,103 @@ fn both_plugins_ship_the_same_skill() {
 }
 
 #[test]
+fn both_plugins_validate_the_same_way() {
+    let plugins = root().join("crates/secondo/plugins");
+    let claude = text(&plugins.join("claude/commands/validate.md"));
+    let codex = text(&plugins.join("codex/skills/secondo-validate/SKILL.md"));
+    assert!(codex.starts_with("---\nname: secondo-validate\ndescription: "));
+    let (_, a) = claude.split_once("\n---\n\n").unwrap();
+    let (_, b) = codex.split_once("\n---\n\n# secondo validate\n\n").unwrap();
+    assert_eq!(a, b, "the validate command and skill differ");
+}
+
+/// The shell block in the validate command, run as an agent runs it: the
+/// Stop hook asks for a review, and the user's state is not touched.
+#[cfg(unix)]
+#[test]
+fn the_validate_hook_check_gets_a_review_request() {
+    let command = text(&root().join("crates/secondo/plugins/claude/commands/validate.md"));
+    let (_, block) = command.split_once("   ```bash\n").unwrap();
+    let (block, _) = block.split_once("   ```\n").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::write(repo.join("calc.py"), "def add(a, b):\n    return a + b\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "x",
+        ],
+    ] {
+        let ok = Command::new("git")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .current_dir(&repo)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_COMMON_DIR")
+            .status();
+        assert!(ok.unwrap().success());
+    }
+    let bin_dir = Path::new(env!("CARGO_BIN_EXE_secondo")).parent().unwrap();
+    let path = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = |trigger: &str| {
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, format!("[review]\ntrigger = \"{trigger}\"\n")).unwrap();
+        let out = Command::new("sh")
+            .args(["-c", block])
+            .env("PATH", &path)
+            .env("REPO", &repo)
+            .env("LINES_NEEDED", "20")
+            .env("SECONDO_CONFIG", &config)
+            .env("SECONDO_STATE_DIR", dir.path().join("user-state"))
+            .env("TMPDIR", dir.path())
+            .env_remove("SECONDO_DEPTH")
+            .env_remove("SECONDO_DISABLE")
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let out = run("auto");
+    assert!(out.contains(r#""decision":"block""#), "{out}");
+    assert!(out.contains("secondo_review"), "{out}");
+    assert_eq!(run("manual"), "");
+    // With no temporary directory it stops before it runs secondo. macOS's
+    // mktemp falls back to another directory, so a stub stands in for it.
+    let stub = dir.path().join("mktemp");
+    std::fs::write(&stub, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let out = Command::new("sh")
+        .args(["-c", block])
+        .env("PATH", format!("{}:{path}", dir.path().display()))
+        .env("REPO", &repo)
+        .env("LINES_NEEDED", "20")
+        .env("SECONDO_STATE_DIR", dir.path().join("user-state"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!dir.path().join("user-state").exists());
+}
+
+#[test]
 fn slash_commands_call_real_tools_and_stay_visible_to_the_agent() {
     let tools = tools();
     let dir = root().join("crates/secondo/plugins/claude/commands");
