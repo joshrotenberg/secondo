@@ -4,8 +4,9 @@
 //! database, prints at most 8 KiB and exits 0 whatever happens. It never
 //! starts a model process and never writes the host's env file.
 
-use std::collections::HashMap;
-use std::io::{Read as _, Write as _};
+use std::collections::{HashMap, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
+use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -19,6 +20,8 @@ use secondo_hooks::{
 
 /// The most event JSON read from stdin.
 const MAX_EVENT_BYTES: u64 = 1024 * 1024;
+
+const FINGERPRINT_BUFFER_BYTES: usize = 64 * 1024;
 
 /// A hook that takes longer than this exits without output.
 const HARD_CAP: Duration = Duration::from_secs(2);
@@ -708,8 +711,7 @@ fn fingerprint_status(top: &Path, status: &[u8]) -> Option<String> {
     }
     // Only compared with the last value this binary stored, so the
     // standard hasher is enough; an upgrade costs at most one extra gate.
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = DefaultHasher::new();
     status.hash(&mut hasher);
     if !case_renames.is_empty() {
         case_renames.hash(&mut hasher);
@@ -719,6 +721,7 @@ fn fingerprint_status(top: &Path, status: &[u8]) -> Option<String> {
     // marker, so it never hides edits to the others.
     // Split without filtering first: a rename's old path follows it as its
     // own field and may be as short as one byte.
+    let mut buffer = [0; FINGERPRINT_BUFFER_BYTES];
     let mut entries = status.split(|b| *b == 0).filter(|e| !e.is_empty());
     while let Some(entry) = entries.next() {
         if entry.len() > 1 && (entry[0] == b'R' || entry[0] == b'C') {
@@ -728,12 +731,40 @@ fn fingerprint_status(top: &Path, status: &[u8]) -> Option<String> {
             continue;
         }
         let path = top.join(String::from_utf8_lossy(&entry[3..]).as_ref());
-        match std::fs::read(&path) {
-            Ok(bytes) => bytes.hash(&mut hasher),
-            Err(_) => 0u8.hash(&mut hasher),
+        let contents = std::fs::File::open(&path).and_then(|file| {
+            let len = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
+            hash_file_contents(file, len, &mut buffer, &mut hasher)
+        });
+        if contents.is_err() {
+            0u8.hash(&mut hasher);
         }
     }
     Some(format!("{:016x}", hasher.finish()))
+}
+
+fn hash_file_contents(
+    mut file: impl Read,
+    len: usize,
+    buffer: &mut [u8; FINGERPRINT_BUFFER_BYTES],
+    hasher: &mut DefaultHasher,
+) -> io::Result<()> {
+    // Preserve the previous byte-slice hash, including its length prefix.
+    // Commit the hash state only after a complete read at that length.
+    let mut updated = hasher.clone();
+    len.hash(&mut updated);
+    let mut remaining = len;
+    while remaining != 0 {
+        let size = remaining.min(buffer.len());
+        let chunk = &mut buffer[..size];
+        file.read_exact(chunk)?;
+        updated.write(chunk);
+        remaining -= size;
+    }
+    if file.read(&mut buffer[..1])? != 0 {
+        return Err(io::Error::other("file grew while fingerprinting"));
+    }
+    *hasher = updated;
+    Ok(())
 }
 
 fn announce(
@@ -768,6 +799,43 @@ fn now_ms() -> i64 {
 mod tests {
     use super::*;
     use crate::config::Report;
+
+    #[test]
+    fn working_tree_fingerprint_matches_the_previous_file_hash() {
+        let contents: Vec<_> = (0..2 * FINGERPRINT_BUFFER_BYTES + 17)
+            .map(|n| (n % 251) as u8)
+            .collect();
+        let mut buffer = [0; FINGERPRINT_BUFFER_BYTES];
+        let mut old = DefaultHasher::new();
+        b"?? notes.txt\0".hash(&mut old);
+        let mut new = old.clone();
+        for len in [
+            0,
+            1,
+            FINGERPRINT_BUFFER_BYTES - 1,
+            FINGERPRINT_BUFFER_BYTES,
+            FINGERPRINT_BUFFER_BYTES + 1,
+            contents.len(),
+        ] {
+            let bytes = &contents[..len];
+            bytes.hash(&mut old);
+            hash_file_contents(bytes, len, &mut buffer, &mut new).unwrap();
+            assert_eq!(new.finish(), old.finish(), "file length {len}");
+        }
+    }
+
+    #[test]
+    fn working_tree_fingerprint_discards_a_partial_file_hash() {
+        let contents = vec![b'a'; FINGERPRINT_BUFFER_BYTES + 1];
+        let mut buffer = [0; FINGERPRINT_BUFFER_BYTES];
+        let mut hasher = DefaultHasher::new();
+        b"?? notes.txt\0".hash(&mut hasher);
+        let original = hasher.finish();
+        for len in [contents.len() - 1, contents.len() + 1] {
+            assert!(hash_file_contents(&contents[..], len, &mut buffer, &mut hasher).is_err());
+            assert_eq!(hasher.finish(), original);
+        }
+    }
 
     #[test]
     fn a_reflog_entry_counts_when_git_commit_made_head() {
