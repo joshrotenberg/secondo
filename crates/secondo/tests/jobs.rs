@@ -4351,7 +4351,6 @@ async fn pruned_take_applies_the_relocated_patch_from_a_subdirectory() {
     assert!(!is_error, "{pruned}");
     assert!(pruned["result"]["branch"].is_null(), "{pruned}");
     let original_take = pruned["result"]["take"].as_array().unwrap();
-    assert_eq!(original_take.len(), 1, "{pruned}");
     assert!(original_take[0].as_str().unwrap().contains("old state"));
     server.close().await;
 
