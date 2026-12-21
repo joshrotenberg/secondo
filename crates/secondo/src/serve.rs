@@ -522,8 +522,8 @@ pub fn router(app: Arc<App>) -> McpRouter {
              work with untracked files (default), staged changes, the branch against a base, \
              or one commit. The backend reads a snapshot in a temporary worktree, so edits made \
              meanwhile do not change what is reviewed. Returns a verdict and findings with \
-             severity, file and lines, plus coverage: files reviewed, files skipped and why, \
-             and whether the diff was cut. Holds up to wait_seconds like secondo_ask.",
+             severity, file and lines, input coverage, and reviewer-reported coverage gaps. \
+             Input coverage records files in the diff, skips and truncation. Holds up to wait_seconds like secondo_ask.",
         )
         .read_only()
         .output_schema_for::<Envelope>()
@@ -1828,6 +1828,13 @@ pub(crate) fn render_markdown(envelope: &Envelope, supervisor: Option<&Superviso
             render_delegate_handoff(&mut out, result);
         }
         render_findings(&mut out, result);
+        if envelope
+            .job
+            .as_ref()
+            .is_some_and(|job| job.kind == "review")
+        {
+            render_reviewer_gaps(&mut out, result);
+        }
     }
     if let Some(raw) = &envelope.raw {
         let _ = writeln!(out, "\nUnparsed backend output:\n\n```\n{raw}\n```");
@@ -2083,6 +2090,26 @@ fn render_findings(out: &mut String, result: &serde_json::Value) {
     }
 }
 
+fn render_reviewer_gaps(out: &mut String, result: &serde_json::Value) {
+    match secondo_backends::findings::reported_coverage_gaps(result) {
+        Some([]) => {
+            let _ = writeln!(out, "\nThe reviewer reported no coverage gaps.");
+        }
+        Some(gaps) => {
+            let _ = writeln!(out, "\n**Reviewer-reported coverage gaps**");
+            for gap in gaps {
+                let path = code_span(gap["path"].as_str().unwrap_or_default());
+                let status = gap["status"].as_str().unwrap_or_default();
+                let reason = gap["reason"].as_str().unwrap_or_default();
+                let _ = writeln!(out, "- {path} ({status}). {reason}");
+            }
+        }
+        None => {
+            let _ = writeln!(out, "\nReviewer-reported coverage is unknown.");
+        }
+    }
+}
+
 fn code_name(code: ErrorCode) -> String {
     serde_json::to_value(code)
         .ok()
@@ -2153,6 +2180,28 @@ mod tests {
         assert!(
             text.contains("**f-1 low** `retry.rs:12`: Cover the retry boundary"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn reviewer_coverage_distinguishes_unknown_from_no_reported_gaps() {
+        for result in [
+            json!({}),
+            json!({"coverage_gaps": null}),
+            json!({"coverage_gaps": [{"path": "test.txt", "status": "unknown", "reason": "?"}]}),
+        ] {
+            let mut out = String::new();
+            render_reviewer_gaps(&mut out, &result);
+            assert!(
+                out.contains("Reviewer-reported coverage is unknown."),
+                "{out}"
+            );
+        }
+        let mut out = String::new();
+        render_reviewer_gaps(&mut out, &json!({"coverage_gaps": []}));
+        assert!(
+            out.contains("The reviewer reported no coverage gaps."),
+            "{out}"
         );
     }
 

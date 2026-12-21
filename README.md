@@ -114,7 +114,7 @@ independent read. See
 | `secondo_backends` | Installed backends, versions, sign-in state and the `secondo doctor` setup report. Free. |
 | `secondo_config` | Shows each setting and the file it comes from; with `set`, changes one. Free. |
 | `secondo_ask` | Read-only question or second opinion. |
-| `secondo_review` | Reviews the working tree, staged changes, a branch or a commit. Returns findings and coverage. |
+| `secondo_review` | Reviews the working tree, staged changes, a branch or a commit. Returns findings, input coverage and any reviewer-reported gaps. |
 | `secondo_challenge` | Argues against a plan, a decision, files or a diff. |
 | `secondo_delegate` | Experimental. Does a task in a temporary worktree and returns a branch and a diff. |
 | `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free. |

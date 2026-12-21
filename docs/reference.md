@@ -203,7 +203,17 @@ tree untouched), checks it out in a detached worktree under the state
 directory, and removes the worktree when the job ends. The diff goes to a file
 in the job directory; past `max_diff_bytes` (default 1 MiB) it is cut and
 `coverage.truncated` is set. Binary files, symlinks and submodules are listed
-in `coverage.files_skipped` with the reason. Both backends return the same
+in `coverage.files_skipped` with the reason. `coverage.files_reviewed` lists
+files represented in the prepared diff, including a file represented by a
+partial hunk when the diff was cut.
+
+A structured review can report its own coverage gaps in `coverage_gaps`.
+Each entry gives a repository-relative `path`, a `status` of `partial` or
+`unexamined`, and a short `reason`. An empty array means the reviewer
+reported no gaps. An absent or null report leaves reviewer coverage unknown,
+including results from the native reviewer.
+
+Both backends return the same
 findings schema: `verdict`, `summary`, and findings with `severity`
 (`critical`, `high`, `medium`, `low`), `confidence`, `verified`, `file`, lines,
 `body` and `recommendation`, each with an `id` and a `fingerprint` that secondo
