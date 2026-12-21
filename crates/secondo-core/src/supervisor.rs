@@ -1377,8 +1377,13 @@ impl Supervisor {
         .ok()
         .flatten()
         .unwrap_or_else(|| {
+            let phase = if parser_panicked {
+                "while reading stdout"
+            } else {
+                "while finishing"
+            };
             let message = format!(
-                "the backend output parser panicked. See secondo://jobs/{}/log for its output",
+                "the backend output parser panicked {phase}. Raw backend stdout is at secondo://jobs/{}/log",
                 info.id
             );
             let mut failure = Parsed {
@@ -1952,6 +1957,12 @@ mod state_dir_tests {
             let error = failure.error.as_ref().unwrap();
             assert_eq!(error.code, ErrorCode::Internal);
             assert!(error.message.contains("output parser"), "{error:?}");
+            let stage = if phase == "finish" {
+                "finishing"
+            } else {
+                "reading stdout"
+            };
+            assert!(error.message.contains(stage), "{error:?}");
             assert!(
                 error
                     .message
