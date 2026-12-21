@@ -1015,6 +1015,7 @@ impl Supervisor {
             .get(id)
             .map(|h| (h.done.clone(), h.progress.clone(), Arc::clone(&h.session)));
         if let Some((mut done, mut progress, session)) = handle {
+            let mut progress_open = true;
             loop {
                 if let Some(envelope) = done.borrow_and_update().clone() {
                     return Ok(envelope);
@@ -1025,10 +1026,10 @@ impl Supervisor {
                             break;
                         }
                     }
-                    changed = progress.changed() => {
-                        if changed.is_ok()
-                            && let Some(message) = progress.borrow_and_update().clone()
-                        {
+                    changed = progress.changed(), if progress_open => {
+                        if changed.is_err() {
+                            progress_open = false;
+                        } else if let Some(message) = progress.borrow_and_update().clone() {
                             on_progress(message);
                         }
                     }
@@ -1649,16 +1650,20 @@ fn pruned_envelope(record: &JobRecord, diff: &Path, deleted: bool) -> Option<Env
 mod state_dir_tests {
     use super::*;
 
-    #[tokio::test]
-    async fn wait_deadline_returns_a_terminal_envelope_before_notification() {
-        let dir = tempfile::tempdir().unwrap();
-        let sup = Supervisor::open(SupervisorConfig::new(dir.path().join("state"))).unwrap();
+    fn waiting_job(
+        sup: &Supervisor,
+        workspace: &Path,
+    ) -> (
+        JobInfo,
+        watch::Sender<Option<Envelope>>,
+        watch::Sender<Option<String>>,
+    ) {
         let info = JobInfo {
             id: sup.new_job_id(),
             kind: "review".to_string(),
             state: JobState::Running,
             backend: "claude".to_string(),
-            workspace: dir.path().display().to_string(),
+            workspace: workspace.display().to_string(),
             resolved: Resolved::default(),
             session: None,
             host_session: None,
@@ -1671,8 +1676,6 @@ mod state_dir_tests {
                 .unwrap()
         );
 
-        // Completion writes the database before removing the handle and
-        // publishing the envelope. Keep both senders open at that point.
         let (done_tx, done) = watch::channel(None);
         let (progress_tx, progress) = watch::channel(None);
         sup.lock_running().insert(
@@ -1684,6 +1687,16 @@ mod state_dir_tests {
                 session: Arc::new(Mutex::new(None)),
             },
         );
+        (info, done_tx, progress_tx)
+    }
+
+    #[tokio::test]
+    async fn wait_deadline_returns_a_terminal_envelope_before_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        let sup = Supervisor::open(SupervisorConfig::new(dir.path().join("state"))).unwrap();
+        // Completion writes the database before removing the handle and
+        // publishing the envelope. Keep both senders open at that point.
+        let (info, done_tx, progress_tx) = waiting_job(&sup, dir.path());
         let failure = finished(
             &info,
             Instant::now(),
@@ -1701,6 +1714,72 @@ mod state_dir_tests {
         let outcome = sup.wait(&info.id, Duration::ZERO, |_| {}).await.unwrap();
         drop((done_tx, progress_tx));
         assert_eq!(outcome, failure);
+    }
+
+    #[tokio::test]
+    async fn a_closed_progress_channel_only_wakes_for_the_result() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        #[derive(Default)]
+        struct TestWake(AtomicBool);
+
+        impl Wake for TestWake {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sup = Supervisor::open(SupervisorConfig::new(dir.path().join("state"))).unwrap();
+        let (info, done_tx, progress_tx) = waiting_job(&sup, dir.path());
+        progress_tx.send(Some("collecting".to_string())).unwrap();
+        drop(progress_tx);
+
+        // Spawn to give the waiter a cooperative budget. A loop on the
+        // closed channel exhausts that budget and reschedules itself.
+        tokio::spawn(async move {
+            let woke = Arc::new(TestWake::default());
+            let waker = Waker::from(Arc::clone(&woke));
+            let completion = finished(
+                &info,
+                Instant::now(),
+                JobState::Completed,
+                Parsed::default(),
+            );
+            let mut messages = Vec::new();
+            {
+                let mut wait = std::pin::pin!(sup.wait(&info.id, Duration::from_secs(60), |m| {
+                    messages.push(m);
+                }));
+                assert!(
+                    wait.as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                // Tokio delivers a cooperative wake after the task yields.
+                tokio::task::yield_now().await;
+                assert!(
+                    !woke.0.load(Ordering::Relaxed),
+                    "a closed progress channel woke the waiter"
+                );
+
+                sup.db.finish(&completion, now_ms()).unwrap();
+                done_tx.send(Some(completion.clone())).unwrap();
+                assert!(woke.0.load(Ordering::Relaxed));
+                assert_eq!(
+                    wait.as_mut().poll(&mut Context::from_waker(&waker)),
+                    Poll::Ready(Ok(completion))
+                );
+            }
+            assert_eq!(messages, ["collecting"]);
+        })
+        .await
+        .unwrap();
     }
 
     /// The default idle limit outlasts a Codex review that reasons for
