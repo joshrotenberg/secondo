@@ -94,6 +94,9 @@ resumes that job's backend session in a fresh worktree at the same path
 (Claude Code finds a session by its directory), starting from the earlier
 result. The new work goes on a new branch on top of the earlier one; the
 result names `continued_from`, and its `take` brings in the whole chain.
+If a continuation restores the chain's starting tree, the result keeps the
+branch and per-job diff. Its `take` is null and `take_note` explains that the
+chain has no net changes to apply.
 The backend and workspace come from the earlier job, and `base` and
 `include_uncommitted` do not apply. Delegate jobs keep their backend session for
 this, so they show up in the CLI's own session list.

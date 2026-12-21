@@ -4267,6 +4267,80 @@ fn resolved(path: &Path) -> std::path::PathBuf {
 }
 
 #[tokio::test]
+async fn a_net_empty_delegate_chain_has_no_take_command() {
+    for (include_uncommitted, original) in [(true, "The answer is 42."), (false, "draft")] {
+        let dir = tempfile::tempdir().unwrap();
+        let work = work_repo(dir.path());
+        let codex =
+            format!("#version codex-cli 0.177.4\n#write notes.txt=first pass\n{CODEX_FIXTURE}");
+        let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+        let (first, is_error, _) = server
+            .call(
+                "secondo_delegate",
+                json!({"task": "first", "include_uncommitted": include_uncommitted}),
+            )
+            .await;
+        assert!(!is_error, "{first}");
+        let first_id = first["job"]["id"].as_str().unwrap();
+        assert!(first["result"]["take"].is_array(), "{first}");
+
+        std::fs::write(
+            dir.path().join("secondo-fake-codex.script"),
+            format!("#version codex-cli 0.177.4\n#write notes.txt={original}\n{CODEX_FIXTURE}"),
+        )
+        .unwrap();
+        let (undo, is_error, _) = server
+            .call(
+                "secondo_delegate",
+                json!({"task": "undo the first pass", "continue_from": first_id}),
+            )
+            .await;
+        assert!(!is_error, "{undo}");
+        let result = &undo["result"];
+        let branch = result["branch"].as_str().unwrap();
+        let base = first["result"]["base"].as_str().unwrap();
+        assert_eq!(
+            git(&work, &["rev-parse", &format!("{branch}^{{tree}}")]),
+            git(&work, &["rev-parse", &format!("{base}^{{tree}}")]),
+        );
+        assert_eq!(result["base"], first["result"]["commit"]);
+        assert_eq!(result["changed_files"], json!(["notes.txt"]));
+        let (resource, _) = server
+            .request("resources/read", json!({"uri": result["diff"]}))
+            .await;
+        let diff = resource["contents"][0]["text"].as_str().unwrap();
+        assert!(diff.contains(&format!("\n+{original}\n")), "{diff}");
+        let note = "The delegate chain has no net changes to apply against its starting tree.";
+        assert!(
+            result["take"].is_null(),
+            "a net-empty chain offered a take command: {result}"
+        );
+        assert_eq!(result["take_note"], note);
+        assert_eq!(
+            std::fs::read_to_string(work.join("notes.txt")).unwrap(),
+            "The answer is 42.\n"
+        );
+        server.close().await;
+
+        // Expiring the branches must preserve the cumulative no-op.
+        let state = dir.path().join("state");
+        rusqlite::Connection::open(state.join("state.db"))
+            .unwrap()
+            .execute("UPDATE jobs SET finished_at = 1", [])
+            .unwrap();
+        let sup =
+            secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state)).unwrap();
+        let cleanup = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
+        assert_eq!(cleanup.branches_deleted, 2, "{cleanup:?}");
+        let id = undo["job"]["id"].as_str().unwrap();
+        let stored = sup.record(id).unwrap().envelope.unwrap().result.unwrap();
+        assert!(stored["branch"].is_null(), "{stored}");
+        assert!(stored["take"].is_null(), "{stored}");
+        assert_eq!(stored["take_note"], note);
+    }
+}
+
+#[tokio::test]
 async fn delegate_continues_an_earlier_delegate_on_its_branch() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
