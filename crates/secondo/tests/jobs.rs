@@ -3142,6 +3142,52 @@ async fn an_oversized_diff_is_an_error_not_a_partial_patch() {
 }
 
 #[tokio::test]
+async fn a_non_utf8_diff_reports_where_to_find_the_original_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    std::fs::write(work.join(".gitattributes"), "legacy.txt diff\n").unwrap();
+    std::fs::write(work.join("legacy.txt"), b"legacy byte \xe9\n").unwrap();
+    git(&work, &["add", ".gitattributes", "legacy.txt"]);
+    git(&work, &["commit", "-qm", "add legacy text"]);
+    let codex = format!("#version codex-cli 0.177.4\n#write legacy.txt=ASCII now\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "replace the legacy text", "include_uncommitted": false}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    let id = envelope["job"]["id"].as_str().unwrap();
+    let path = dir
+        .path()
+        .join("state")
+        .join("jobs")
+        .join(id)
+        .join("diff.patch");
+    let patch = std::fs::read(&path).unwrap();
+    assert!(patch.len() < 1024 * 1024);
+    assert!(std::str::from_utf8(&patch).is_err());
+    git(&work, &["apply", "--check", path.to_str().unwrap()]);
+
+    let response = server
+        .raw_request(
+            "resources/read",
+            json!({"uri": format!("secondo://jobs/{id}/diff")}),
+        )
+        .await;
+    assert!(response.get("result").is_none(), "{response}");
+    assert_eq!(response["error"]["code"], -32602, "{response}");
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("UTF-8") && message.contains(&path.display().to_string()),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), patch);
+    server.close().await;
+}
+
+#[tokio::test]
 async fn delegate_from_a_subdirectory_runs_there() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
