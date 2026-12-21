@@ -852,6 +852,98 @@ async fn review_returns_findings_and_removes_the_worktree() {
 }
 
 #[tokio::test]
+async fn working_tree_snapshots_keep_unstaged_case_only_renames() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    git(&work, &["restore", "--", "notes.txt"]);
+    std::fs::write(work.join("SAMPLE.txt"), "committed note\n").unwrap();
+    git(&work, &["add", "SAMPLE.txt"]);
+    git(&work, &["commit", "-qm", "add the sample"]);
+    let head = git(&work, &["rev-parse", "HEAD"]);
+    if work.join("sample.txt").is_file() {
+        git(&work, &["config", "core.ignoreCase", "true"]);
+    }
+    std::fs::rename(work.join("SAMPLE.txt"), work.join("temporary.txt")).unwrap();
+    std::fs::rename(work.join("temporary.txt"), work.join("sample.txt")).unwrap();
+    let caller_index = std::fs::read(work.join(".git/index")).unwrap();
+
+    let codex = format!("#version codex-cli 0.177.4\n{CODEX_REVIEW}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (staged, is_error, _) = server
+        .call(
+            "secondo_review",
+            json!({"target": "staged", "backend": "codex"}),
+        )
+        .await;
+    assert!(is_error, "{staged}");
+    assert_eq!(staged["error"]["code"], "nothing_to_review");
+
+    let (review, is_error, _) = server
+        .call(
+            "secondo_review",
+            json!({"target": "working_tree", "backend": "codex"}),
+        )
+        .await;
+    assert!(!is_error, "{review}");
+    assert_eq!(
+        review["result"]["coverage"]["files_reviewed"],
+        json!(["SAMPLE.txt", "sample.txt"]),
+        "{review}"
+    );
+    let id = review["job"]["id"].as_str().unwrap();
+    let (diff, _) = server
+        .request(
+            "resources/read",
+            json!({"uri": format!("secondo://jobs/{id}/diff")}),
+        )
+        .await;
+    let diff = diff["contents"][0]["text"].as_str().unwrap();
+    assert!(
+        diff.contains("--- a/SAMPLE.txt") && diff.contains("+++ b/sample.txt"),
+        "{diff}"
+    );
+
+    let codex =
+        format!("#version codex-cli 0.177.4\n#write report.txt=Delegate report\n{CODEX_FIXTURE}");
+    std::fs::write(dir.path().join("secondo-fake-codex.script"), codex).unwrap();
+    let (delegate, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({
+                "task": "write the report", "backend": "codex", "include_uncommitted": true
+            }),
+        )
+        .await;
+    assert!(!is_error, "{delegate}");
+    let result = &delegate["result"];
+    assert_eq!(result["includes_uncommitted"], true, "{result}");
+    assert_eq!(result["changed_files"], json!(["report.txt"]), "{result}");
+    let branch = result["branch"].as_str().unwrap();
+    assert_eq!(
+        git(&work, &["ls-tree", "-r", "--name-only", branch]).trim(),
+        "notes.txt\nreport.txt\nsample.txt"
+    );
+    assert_eq!(
+        git(&work, &["show", &format!("{branch}:sample.txt")]).trim(),
+        "committed note"
+    );
+
+    assert_eq!(
+        std::fs::read(work.join(".git/index")).unwrap(),
+        caller_index
+    );
+    assert_eq!(git(&work, &["rev-parse", "HEAD"]), head);
+    let names: Vec<_> = std::fs::read_dir(&work)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(names.contains(&"sample.txt".into()) && !names.contains(&"SAMPLE.txt".into()));
+    assert!(!work.join("report.txt").exists());
+    assert_eq!(worktrees_left(dir.path()), 0);
+    server.close().await;
+}
+
+#[tokio::test]
 async fn review_with_no_changes_is_nothing_to_review() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
