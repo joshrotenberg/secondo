@@ -127,9 +127,9 @@ pub(crate) fn pack_paths(
             continue;
         }
         if total >= MAX_TOTAL_BYTES {
-            warnings.push(format!(
-                "context_paths: {p} left out; the files passed the 1 MiB total"
-            ));
+            let warning = format!("context_paths: {p} left out; the files passed the 1 MiB total");
+            let _ = writeln!(text, "\n[{warning}]");
+            warnings.push(warning);
             continue;
         }
         let limit = MAX_FILE_BYTES.min(MAX_TOTAL_BYTES - total);
@@ -149,20 +149,22 @@ pub(crate) fn pack_paths(
         // Lossy decoding can expand invalid sequences, so cap the decoded text.
         let decoded = String::from_utf8_lossy(&bytes);
         let content = &decoded[..floor_char_boundary(&decoded, limit)];
-        if content.len() < decoded.len() {
-            let budget = if limit.is_multiple_of(1024) {
-                format!("{} KiB", limit / 1024)
-            } else {
-                format!("{limit} bytes")
-            };
-            warnings.push(format!("context_paths: {p} was cut at {budget}"));
-        }
         total += content.len();
         let _ = write!(text, "\n--- {p} ---\n{content}");
         if !content.ends_with('\n') {
             text.push('\n');
         }
         let _ = writeln!(text, "--- end of {p} ---");
+        if content.len() < decoded.len() {
+            let budget = if limit.is_multiple_of(1024) {
+                format!("{} KiB", limit / 1024)
+            } else {
+                format!("{limit} bytes")
+            };
+            let warning = format!("context_paths: {p} was cut at {budget}");
+            let _ = writeln!(text, "[{warning}]");
+            warnings.push(warning);
+        }
     }
     Ok((text, warnings))
 }

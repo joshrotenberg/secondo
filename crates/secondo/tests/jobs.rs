@@ -1566,6 +1566,47 @@ async fn from_job_and_context_paths_reach_the_prompt() {
 }
 
 #[tokio::test]
+async fn context_file_budget_omissions_reach_the_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let work = dir.path().join("work");
+    let full = "x".repeat(256 * 1024);
+    std::fs::write(work.join("plan.txt"), format!("{full}\nFinal condition\n")).unwrap();
+    for path in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(work.join(path), &full).unwrap();
+    }
+    std::fs::write(work.join("notes.txt"), "Extra notes\n").unwrap();
+
+    let (result, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({
+                "question": "Review the supplied plan and notes",
+                "backend": "claude",
+                "context_paths": ["plan.txt", "a.txt", "b.txt", "c.txt", "notes.txt"]
+            }),
+        )
+        .await;
+    assert!(!is_error, "{result}");
+    let clipped = "context_paths: plan.txt was cut at 256 KiB";
+    let skipped = "context_paths: notes.txt left out; the files passed the 1 MiB total";
+    assert_eq!(result["warnings"], json!([clipped, skipped]));
+
+    let prompt = server.file("secondo-fake-claude.stdin").unwrap();
+    assert!(
+        prompt.contains(&format!("--- end of plan.txt ---\n[{clipped}]")),
+        "the backend should be told that plan.txt was clipped"
+    );
+    assert!(
+        prompt.contains(&format!("[{skipped}]")),
+        "the backend should be told that notes.txt was skipped"
+    );
+    assert!(!prompt.contains("Final condition"));
+    assert!(!prompt.contains("Extra notes"));
+    server.close().await;
+}
+
+#[tokio::test]
 async fn from_job_refreshes_a_pruned_delegate_handoff() {
     let dir = tempfile::tempdir().unwrap();
     work_repo(dir.path());
