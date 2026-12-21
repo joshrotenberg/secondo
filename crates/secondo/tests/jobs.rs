@@ -34,7 +34,12 @@ fn exe_name(name: &str) -> String {
 /// Copy the secondo binary as a fake backend with the given script.
 fn fake(dir: &Path, name: &str, script: &str) -> PathBuf {
     let path = dir.join(exe_name(&format!("secondo-fake-{name}")));
-    std::fs::copy(env!("CARGO_BIN_EXE_secondo"), &path).unwrap();
+    // A new file renamed into place, never a rewrite of the old one: on
+    // macOS, a binary rewritten in place while an earlier server's process
+    // still runs it is killed with SIGKILL when next run (#413).
+    let fresh = dir.join(exe_name(&format!("secondo-fake-{name}.new")));
+    std::fs::copy(env!("CARGO_BIN_EXE_secondo"), &fresh).unwrap();
+    std::fs::rename(&fresh, &path).unwrap();
     std::fs::write(dir.join(format!("secondo-fake-{name}.script")), script).unwrap();
     path
 }
