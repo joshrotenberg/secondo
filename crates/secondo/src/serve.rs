@@ -1,6 +1,7 @@
 //! `secondo serve`: the MCP server over stdio.
 
 use crate::config::MAX_WAIT_SECONDS;
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -253,7 +254,7 @@ macro_rules! take_args {
     ($args:expr) => {
         match $args {
             Ok(input) => input,
-            Err(e) => return envelope_result(&Envelope::error(e)),
+            Err(e) => return envelope_result(&Envelope::error(e), None),
         }
     };
 }
@@ -463,7 +464,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
                         _ => Unknown::new(),
                     };
                     if let Err(e) = refuse_unknown(&unknown, "", "") {
-                        return envelope_result(&Envelope::error(e));
+                        return envelope_result(&Envelope::error(e), None);
                     }
                     let (report, _) = crate::hosts::render_setup(
                         &app.setup_paths,
@@ -505,7 +506,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
             |State(app): State<Arc<App>>, ctx: Context, Args(args, sent): Args<AskInput>| async move {
                 let input = take_args!(args);
                 let envelope = ask(&app, &ctx, input).await;
-                envelope_result(&complete_next_step(envelope, "secondo_ask", &sent))
+                envelope_result(&complete_next_step(envelope, "secondo_ask", &sent), None)
             },
         )
         .build();
@@ -527,7 +528,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
             |State(app): State<Arc<App>>, ctx: Context, Args(args, sent): Args<ReviewInput>| async move {
                 let input = take_args!(args);
                 let envelope = crate::review::review(&app, &ctx, input).await;
-                envelope_result(&complete_next_step(envelope, "secondo_review", &sent))
+                envelope_result(&complete_next_step(envelope, "secondo_review", &sent), None)
             },
         )
         .build();
@@ -550,7 +551,10 @@ pub fn router(app: Arc<App>) -> McpRouter {
              Args(args, sent): Args<crate::delegate::DelegateInput>| async move {
                 let input = take_args!(args);
                 let envelope = crate::delegate::delegate(&app, &ctx, input).await;
-                envelope_result(&complete_next_step(envelope, "secondo_delegate", &sent))
+                envelope_result(
+                    &complete_next_step(envelope, "secondo_delegate", &sent),
+                    app.supervisor.as_deref().ok(),
+                )
             },
         )
         .build();
@@ -573,7 +577,10 @@ pub fn router(app: Arc<App>) -> McpRouter {
                  Args(args, sent): Args<ChallengeInput>| async move {
                     let input = take_args!(args);
                     let envelope = crate::review::challenge(&app, &ctx, input).await;
-                    envelope_result(&complete_next_step(envelope, "secondo_challenge", &sent))
+                    envelope_result(
+                        &complete_next_step(envelope, "secondo_challenge", &sent),
+                        None,
+                    )
                 },
             )
             .build();
@@ -589,7 +596,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
                 let input = take_args!(args);
                 match job_status(&app, input) {
                     Ok(output) => CallToolResult::from_serialize(&output),
-                    Err(e) => envelope_result(&Envelope::error(e)),
+                    Err(e) => envelope_result(&Envelope::error(e), None),
                 }
             },
         )
@@ -607,7 +614,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
             |State(app): State<Arc<App>>, ctx: Context, Args(args, _): Args<JobResultInput>| async move {
                 let input = take_args!(args);
                 if let Err(e) = refuse_unknown(&input.unknown, "", "") {
-                    return envelope_result(&Envelope::error(e));
+                    return envelope_result(&Envelope::error(e), None);
                 }
                 let envelope = match app.supervisor() {
                     Ok(sup) => {
@@ -619,7 +626,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
                     }
                     Err(e) => Envelope::error(e),
                 };
-                envelope_result(&envelope)
+                envelope_result(&envelope, app.supervisor.as_deref().ok())
             },
         )
         .build();
@@ -635,7 +642,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
             |State(app): State<Arc<App>>, Args(args, _): Args<JobCancelInput>| async move {
                 let input = take_args!(args);
                 if let Err(e) = refuse_unknown(&input.unknown, "", "") {
-                    return envelope_result(&Envelope::error(e));
+                    return envelope_result(&Envelope::error(e), None);
                 }
                 let mut envelope = match app.supervisor() {
                     Ok(sup) => match sup.cancel(&input.job_id).await {
@@ -653,7 +660,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
                     envelope.ok = true;
                     envelope.error = None;
                 }
-                envelope_result(&envelope)
+                envelope_result(&envelope, app.supervisor.as_deref().ok())
             },
         )
         .build();
@@ -1737,14 +1744,17 @@ pub(crate) fn complete_next_step(
 
 /// The envelope as structured content, with a Markdown rendering as the
 /// text block. Failed calls set `isError`; a running job is not an error.
-fn envelope_result(envelope: &Envelope) -> Result<CallToolResult, tower_mcp::Error> {
+fn envelope_result(
+    envelope: &Envelope,
+    supervisor: Option<&Supervisor>,
+) -> Result<CallToolResult, tower_mcp::Error> {
     let mut result = CallToolResult::from_serialize(envelope)?;
-    result.content = vec![Content::text(render_markdown(envelope))];
+    result.content = vec![Content::text(render_markdown(envelope, supervisor))];
     result.is_error = !envelope.ok;
     Ok(result)
 }
 
-pub(crate) fn render_markdown(envelope: &Envelope) -> String {
+pub(crate) fn render_markdown(envelope: &Envelope, supervisor: Option<&Supervisor>) -> String {
     let mut out = String::new();
     if let Some(job) = &envelope.job {
         let _ = writeln!(
@@ -1764,15 +1774,27 @@ pub(crate) fn render_markdown(envelope: &Envelope) -> String {
             error.message
         );
     }
+    let delegate = envelope.job.as_ref().filter(|job| job.kind == "delegate");
     if let Some(answer) = envelope
         .result
         .as_ref()
         .and_then(|r| r.get("answer"))
         .and_then(|a| a.as_str())
     {
+        let answer = match (delegate, &envelope.result, supervisor) {
+            (Some(job), Some(result), Some(supervisor)) => {
+                let root = result["chain_root"].as_str().unwrap_or(&job.id);
+                let worktree = supervisor.worktree_dir(root);
+                delegate_answer(answer, &worktree, result["branch"].as_str())
+            }
+            _ => Cow::Borrowed(answer),
+        };
         let _ = writeln!(out, "\n{answer}");
     }
     if let Some(result) = &envelope.result {
+        if delegate.is_some() {
+            render_delegate_handoff(&mut out, result);
+        }
         render_findings(&mut out, result);
     }
     if let Some(raw) = &envelope.raw {
@@ -1792,6 +1814,107 @@ pub(crate) fn render_markdown(envelope: &Envelope) -> String {
         let _ = writeln!(out, "\nStill running. Collect it with `{tool}` {args}.");
     }
     out
+}
+
+fn render_delegate_handoff(out: &mut String, result: &serde_json::Value) {
+    if let Some(branch) = result["branch"].as_str() {
+        let _ = writeln!(out, "\nBranch: {}", code_span(branch));
+    }
+    if let Some(diff) = result["diff"].as_str() {
+        let _ = writeln!(out, "\nDiff: {}", code_span(diff));
+    }
+    if let Some(note) = result["take_note"].as_str() {
+        let _ = writeln!(out, "\n{note}");
+    }
+    if let Some(commands) = result["take"]
+        .as_array()
+        .filter(|commands| !commands.is_empty())
+    {
+        let _ = writeln!(
+            out,
+            "\nTo bring in the changes, choose one of these commands:\n"
+        );
+        for command in commands.iter().filter_map(serde_json::Value::as_str) {
+            let _ = writeln!(out, "- {}", code_span(command));
+        }
+    }
+}
+
+fn code_span(text: &str) -> String {
+    let longest = text
+        .split(|character| character != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    let fence = "`".repeat(longest + 1);
+    if longest == 0 {
+        format!("{fence}{text}{fence}")
+    } else {
+        format!("{fence} {text} {fence}")
+    }
+}
+
+/// Keep Markdown outside worktree links byte for byte. The parser supplies
+/// the link spans so examples in code and unrelated links are left alone.
+fn delegate_answer<'a>(answer: &'a str, worktree: &Path, branch: Option<&str>) -> Cow<'a, str> {
+    use pulldown_cmark::{Event, Parser, Tag};
+
+    // The backend may resolve a symlink to the state directory. The
+    // worktree itself is already gone, so resolve its parent instead.
+    let resolved = worktree
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .zip(worktree.file_name())
+        .map(|(parent, name)| parent.join(name));
+    let mut rewritten = String::new();
+    let mut cursor = 0;
+    for (event, span) in Parser::new(answer).into_offset_iter() {
+        let Event::Start(Tag::Link { dest_url, .. }) = event else {
+            continue;
+        };
+        if span.start < cursor {
+            continue;
+        }
+        let target = dest_url.strip_prefix("file://").unwrap_or(&dest_url);
+        // File URLs on Windows put a slash before the drive letter.
+        let target = if cfg!(windows) && target.as_bytes().get(2) == Some(&b':') {
+            target.strip_prefix('/').unwrap_or(target)
+        } else {
+            target
+        };
+        let relative = |target: &str| {
+            let path = Path::new(target);
+            path.strip_prefix(worktree)
+                .ok()
+                .or_else(|| path.strip_prefix(resolved.as_ref()?).ok())
+                .filter(|path| {
+                    !path.as_os_str().is_empty()
+                        && !path
+                            .components()
+                            .any(|c| c == std::path::Component::ParentDir)
+                })
+                .and_then(Path::to_str)
+                .map(|path| path.replace(std::path::MAIN_SEPARATOR, "/"))
+        };
+        let path = percent_encoding::percent_decode_str(target)
+            .decode_utf8()
+            .ok()
+            .and_then(|target| relative(&target))
+            .or_else(|| relative(target));
+        let Some(path) = path else { continue };
+        rewritten.push_str(&answer[cursor..span.start]);
+        rewritten.push_str(&code_span(&path));
+        if let Some(branch) = branch {
+            let _ = write!(rewritten, " on {}", code_span(branch));
+        }
+        cursor = span.end;
+    }
+    if cursor == 0 {
+        Cow::Borrowed(answer)
+    } else {
+        rewritten.push_str(&answer[cursor..]);
+        Cow::Owned(rewritten)
+    }
 }
 
 /// Verdict, findings, assumptions and coverage of a review or challenge.

@@ -78,7 +78,7 @@ fn from_job_text(sup: &Supervisor, id: &str) -> Result<String, ErrorInfo> {
             serde_json::json!({"job_id": id}),
         )));
     };
-    let mut body = render_markdown(&envelope);
+    let mut body = render_markdown(&envelope, Some(sup));
     if body.len() > MAX_FROM_JOB_BYTES {
         body.truncate(floor_char_boundary(&body, MAX_FROM_JOB_BYTES));
         body.push_str("\n[cut at 64 KiB]\n");

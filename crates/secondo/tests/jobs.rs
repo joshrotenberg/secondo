@@ -4341,6 +4341,129 @@ async fn a_net_empty_delegate_chain_has_no_take_command() {
 }
 
 #[tokio::test]
+async fn delegate_text_handoff_survives_worktree_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=first pass\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (first, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "first", "include_uncommitted": false}),
+        )
+        .await;
+    assert!(!is_error, "{first}");
+    let first_id = first["job"]["id"].as_str().unwrap();
+    let worktree = dir.path().join("state").join("worktrees").join(first_id);
+    let root = resolved(worktree.parent().unwrap()).join(first_id);
+    let root = root.to_str().unwrap().replace('\\', "/");
+    let target = format!("{root}/notes.txt:2");
+    let file_url = if cfg!(windows) { "file:///" } else { "file://" };
+    let other = format!("{file_url}{}/other%20file.txt#L3", root.replace(' ', "%20"));
+    let sibling = format!("{root}-other/notes.txt:2");
+    let example = format!("[example](<{root}/example.txt>)");
+    let answer = format!(
+        "Updated [the note](<{target}>), [more notes](<{other}>), and [docs](https://example.com/notes). \
+         Left [the other tree](<{sibling}>) and `{example}`."
+    );
+    let final_event = json!({"type": "item.completed", "item": {
+        "id": "item_5", "type": "agent_message", "text": answer, "phase": "final_answer"
+    }});
+    let codex = CODEX_FIXTURE
+        .lines()
+        .map(|line| {
+            if line.contains("final_answer") {
+                final_event.to_string()
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(
+        dir.path().join("secondo-fake-codex.script"),
+        format!(
+            "#version codex-cli 0.177.4\n#write notes.txt=second pass\n#write other file.txt=more\n{codex}"
+        ),
+    )
+    .unwrap();
+    let (reply, _) = server
+        .request(
+            "tools/call",
+            json!({"name": "secondo_delegate", "arguments": {
+                "task": "second", "continue_from": first_id
+            }}),
+        )
+        .await;
+    assert_eq!(reply["structuredContent"]["ok"], true, "{reply}");
+    assert!(!worktree.exists(), "{worktree:?}");
+    let envelope = &reply["structuredContent"];
+    let result = &envelope["result"];
+    assert_eq!(result["answer"], answer, "{result}");
+    let branch = result["branch"].as_str().unwrap();
+    let text = reply["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains(&format!("`notes.txt:2` on `{branch}`")),
+        "{text}"
+    );
+    assert!(text.contains("`other file.txt#L3`"), "{text}");
+    assert!(!text.contains(&target), "{text}");
+    assert!(!text.contains(&other), "{text}");
+    assert!(text.contains("[docs](https://example.com/notes)"), "{text}");
+    assert!(
+        text.contains(&format!("[the other tree](<{sibling}>)")),
+        "{text}"
+    );
+    assert!(text.contains(&format!("`{example}`")), "{text}");
+    assert!(text.contains(&format!("Branch: `{branch}`")), "{text}");
+    assert!(text.contains(result["diff"].as_str().unwrap()), "{text}");
+    let take = result["take"].as_array().unwrap();
+    assert_eq!(take.len(), 2, "{result}");
+    for command in take {
+        assert!(text.contains(command.as_str().unwrap()), "{text}");
+    }
+
+    let id = &envelope["job"]["id"];
+    let (collected, _) = server
+        .request(
+            "tools/call",
+            json!({"name": "secondo_job_result", "arguments": {"job_id": id}}),
+        )
+        .await;
+    assert_eq!(collected["content"], reply["content"]);
+    assert_eq!(collected["structuredContent"], *envelope);
+
+    git(&work, &["branch", "-D", branch]);
+    let state = dir.path().join("state");
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute("UPDATE jobs SET finished_at = 1", [])
+        .unwrap();
+    let sup = secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state)).unwrap();
+    sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
+    let (pruned, _) = server
+        .request(
+            "tools/call",
+            json!({"name": "secondo_job_result", "arguments": {"job_id": id}}),
+        )
+        .await;
+    let result = &pruned["structuredContent"]["result"];
+    assert!(result["branch"].is_null(), "{pruned}");
+    assert_eq!(result["answer"], answer, "{result}");
+    let text = pruned["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("`notes.txt:2`"), "{text}");
+    assert!(!text.contains(&target), "{text}");
+    assert!(!text.contains("Branch:"), "{text}");
+    assert!(text.contains(result["diff"].as_str().unwrap()), "{text}");
+    assert!(
+        text.contains(result["take_note"].as_str().unwrap()),
+        "{text}"
+    );
+    assert!(text.contains(result["take"][0].as_str().unwrap()), "{text}");
+    server.close().await;
+}
+
+#[tokio::test]
 async fn delegate_continues_an_earlier_delegate_on_its_branch() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
