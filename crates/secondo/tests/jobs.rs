@@ -2227,7 +2227,7 @@ async fn sandbox_inherit_only_in_a_snapshot_and_no_write_sandboxes() {
 async fn non_utf8_backend_stdout_keeps_later_events_and_the_log() {
     let dir = tempfile::tempdir().unwrap();
     work_repo(dir.path());
-    let events = CODEX_FIXTURE.trim_end().replace('\n', "\r\n");
+    let events = CODEX_FIXTURE.lines().collect::<Vec<_>>().join("\r\n");
     let (before_finish, finish) = events.rsplit_once("\r\n").unwrap();
     let mut stdout = b"R\xe9sum\xe9 du lanceur\r\n".to_vec();
     stdout.extend_from_slice(before_finish.as_bytes());
