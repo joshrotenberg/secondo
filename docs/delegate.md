@@ -100,6 +100,9 @@ resumes that job's backend session in a fresh worktree at the same path
 (Claude Code finds a session by its directory), starting from the earlier
 result. The new work goes on a new branch on top of the earlier one; the
 result names `continued_from`, and its `take` brings in the whole chain.
+A continuation that adds no edits can point back to a previous job in
+`take_note`. Call `secondo_job_result` for that job to get its current take
+instructions, including after branch cleanup.
 If a continuation restores the chain's starting tree, the result keeps the
 branch and per-job diff. Its `take` is null and `take_note` explains that the
 chain has no net changes to apply.
