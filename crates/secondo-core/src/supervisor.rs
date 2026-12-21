@@ -1610,37 +1610,47 @@ fn pruned_envelope(record: &JobRecord, diff: &Path, deleted: bool) -> Option<Env
     let mut envelope = record.envelope.clone()?;
     let result = envelope.result.as_mut()?;
     let branch = result["branch"].as_str()?.to_string();
-    // From the repository root: from a subdirectory, plain `git apply`
-    // skips every path outside it and exits 0.
-    let take = vec![format!(
-        "git -C \"$(git rev-parse --show-toplevel)\" apply '{}'",
-        diff.display()
-    )];
-    // `take` holds only commands; the note goes beside it, rewritten with
-    // `take`: the saved diff starts from this job's own base, which for a
-    // continuation is the earlier job's result, not the chain's start.
-    result["take_note"] = if let Some(earlier) = result["continued_from"].as_str() {
-        serde_json::json!(format!(
-            "The diff starts from the result of job {earlier}, so apply it to a tree that \
-             already has that job's changes."
-        ))
-    } else if result["includes_uncommitted"].as_bool() == Some(true) {
-        serde_json::json!(
-            "The diff starts from a snapshot of your uncommitted changes, so apply it to a \
-             tree that still has them."
-        )
-    } else {
-        serde_json::Value::Null
-    };
+    // An explicit null take can describe a chain with no net changes.
+    let offer_patch = !result.get("take").is_some_and(serde_json::Value::is_null);
+    if offer_patch {
+        // From the repository root: from a subdirectory, plain `git apply`
+        // skips every path outside it and exits 0.
+        let take = vec![format!(
+            "git -C \"$(git rev-parse --show-toplevel)\" apply '{}'",
+            diff.display()
+        )];
+        // `take` holds only commands; the note goes beside it, rewritten with
+        // `take`: the saved diff starts from this job's own base, which for a
+        // continuation is the earlier job's result, not the chain's start.
+        result["take_note"] = if let Some(earlier) = result["continued_from"].as_str() {
+            serde_json::json!(format!(
+                "The diff starts from the result of job {earlier}, so apply it to a tree that \
+                 already has that job's changes."
+            ))
+        } else if result["includes_uncommitted"].as_bool() == Some(true) {
+            serde_json::json!(
+                "The diff starts from a snapshot of your uncommitted changes, so apply it to a \
+                 tree that still has them."
+            )
+        } else {
+            serde_json::Value::Null
+        };
+        result["take"] = serde_json::json!(take);
+    }
     result["branch"] = serde_json::Value::Null;
-    result["take"] = serde_json::json!(take);
-    envelope.warnings.push(if deleted {
-        format!(
-            "branch {branch} was deleted by cleanup after branch_ttl_days; take the diff instead"
-        )
+    let reason = if deleted {
+        "was deleted by cleanup after branch_ttl_days"
     } else {
-        format!("branch {branch} no longer exists; take the diff instead")
-    });
+        "no longer exists"
+    };
+    let suggestion = if offer_patch {
+        "; take the diff instead"
+    } else {
+        ""
+    };
+    envelope
+        .warnings
+        .push(format!("branch {branch} {reason}{suggestion}"));
     Some(envelope)
 }
 

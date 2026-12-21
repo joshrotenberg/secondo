@@ -1143,11 +1143,18 @@ fn collect(
                 },
                 None => start.clone(),
             };
+            let no_net_changes = origin.is_some()
+                && changes
+                    .head
+                    .as_deref()
+                    .is_some_and(|head| git::same_tree(&start.repo_root, &take_from.base, head));
             // A recovered branch may have moved, even to another history:
             // only the tree diff from where the chain started, if there is
             // one, and no `commit`, so TTL pruning never deletes a branch
             // it cannot prove secondo made as it is.
-            let take = if branch_made {
+            let take = if no_net_changes {
+                None
+            } else if branch_made {
                 changes
                     .branch
                     .as_ref()
@@ -1155,6 +1162,13 @@ fn collect(
                     .map(|b| vec![apply_patch_step(&take_from.base, b)])
             } else {
                 changes.branch.as_ref().map(|b| take_steps(&take_from, b))
+            };
+            let take_note = if no_net_changes {
+                Some("The delegate chain has no net changes to apply against its starting tree.")
+            } else {
+                take.as_ref()
+                    .filter(|_| take_from.includes_uncommitted)
+                    .map(|_| TAKE_NOTE_UNCOMMITTED)
             };
             let commit = if branch_made {
                 None
@@ -1178,10 +1192,7 @@ fn collect(
                 "diff_bytes": changes.diff_bytes,
                 "diff": changes.branch.as_ref().map(|_| format!("secondo://jobs/{job_id}/diff")),
                 "take": take,
-                "take_note": take
-                    .as_ref()
-                    .filter(|_| take_from.includes_uncommitted)
-                    .map(|_| TAKE_NOTE_UNCOMMITTED),
+                "take_note": take_note,
                 "continued_from": origin.map(|o| &o.job_id),
                 "chain_root": origin.map(|o| &o.chain_root),
                 "chain_base": origin.map(|o| &o.base),

@@ -492,6 +492,30 @@ pub fn resolve_commit(root: &Path, rev: &str) -> Option<String> {
     .filter(|s| !s.is_empty())
 }
 
+/// Whether both revisions resolve to the same tree.
+pub fn same_tree(root: &Path, left: &str, right: &str) -> bool {
+    let left = format!("{left}^{{tree}}");
+    let right = format!("{right}^{{tree}}");
+    git(
+        root,
+        &[
+            "rev-parse",
+            "--revs-only",
+            "--end-of-options",
+            &left,
+            &right,
+        ],
+        &[],
+    )
+    .is_ok_and(|out| {
+        let mut trees = out.lines();
+        matches!(
+            (trees.next(), trees.next(), trees.next()),
+            (Some(left), Some(right), None) if left == right
+        )
+    })
+}
+
 fn empty_tree(root: &Path) -> Result<String, String> {
     // `git mktree` with empty input prints the empty tree for the
     // repository's hash algorithm, SHA-1 or SHA-256.
