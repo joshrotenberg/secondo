@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.1] - 2026-12-21
+
+### Features
+
+- **plugins:** /secondo:validate runs small checks based on the user's config ([#565](https://github.com/joshrotenberg/secondo/pull/565))
+
+
+
 ## [0.4.0] - 2026-12-21
 
 ### Bug Fixes
