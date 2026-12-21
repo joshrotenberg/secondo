@@ -316,10 +316,16 @@ For clients that read MCP resources, each job's files are available by URI:
 |---|---|
 | `secondo://jobs/{id}/result` | The result envelope as JSON: final once the job has finished, its current state while it runs |
 | `secondo://jobs/{id}/log` | The backend's raw output, one JSON event per line; the last 1 MiB |
-| `secondo://jobs/{id}/diff` | The diff a review (or a challenge of git changes) read, or the change a delegate job made |
+| `secondo://jobs/{id}/diff` | The diff a review (or a challenge of git changes) read, or the change a delegate job made; over 1 MiB, an error |
 | `secondo://jobs/{id}/commands` | The shell commands a delegate job's backend ran, as JSON |
 
 Resources are read on demand; secondo does not offer resource subscriptions.
+
+The diff resource returns the entire saved patch up to 1 MiB. For larger
+patches, the error gives the path to `jobs/<id>/diff.patch` in the state
+directory on the machine running secondo. For reviews and challenges of git
+changes, `coverage.truncated` indicates whether `max_diff_bytes` limited
+the saved patch before the model read it.
 
 For hosts without the plugin's slash commands, the server also offers one MCP
 prompt per verb. Each returns an instruction to call the matching tool:

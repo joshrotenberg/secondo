@@ -15,6 +15,21 @@ use crate::serve::App;
 /// The most of a log a resource returns: its last part.
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
 
+/// The largest diff a resource returns. A larger one is an error: part of a
+/// patch can still apply, so it must not pass for the whole.
+const MAX_DIFF_BYTES: u64 = 1024 * 1024;
+
+/// How a resource serves a job's file.
+#[derive(Clone, Copy)]
+enum Serve {
+    /// The last [`MAX_LOG_BYTES`].
+    Tail,
+    /// The whole file: it is bounded when written and must stay valid JSON.
+    Whole,
+    /// The whole file, or an error when it is over [`MAX_DIFF_BYTES`].
+    WholeWithinLimit,
+}
+
 fn mcp_error(e: ErrorInfo) -> tower_mcp::Error {
     let code = serde_json::to_value(e.code)
         .ok()
@@ -49,7 +64,17 @@ fn tail(path: &std::path::Path, max: u64) -> std::io::Result<(String, bool)> {
     Ok((text, cut))
 }
 
-/// `secondo://jobs/{id}/result`, `.../log` and `.../diff`.
+/// Read one extra byte to detect files over the limit, even if they grow
+/// during the read.
+fn within(path: &std::path::Path, max: u64) -> std::io::Result<Option<String>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(max + 1)
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= max).then(|| String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// `secondo://jobs/{id}/result`, `.../log`, `.../diff` and `.../commands`.
 pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
     let result = {
         let app = Arc::clone(app);
@@ -81,14 +106,12 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
                 }
             })
     };
-    // `whole`: serve the whole file (it is bounded when written and must
-    // stay valid JSON); otherwise its last 1 MiB.
     let file = |name: &'static str,
                 title: &'static str,
                 file: &'static str,
                 mime: &'static str,
                 description: &'static str,
-                whole: bool| {
+                serve: Serve| {
         let app = Arc::clone(app);
         ResourceTemplateBuilder::new(format!("secondo://jobs/{{id}}/{name}"))
             .name(format!("job-{name}"))
@@ -105,12 +128,20 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
                             "job {id} has no {name}"
                         )));
                     };
-                    let text = if whole {
-                        std::fs::read_to_string(&path)
-                    } else {
-                        tail(&path, MAX_LOG_BYTES).map(|(text, _)| text)
+                    let text = match serve {
+                        Serve::Tail => tail(&path, MAX_LOG_BYTES).map(|(text, _)| Some(text)),
+                        Serve::Whole => std::fs::read_to_string(&path).map(Some),
+                        Serve::WholeWithinLimit => within(&path, MAX_DIFF_BYTES),
                     }
                     .map_err(|e| tower_mcp::Error::internal(e.to_string()))?;
+                    let Some(text) = text else {
+                        return Err(tower_mcp::Error::invalid_params(format!(
+                            "the {name} of job {id} is over this resource's limit of 1 MiB, so \
+                             none of it is returned; the complete saved patch is on the machine \
+                             running secondo, at {}",
+                            path.display()
+                        )));
+                    };
                     Ok(ReadResourceResult::text_with_mime(uri, text, mime))
                 }
             })
@@ -123,15 +154,17 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
             "log.jsonl",
             "application/x-ndjson",
             "The backend's raw output for a job, one JSON event per line; the last 1 MiB.",
-            false,
+            Serve::Tail,
         ),
         file(
             "diff",
             "Job diff",
             "diff.patch",
             "text/x-diff",
-            "The diff a review job (or a challenge of git changes) read, or the change a delegate job made.",
-            false,
+            "The diff a review job (or a challenge of git changes) read, or the change a delegate \
+             job made. A diff over 1 MiB returns an error with the path of the complete saved \
+             diff.patch on the machine running secondo.",
+            Serve::WholeWithinLimit,
         ),
         file(
             "commands",
@@ -139,7 +172,7 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
             "commands.json",
             "application/json",
             "The shell commands a delegate job's backend ran, with exit codes where the CLI reports them.",
-            true,
+            Serve::Whole,
         ),
     ]
 }
@@ -302,6 +335,15 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect()
+    }
+
+    #[test]
+    fn a_file_is_read_whole_up_to_the_limit_and_not_past_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("diff.patch");
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        assert_eq!(within(&path, 8).unwrap().as_deref(), Some("one\ntwo\n"));
+        assert_eq!(within(&path, 7).unwrap(), None);
     }
 
     #[test]
