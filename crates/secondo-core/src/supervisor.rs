@@ -1033,9 +1033,12 @@ impl Supervisor {
                         }
                     }
                     _ = tokio::time::sleep_until(deadline) => {
-                        let mut info = self.record(id)?.info;
-                        info.session = session.lock().ok().and_then(|s| s.clone());
-                        return Ok(Envelope::running(info));
+                        let mut record = self.record(id)?;
+                        if record.info.state.is_terminal() {
+                            return Ok(final_envelope(record));
+                        }
+                        record.info.session = session.lock().ok().and_then(|s| s.clone());
+                        return Ok(Envelope::running(record.info));
                     }
                 }
             }
@@ -1645,6 +1648,60 @@ fn pruned_envelope(record: &JobRecord, diff: &Path, deleted: bool) -> Option<Env
 #[cfg(test)]
 mod state_dir_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn wait_deadline_returns_a_terminal_envelope_before_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        let sup = Supervisor::open(SupervisorConfig::new(dir.path().join("state"))).unwrap();
+        let info = JobInfo {
+            id: sup.new_job_id(),
+            kind: "review".to_string(),
+            state: JobState::Running,
+            backend: "claude".to_string(),
+            workspace: dir.path().display().to_string(),
+            resolved: Resolved::default(),
+            session: None,
+            host_session: None,
+            created_at: rfc3339_now(),
+            duration_ms: None,
+        };
+        assert!(
+            sup.db
+                .insert_job_within_limit(&info, &sup.server_id, sup.max_jobs(), now_ms())
+                .unwrap()
+        );
+
+        // Completion writes the database before removing the handle and
+        // publishing the envelope. Keep both senders open at that point.
+        let (done_tx, done) = watch::channel(None);
+        let (progress_tx, progress) = watch::channel(None);
+        sup.lock_running().insert(
+            info.id.clone(),
+            Handle {
+                cancel: Arc::new(Notify::new()),
+                done,
+                progress,
+                session: Arc::new(Mutex::new(None)),
+            },
+        );
+        let failure = finished(
+            &info,
+            Instant::now(),
+            JobState::Failed,
+            Parsed {
+                error: Some(ErrorInfo::new(
+                    ErrorCode::BackendFailed,
+                    "claude exited with code 143",
+                )),
+                ..Parsed::default()
+            },
+        );
+        sup.db.finish(&failure, now_ms()).unwrap();
+
+        let outcome = sup.wait(&info.id, Duration::ZERO, |_| {}).await.unwrap();
+        drop((done_tx, progress_tx));
+        assert_eq!(outcome, failure);
+    }
 
     /// The default idle limit outlasts a Codex review that reasons for
     /// several minutes without printing (#356).

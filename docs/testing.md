@@ -23,6 +23,7 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 |---|---|
 | Leaked processes | `cancel_kills_the_process_tree`, `closing_stdin_cancels_running_jobs`, `a_timeout_kills_the_whole_process_tree`, `sigterm_stops_the_server_and_its_jobs`, `a_killed_servers_jobs_stop_and_the_next_server_fails_them` |
 | Jobs stuck as running | `orphans_of_stale_servers_are_failed`, `a_killed_servers_jobs_stop_and_the_next_server_fails_them`, `limit_counts_jobs_of_live_servers_only`, `held_call_returns_running_job_then_result_collects_it` |
+| Job result consistency | `wait_deadline_returns_a_terminal_envelope_before_notification` |
 | Hook env-file and stdin failures | `a_bad_hook_invocation_exits_0_with_no_output`, `hooks_exit_zero_and_never_create_state`, `parses_a_recorded_claude_code_event`, `jobs_record_the_host_session_codex_sends` |
 | Hangs with no output | `idle_watchdog_stops_a_silent_job`, `hard_timeout_stops_the_job`, `a_git_command_that_runs_too_long_is_stopped`, `hooks_are_fast` |
 | Windows spawning and paths | `start_time_is_stable_on_windows`, `cancel_kills_the_process_tree`, `a_timeout_kills_the_whole_process_tree`, `codex_manifest_paths_resolve`, `plugin_install_runs_the_host_cli` |
