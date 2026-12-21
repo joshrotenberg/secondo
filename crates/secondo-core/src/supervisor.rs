@@ -1176,7 +1176,15 @@ impl Supervisor {
         }
         // Again, for a job that was starting as shutdown began.
         for _ in 0..3 {
-            let ids: Vec<String> = self.lock_running().keys().cloned().collect();
+            // Tell every job first, so their grace periods overlap.
+            let ids: Vec<String> = self
+                .lock_running()
+                .iter()
+                .map(|(id, handle)| {
+                    handle.cancel.notify_one();
+                    id.clone()
+                })
+                .collect();
             if ids.is_empty() {
                 break;
             }

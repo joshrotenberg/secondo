@@ -203,17 +203,17 @@ async fn descendant_groups(pid: u32) -> Vec<i32> {
     let Ok(pid) = i32::try_from(pid) else {
         return Vec::new();
     };
-    let table = tokio::task::spawn_blocking(process_table);
-    match tokio::time::timeout(Duration::from_secs(2), table).await {
-        Ok(Ok(table)) => groups_below(pid, &table),
-        _ => Vec::new(),
+    match tokio::time::timeout(Duration::from_secs(2), process_table()).await {
+        Ok(table) => groups_below(pid, nix::unistd::getpgrp().as_raw(), &table),
+        Err(_) => Vec::new(),
     }
 }
 
 /// The groups of `pid`'s descendants in a table of PID, parent PID and
-/// process group. `pid` leads its own group, which is left out.
+/// process group. `pid` leads its own group, which is left out, as is
+/// `own`, this server's.
 #[cfg(unix)]
-fn groups_below(pid: i32, table: &[(i32, i32, i32)]) -> Vec<i32> {
+fn groups_below(pid: i32, own: i32, table: &[(i32, i32, i32)]) -> Vec<i32> {
     let mut tree = vec![pid];
     let mut groups = Vec::new();
     let mut next = 0;
@@ -224,7 +224,7 @@ fn groups_below(pid: i32, table: &[(i32, i32, i32)]) -> Vec<i32> {
                 continue;
             }
             tree.push(child);
-            if group > 1 && group != pid && !groups.contains(&group) {
+            if group > 1 && group != pid && group != own && !groups.contains(&group) {
                 groups.push(group);
             }
         }
@@ -234,14 +234,16 @@ fn groups_below(pid: i32, table: &[(i32, i32, i32)]) -> Vec<i32> {
 
 /// Every process's PID, parent PID and process group.
 #[cfg(target_os = "linux")]
-fn process_table() -> Vec<(i32, i32, i32)> {
+async fn process_table() -> Vec<(i32, i32, i32)> {
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
     dir.flatten()
         .filter_map(|entry| {
             let pid = entry.file_name().to_str()?.parse().ok()?;
-            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            // A command name need not be UTF-8.
+            let stat = std::fs::read(entry.path().join("stat")).ok()?;
+            let stat = String::from_utf8_lossy(&stat);
             // Fields 4 and 5, counted after the command name, which may
             // hold spaces.
             let mut rest = stat[stat.rfind(')')? + 1..].split_whitespace().skip(1);
@@ -250,14 +252,17 @@ fn process_table() -> Vec<(i32, i32, i32)> {
         .collect()
 }
 
-/// Every process's PID, parent PID and process group, from one `ps` run.
+/// Every process's PID, parent PID and process group, from one `ps` run,
+/// which is killed if the caller stops waiting.
 #[cfg(all(unix, not(target_os = "linux")))]
-fn process_table() -> Vec<(i32, i32, i32)> {
-    let Ok(out) = std::process::Command::new("ps")
+async fn process_table() -> Vec<(i32, i32, i32)> {
+    let Ok(out) = tokio::process::Command::new("ps")
         .args(["-A", "-o", "pid=,ppid=,pgid="])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .output()
+        .await
     else {
         return Vec::new();
     };
@@ -302,8 +307,7 @@ mod tests {
 
     async fn gone(pid: i32) -> bool {
         for _ in 0..200 {
-            // A zombie waiting for init still answers, so allow time.
-            if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err() {
+            if !crate::running(pid.try_into().unwrap()) {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -335,8 +339,10 @@ mod tests {
             (14, 13, 14),
             (20, 1, 20),
             (21, 20, 21),
+            // Moved into the server's group.
+            (15, 10, 5),
         ];
-        assert_eq!(groups_below(10, &table), vec![12, 14]);
-        assert!(groups_below(99, &table).is_empty());
+        assert_eq!(groups_below(10, 5, &table), vec![12, 14]);
+        assert!(groups_below(99, 5, &table).is_empty());
     }
 }
