@@ -739,7 +739,6 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
             .max(1),
     );
     let branch = format!("secondo/{id}");
-    let collect_start = start.clone();
     let origin = cont.as_ref().map(|c| Origin {
         job_id: c.job_id.clone(),
         chain_root: c.chain_root.clone(),
@@ -751,9 +750,14 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     // What collecting needs, so the work can still be collected if this
     // server goes away before the job ends.
     let plan = CollectPlan {
+        worktree_subdir: run_dir
+            .strip_prefix(&start.worktree)
+            .ok()
+            .and_then(Path::to_str)
+            .map(str::to_owned),
         start: start.clone(),
-        origin: origin.clone(),
-        worktree_copy: asked.clone(),
+        origin,
+        worktree_copy: asked,
     };
     let written = serde_json::to_string(&plan)
         .map_err(|e| e.to_string())
@@ -776,21 +780,11 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         ));
     }
     let job_id = id.clone();
-    let result_copy = asked.clone();
     let after_run = Box::new(move |envelope: &mut Envelope| {
         if let Some(job_dir) = diff_path.parent() {
             record_commands(backend, job_dir, &job_id, envelope);
         }
-        let _ = collect(
-            &collect_start,
-            origin.as_ref(),
-            &result_copy,
-            &branch,
-            &job_id,
-            &diff_path,
-            envelope,
-            false,
-        );
+        let _ = collect(&plan, &branch, &job_id, &diff_path, envelope, false);
     }) as secondo_core::AfterRun;
     let (root, wt) = (start.repo_root.clone(), start.worktree.clone());
     let finish_claim = claimed.clone();
@@ -906,6 +900,9 @@ struct CollectPlan {
     start: DelegateStart,
     origin: Option<Origin>,
     worktree_copy: Vec<String>,
+    /// The backend's actual directory relative to the worktree. An empty
+    /// string means the root. Older plans did not record this path.
+    worktree_subdir: Option<String>,
 }
 
 /// Collect the worktree of a delegate job whose server went away before it
@@ -1017,9 +1014,7 @@ pub(crate) fn collect_orphan(
         git::resolve_commit(&plan.start.repo_root, &format!("refs/heads/{branch}")).is_some();
     let mut collected = envelope.clone();
     if let Err(why) = collect(
-        &plan.start,
-        plan.origin.as_ref(),
-        &plan.worktree_copy,
+        &plan,
         &branch,
         id,
         &job_dir.join("diff.patch"),
@@ -1097,17 +1092,17 @@ fn record_commands(backend: BackendKind, job_dir: &Path, job_id: &str, envelope:
 /// The start of the warning [`collect`] adds when it fails.
 const COLLECT_FAILED: &str = "could not collect the changes";
 
-#[allow(clippy::too_many_arguments)]
 fn collect(
-    start: &DelegateStart,
-    origin: Option<&Origin>,
-    worktree_copy: &[String],
+    plan: &CollectPlan,
     branch: &str,
     job_id: &str,
     diff_path: &Path,
     envelope: &mut Envelope,
     branch_made: bool,
 ) -> Result<(), String> {
+    let start = &plan.start;
+    let origin = plan.origin.as_ref();
+    let worktree_copy = &plan.worktree_copy;
     let message = format!("secondo delegate {job_id}");
     // A branch made before its server went away is taken as it is.
     let changes = if branch_made {
@@ -1265,6 +1260,7 @@ fn collect(
                 "chain_root": origin.map(|o| &o.chain_root),
                 "chain_base": origin.map(|o| &o.base),
                 "chain_includes_uncommitted": origin.map(|o| o.includes_uncommitted),
+                "worktree_subdir": plan.worktree_subdir,
                 // As asked, so a continuation copies them again.
                 "worktree_copy": (!worktree_copy.is_empty()).then_some(worktree_copy),
             })

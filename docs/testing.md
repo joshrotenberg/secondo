@@ -42,6 +42,6 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 | Working-tree snapshots of unstaged case-only renames | `working_tree_snapshots_keep_unstaged_case_only_renames` |
 | Stop review of unstaged case-only renames | `stop_gate_sees_unstaged_case_only_renames` (case-insensitive volumes) |
 | Delegate case-only renames | `delegate_collects_case_only_file_and_directory_renames`, `delegate_collects_a_case_rename_with_a_precomposed_index` (case-insensitive volumes), `delegate_warns_about_case_only_paths_in_saved_and_cumulative_patches` (patch guidance) |
-| Delegate text after worktree or branch cleanup | `delegate_text_handoff_survives_worktree_removal` |
+| Delegate text after worktree or branch cleanup, including working-directory links | `delegate_text_handoff_survives_worktree_removal`, `delegate_text_resolves_working_directory_links` |
 | Delegate continuation result | `delegate_continues_an_earlier_delegate_on_its_branch`, `verification_only_continuations_point_to_the_latest_take_job`, `a_net_empty_delegate_chain_has_no_take_command` |
 | Delegate escaping its worktree | `delegate_commits_to_a_branch_and_leaves_the_caller_alone`, `protected_git_paths_cover_the_whole_common_dir`, `collect_removes_a_planted_submodule_repository`, `delegate_runs_none_of_the_repositorys_hooks`, `delegate_refuses_a_claude_code_too_old_to_require_its_sandbox` |
