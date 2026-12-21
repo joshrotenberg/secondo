@@ -3536,6 +3536,113 @@ async fn delegate_take_keeps_the_collected_commit_when_the_branch_moves() {
 }
 
 #[tokio::test]
+async fn delegate_warns_about_case_only_paths_in_saved_and_cumulative_patches() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    std::fs::write(work.join("sample.txt"), "original\n").unwrap();
+    git(&work, &["add", "sample.txt"]);
+    git(&work, &["commit", "-qm", "add sample"]);
+    let codex = format!(
+        "#version codex-cli 0.177.4\n#rename sample.txt=temporary.txt\n#rename temporary.txt=SAMPLE.txt\n{CODEX_FIXTURE}"
+    );
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (first, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "rename the sample", "include_uncommitted": true}),
+        )
+        .await;
+    assert!(!is_error, "{first}");
+    assert_eq!(
+        first["result"]["changed_files"],
+        json!(["SAMPLE.txt", "sample.txt"])
+    );
+    assert_eq!(first["result"]["includes_uncommitted"], true);
+    assert_eq!(first["result"]["take"].as_array().unwrap().len(), 1);
+    let warn = |envelope: &Value| {
+        assert!(
+            envelope["warnings"]
+                .to_string()
+                .contains("case-insensitive checkout"),
+            "{envelope}"
+        );
+    };
+    warn(&first);
+    let first_id = first["job"]["id"].as_str().unwrap();
+    let first_branch = first["result"]["branch"].as_str().unwrap();
+    let (diff, _) = server
+        .request("resources/read", json!({"uri": first["result"]["diff"]}))
+        .await;
+    let patch = diff["contents"][0]["text"].as_str().unwrap();
+    assert!(
+        patch.contains("+++ b/SAMPLE.txt") && patch.contains("--- a/sample.txt"),
+        "{patch}"
+    );
+
+    let codex =
+        format!("#version codex-cli 0.177.4\n#write report.txt=additional edit\n{CODEX_FIXTURE}");
+    std::fs::write(dir.path().join("secondo-fake-codex.script"), codex).unwrap();
+    let (next, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "add a report", "continue_from": first_id}),
+        )
+        .await;
+    assert!(!is_error, "{next}");
+    assert_eq!(next["result"]["changed_files"], json!(["report.txt"]));
+    assert_eq!(next["result"]["take"].as_array().unwrap().len(), 1);
+    warn(&next);
+    server.close().await;
+
+    let state = dir.path().join("state");
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute("UPDATE jobs SET finished_at = 1 WHERE id = ?1", [first_id])
+        .unwrap();
+    let sup =
+        secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state.clone())).unwrap();
+    let cleanup = sup.cleanup_with(Some(Duration::from_secs(86400)), Duration::ZERO);
+    assert_eq!(cleanup.branches_deleted, 1, "{cleanup:?}");
+    assert!(git(&work, &["branch", "--list", first_branch]).is_empty());
+    let mut pruned = serde_json::to_value(sup.record(first_id).unwrap().envelope.unwrap()).unwrap();
+    assert!(pruned["result"]["branch"].is_null(), "{pruned}");
+    assert!(
+        pruned["result"]["take"][0]
+            .as_str()
+            .unwrap()
+            .contains("diff.patch")
+    );
+    warn(&pruned);
+    drop(sup);
+
+    // Simulate an older stored result without the collection-time advisory.
+    pruned["warnings"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|warning| {
+            !warning
+                .as_str()
+                .unwrap()
+                .contains("case-insensitive checkout")
+        });
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET envelope = ?1 WHERE id = ?2",
+            [pruned.to_string(), first_id.to_string()],
+        )
+        .unwrap();
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let (older, is_error, _) = server
+        .call("secondo_job_result", json!({"job_id": first_id}))
+        .await;
+    assert!(!is_error, "{older}");
+    warn(&older);
+    assert_eq!(older["result"]["take"], pruned["result"]["take"]);
+    server.close().await;
+}
+
+#[tokio::test]
 async fn delegate_result_offers_the_saved_patch_after_the_collected_commit_expires() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());

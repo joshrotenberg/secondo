@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use secondo_backends::BackendKind;
 use secondo_backends::ask::{AskRequest, Write, ask_job};
 use secondo_core::git::{self, DelegateStart};
+use secondo_core::supervisor::CASE_ONLY_PATCH_WARNING;
 use secondo_core::{Collected, Envelope, ErrorCode, ErrorInfo, JobRequest};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1211,6 +1212,16 @@ fn collect(
                     .as_deref()
                     .map(|head| take_steps(&take_from, head))
             };
+            if git::paths_differ_only_by_case(changes.changed_files.iter().map(String::as_str))
+                || (take.is_some()
+                    && take_from.base != start.base
+                    && git::delegate_changed_paths(&start.repo_root, &take_from.base, final_head)
+                        .is_ok_and(|paths| {
+                            git::paths_differ_only_by_case(paths.iter().map(String::as_str))
+                        }))
+            {
+                envelope.warnings.push(CASE_ONLY_PATCH_WARNING.to_string());
+            }
             let take_note = if no_net_changes {
                 Some(
                     "The delegate chain has no net changes to apply against its starting tree."

@@ -92,6 +92,10 @@ with terminal color disabled. Take commands for a pruned branch use the saved
 patch in the server's current state directory. The commands assume a POSIX
 shell or PowerShell. If a saved patch's path needs different quoting in those
 shells, `take_note` identifies which form to use.
+When changed paths differ only by case, the result warns that Git apply can
+reject the patch on a case-insensitive checkout. For a case-only rename, use
+the cherry-pick option when listed, or apply the patch in a case-sensitive
+checkout with the appropriate base changes.
 `take` holds only commands; `take_note`, when set, says what to know before
 running them, such as that a job with `include_uncommitted` must be applied to
 a tree that still has those changes. A job that changed nothing makes no branch. Work

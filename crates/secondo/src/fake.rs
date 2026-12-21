@@ -15,7 +15,8 @@
 //!   write its PID to `<file stem>.child`), and `#write <path>=<text>`
 //!   (write `<text>` and a newline to `<path>`, relative to the working
 //!   directory, as a backend editing files would), and `#copy <from>=<to>`
-//!   (copy a file, so a test can see what the run could read), and
+//!   (copy a file, so a test can see what the run could read),
+//!   `#rename <from>=<to>` (rename a file relative to the working directory), and
 //!   `#stdout-file <name>` (copy a sibling fixture file to stdout as bytes).
 
 use std::io::{Read, Write};
@@ -101,6 +102,10 @@ pub fn run(script: &Path) -> ExitCode {
             // `#copy from=to`: shows a later check what the run could see.
             if let Some((from, to)) = spec.split_once('=') {
                 let _ = std::fs::copy(from.trim(), to.trim());
+            }
+        } else if let Some(spec) = line.strip_prefix("#rename ") {
+            if let Some((from, to)) = spec.split_once('=') {
+                let _ = std::fs::rename(from.trim(), to.trim());
             }
         } else if line == "#hang" {
             let _ = out.flush();

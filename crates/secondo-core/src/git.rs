@@ -2027,24 +2027,8 @@ pub fn collect_delegate(
         .trim()
         .to_string();
     }
-    let names = git(
-        root,
-        &[
-            "diff",
-            "--name-only",
-            "-z",
-            "--no-renames",
-            &start.base,
-            &head,
-        ],
-        &[],
-    )
-    .map_err(|e| fail("git diff failed", e))?;
-    let changed_files: Vec<String> = names
-        .split('\0')
-        .filter(|n| !n.is_empty())
-        .map(str::to_string)
-        .collect();
+    let changed_files =
+        delegate_changed_paths(root, &start.base, &head).map_err(|e| fail("git diff failed", e))?;
     if changed_files.is_empty() {
         let _ = std::fs::write(diff_path, "");
         return Ok(DelegateChanges {
@@ -2087,24 +2071,8 @@ pub fn branch_changes(
     let root = &start.repo_root;
     let head = resolve_commit(root, &format!("refs/heads/{branch}"))
         .ok_or_else(|| internal(format!("{branch} does not name a commit")))?;
-    let names = git(
-        root,
-        &[
-            "diff",
-            "--name-only",
-            "-z",
-            "--no-renames",
-            &start.base,
-            &head,
-        ],
-        &[],
-    )
-    .map_err(|e| internal(format!("git diff failed: {e}")))?;
-    let changed_files: Vec<String> = names
-        .split('\0')
-        .filter(|n| !n.is_empty())
-        .map(str::to_string)
-        .collect();
+    let changed_files = delegate_changed_paths(root, &start.base, &head)
+        .map_err(|e| internal(format!("git diff failed: {e}")))?;
     let stat = git_line(root, &["diff", "--shortstat", &start.base, &head], &[])
         .map_err(|e| internal(format!("git diff --shortstat failed: {e}")))?;
     let diff_bytes = write_diff(root, &start.base, &head, diff_path, true)?;
@@ -2115,6 +2083,30 @@ pub fn branch_changes(
         stat,
         diff_bytes,
         ..DelegateChanges::default()
+    })
+}
+
+/// Paths in a delegate patch, including both spellings of a renamed path.
+pub fn delegate_changed_paths(root: &Path, base: &str, head: &str) -> Result<Vec<String>, String> {
+    let names = git(
+        root,
+        &["diff", "--name-only", "-z", "--no-renames", base, head],
+        &[],
+    )?;
+    Ok(names
+        .split('\0')
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// Whether distinct paths have the same spelling after folding their case.
+pub fn paths_differ_only_by_case<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut spellings = HashMap::new();
+    paths.into_iter().any(|path| {
+        spellings
+            .insert(path.to_lowercase(), path)
+            .is_some_and(|previous| previous != path)
     })
 }
 
