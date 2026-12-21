@@ -5801,6 +5801,55 @@ async fn continuation_reports_an_expired_commit_after_the_branch_moves() {
     server.close().await;
 }
 
+#[tokio::test]
+async fn retrying_a_stale_delegate_points_to_the_latest_job_in_the_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let script = dir.path().join("secondo-fake-codex.script");
+    let mut chain = Vec::new();
+    for path in ["first.txt", "second.txt", "third.txt"] {
+        std::fs::write(
+            &script,
+            format!("#version codex-cli 0.177.4\n#write {path}=delegate edit\n{CODEX_FIXTURE}"),
+        )
+        .unwrap();
+        let task = format!("add {path}");
+        let args = match chain.last() {
+            Some(previous) => json!({"task": task, "continue_from": previous}),
+            None => json!({"task": task, "backend": "codex", "include_uncommitted": false}),
+        };
+        let (job, is_error, _) = server.call("secondo_delegate", args).await;
+        assert!(!is_error, "{job}");
+        assert_eq!(job["result"]["changed_files"], json!([path]), "{job}");
+        chain.push(job["job"]["id"].as_str().unwrap().to_owned());
+    }
+
+    let (rejected, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "add a fourth file", "continue_from": chain[0]}),
+        )
+        .await;
+    assert!(is_error, "{rejected}");
+    let retry = &rejected["error"]["next_step"];
+    assert_eq!(retry["tool"], "secondo_delegate", "{rejected}");
+    assert_eq!(retry["arguments"]["continue_from"], chain[2], "{rejected}");
+
+    std::fs::write(
+        &script,
+        format!("#version codex-cli 0.177.4\n#write fourth.txt=continued edit\n{CODEX_FIXTURE}"),
+    )
+    .unwrap();
+    let (continued, is_error, _) = server
+        .call("secondo_delegate", retry["arguments"].clone())
+        .await;
+    assert!(!is_error, "{continued}");
+    assert_eq!(continued["result"]["continued_from"], chain[2]);
+    assert_eq!(continued["result"]["changed_files"], json!(["fourth.txt"]));
+    server.close().await;
+}
+
 /// `path` as a continuation prompt names it.
 fn resolved(path: &Path) -> std::path::PathBuf {
     if cfg!(unix) {
