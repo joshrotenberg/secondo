@@ -14,7 +14,9 @@ Arguments: $ARGUMENTS
 When the result comes back, check each finding against the code before you
 report it, starting with any marked `verified: false`, which the reviewer
 could not confirm. Include confirmed nonblocking findings even when the
-verdict is `approve` in `summary` and `discuss` reports. Use the level
+verdict is `approve` in `summary` and `discuss` reports. In those reports,
+include any `result.coverage_gaps` alongside the verdict and attribute them
+to the reviewer. `result.coverage` describes the prepared input. Use the level
 `reviews.report` from `secondo_backends` (`summary` when you cannot tell):
 - `silent`: fix the findings you confirmed and give only the last line below.
 - `summary`: the verdict, and in a sentence or two the findings you confirmed,

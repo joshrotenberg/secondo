@@ -100,6 +100,10 @@ that job's branch.
   request names, else `reviews.report` (or `reviews.challenge_report`) from
   `secondo_backends`. In `summary` and `discuss`, report confirmed nonblocking
   findings alongside an `approve` verdict.
+  In a review summary or discussion, include any `result.coverage_gaps`
+  alongside the verdict and attribute them to the reviewer.
+  `result.coverage` describes the prepared input. An absent or null
+  `coverage_gaps` leaves reviewer coverage unknown.
   - `silent`: act on the findings and give the review one short line in your
     reply, with its job ID and how many findings you fixed. Do not describe
     the findings; the user can read them with `secondo_job_result`. The one

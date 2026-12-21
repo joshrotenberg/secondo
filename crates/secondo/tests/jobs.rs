@@ -917,6 +917,72 @@ async fn review_returns_findings_and_removes_the_worktree() {
 }
 
 #[tokio::test]
+async fn review_reports_model_coverage_gaps_separately_from_prepared_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    std::fs::write(work.join("tests.txt"), "a test case\n").unwrap();
+    git(&work, &["add", "--", "notes.txt", "tests.txt"]);
+    let gaps = json!([
+        {"path": "notes.txt", "status": "partial", "reason": "Read the changed line only"},
+        {"path": "tests.txt", "status": "unexamined", "reason": "Time limit"},
+    ]);
+    let findings = json!({
+        "verdict": "approve",
+        "summary": "The part I inspected looks consistent.",
+        "findings": [],
+        "coverage_gaps": gaps,
+    });
+    let claude = format!(
+        "#version 2.1.353 (Claude Code)\n{}\n",
+        json!({"type": "result", "subtype": "success", "is_error": false, "structured_output": findings})
+    );
+    let codex = format!(
+        "#version codex-cli 0.177.4\n{}\n{}\n",
+        json!({"type": "item.completed", "item": {"type": "agent_message",
+            "phase": "final_answer", "text": findings.to_string()}}),
+        json!({"type": "turn.completed"})
+    );
+    let mut server = Server::start(dir.path(), &claude, &codex, &[]).await;
+    for backend in ["claude", "codex"] {
+        let (reply, _) = server
+            .request(
+                "tools/call",
+                json!({"name": "secondo_review", "arguments": {"backend": backend, "target": "staged"}}),
+            )
+            .await;
+        let envelope = &reply["structuredContent"];
+        assert_eq!(envelope["ok"], true, "{envelope}");
+        let result = &envelope["result"];
+        assert_eq!(result["verdict"], "approve");
+        assert_eq!(
+            result["coverage"]["files_reviewed"],
+            json!(["notes.txt", "tests.txt"])
+        );
+        assert_eq!(result["coverage"]["files_skipped"], json!([]));
+        assert_eq!(result["coverage"]["truncated"], false);
+        assert_eq!(result["coverage_gaps"], gaps);
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("The prepared diff includes changes from 2 files."),
+            "{text}"
+        );
+        assert!(text.contains("Reviewer-reported coverage gaps"), "{text}");
+        assert!(
+            text.contains("`tests.txt` (unexamined). Time limit"),
+            "{text}"
+        );
+        let (stored, _, _) = server
+            .call(
+                "secondo_job_result",
+                json!({"job_id": envelope["job"]["id"]}),
+            )
+            .await;
+        assert_eq!(stored["result"], *result);
+    }
+    server.close().await;
+}
+
+#[tokio::test]
 async fn working_tree_snapshots_keep_unstaged_case_only_renames() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());

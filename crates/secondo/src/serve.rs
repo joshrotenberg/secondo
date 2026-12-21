@@ -522,8 +522,8 @@ pub fn router(app: Arc<App>) -> McpRouter {
              work with untracked files (default), staged changes, the branch against a base, \
              or one commit. The backend reads a snapshot in a temporary worktree, so edits made \
              meanwhile do not change what is reviewed. Returns a verdict and findings with \
-             severity, file and lines, plus coverage: files reviewed, files skipped and why, \
-             and whether the diff was cut. Holds up to wait_seconds like secondo_ask.",
+             severity, file and lines, input coverage, and reviewer-reported coverage gaps. \
+             Input coverage records files in the diff, skips and truncation. Holds up to wait_seconds like secondo_ask.",
         )
         .read_only()
         .output_schema_for::<Envelope>()
@@ -1828,6 +1828,13 @@ pub(crate) fn render_markdown(envelope: &Envelope, supervisor: Option<&Superviso
             render_delegate_handoff(&mut out, result);
         }
         render_findings(&mut out, result);
+        if envelope
+            .job
+            .as_ref()
+            .is_some_and(|job| job.kind == "review")
+        {
+            render_reviewer_gaps(&mut out, result);
+        }
     }
     if let Some(raw) = &envelope.raw {
         let _ = writeln!(out, "\nUnparsed backend output:\n\n```\n{raw}\n```");
@@ -2035,12 +2042,15 @@ fn render_findings(out: &mut String, result: &serde_json::Value) {
         }
     }
     if let Some(coverage) = result.get("coverage") {
-        let reviewed = coverage
+        let included = coverage
             .get("files_reviewed")
             .and_then(|f| f.as_array())
             .map_or(0, Vec::len);
-        let noun = if reviewed == 1 { "file" } else { "files" };
-        let _ = write!(out, "\nCoverage: {reviewed} {noun} reviewed");
+        let noun = if included == 1 { "file" } else { "files" };
+        let _ = write!(
+            out,
+            "\nThe prepared diff includes changes from {included} {noun}."
+        );
         let skipped = coverage
             .get("files_skipped")
             .and_then(|f| f.as_array())
@@ -2062,10 +2072,10 @@ fn render_findings(out: &mut String, result: &serde_json::Value) {
                     )
                 })
                 .collect();
-            let _ = write!(out, "; skipped {}", list.join(", "));
+            let _ = write!(out, " Skipped {}.", list.join(", "));
         }
         if coverage.get("truncated").and_then(|t| t.as_bool()) == Some(true) {
-            let _ = write!(out, "; the diff was cut at its size limit");
+            let _ = write!(out, " The diff was cut at its size limit");
             if !cut.is_empty() {
                 let noun = if cut.len() == 1 { "file" } else { "files" };
                 let _ = write!(
@@ -2074,8 +2084,29 @@ fn render_findings(out: &mut String, result: &serde_json::Value) {
                     cut.len()
                 );
             }
+            let _ = write!(out, ".");
         }
-        let _ = writeln!(out, ".");
+        let _ = writeln!(out);
+    }
+}
+
+fn render_reviewer_gaps(out: &mut String, result: &serde_json::Value) {
+    match secondo_backends::findings::reported_coverage_gaps(result) {
+        Some([]) => {
+            let _ = writeln!(out, "\nThe reviewer reported no coverage gaps.");
+        }
+        Some(gaps) => {
+            let _ = writeln!(out, "\n**Reviewer-reported coverage gaps**");
+            for gap in gaps {
+                let path = code_span(gap["path"].as_str().unwrap_or_default());
+                let status = gap["status"].as_str().unwrap_or_default();
+                let reason = gap["reason"].as_str().unwrap_or_default();
+                let _ = writeln!(out, "- {path} ({status}). {reason}");
+            }
+        }
+        None => {
+            let _ = writeln!(out, "\nReviewer-reported coverage is unknown.");
+        }
     }
 }
 
@@ -2153,6 +2184,28 @@ mod tests {
     }
 
     #[test]
+    fn reviewer_coverage_distinguishes_unknown_from_no_reported_gaps() {
+        for result in [
+            json!({}),
+            json!({"coverage_gaps": null}),
+            json!({"coverage_gaps": [{"path": "test.txt", "status": "unknown", "reason": "?"}]}),
+        ] {
+            let mut out = String::new();
+            render_reviewer_gaps(&mut out, &result);
+            assert!(
+                out.contains("Reviewer-reported coverage is unknown."),
+                "{out}"
+            );
+        }
+        let mut out = String::new();
+        render_reviewer_gaps(&mut out, &json!({"coverage_gaps": []}));
+        assert!(
+            out.contains("The reviewer reported no coverage gaps."),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn coverage_text_counts_files_cut_by_the_size_limit() {
         let result = json!({
             "coverage": {
@@ -2180,7 +2233,7 @@ mod tests {
         render_findings(&mut out, &result);
         assert!(
             out.contains(
-                "Coverage: 1 file reviewed; skipped logo.png (binary); the diff was cut at its \
+                "The prepared diff includes changes from 1 file. Skipped logo.png (binary). The diff was cut at its \
                  size limit, which left out 2 more files (coverage.files_skipped, reason size_limit)."
             ),
             "{out}"

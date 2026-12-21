@@ -39,6 +39,22 @@ pub fn schema(with_assumptions: bool) -> Value {
             "description": "Assumptions behind the subject that were tested, and what was found"
         });
         required.push("assumptions");
+    } else {
+        properties["coverage_gaps"] = json!({
+            "type": ["array", "null"],
+            "description": "Changed files you partly inspected or left unexamined, as your own report. Use [] when you report no gaps, or null when coverage is unknown.",
+            "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path", "status", "reason"],
+                "properties": {
+                    "path": {"type": "string", "description": "Path of the changed file relative to the repository root"},
+                    "status": {"type": "string", "enum": ["partial", "unexamined"]},
+                    "reason": {"type": "string", "description": "Briefly describe the gap and, when relevant, which part was skipped"}
+                }
+            }
+        });
+        required.push("coverage_gaps");
     }
     json!({
         "type": "object",
@@ -249,6 +265,23 @@ pub fn push_dismissals(p: &mut String, dismissals: &[Value], files: &[String]) {
     }
 }
 
+/// The reviewer's declared gaps. An absent, null or malformed report leaves
+/// coverage unknown. An empty array is an explicit report of no gaps.
+pub fn reported_coverage_gaps(value: &Value) -> Option<&[Value]> {
+    let gaps = value.get("coverage_gaps")?.as_array()?;
+    gaps.iter()
+        .all(|gap| {
+            gap["path"]
+                .as_str()
+                .is_some_and(|path| !path.trim().is_empty())
+                && matches!(gap["status"].as_str(), Some("partial" | "unexamined"))
+                && gap["reason"]
+                    .as_str()
+                    .is_some_and(|reason| !reason.trim().is_empty())
+        })
+        .then_some(gaps.as_slice())
+}
+
 /// Add IDs and fingerprints, move findings that match `dismissals` to
 /// `dismissed`, apply `max_findings`, and merge `extra` (such as coverage)
 /// into a structured result. Returns the result and warnings.
@@ -259,6 +292,14 @@ pub fn normalize(
     dismissals: &[Value],
 ) -> (Value, Vec<String>) {
     let mut warnings = Vec::new();
+    if value
+        .get("coverage_gaps")
+        .is_some_and(|gaps| !gaps.is_null())
+        && reported_coverage_gaps(&value).is_none()
+    {
+        value["coverage_gaps"] = Value::Null;
+        warnings.push("the reviewer returned a malformed coverage report".to_string());
+    }
     let mut dismissed: Vec<Value> = Vec::new();
     let mut none_left = false;
     if let Some(findings) = value.get_mut("findings").and_then(Value::as_array_mut) {
@@ -601,7 +642,11 @@ pub fn review_prompt(
          would matter, with `verified` false.\n\n",
     );
     p.push_str(SEVERITY_GUIDE);
-    p.push('\n');
+    p.push_str(
+        "\nIn `coverage_gaps`, report any in-scope changed file you inspected only in part or \
+         left unexamined. For each, give its repository-relative path, status and a brief reason. \
+         Use an empty array if you report no gaps and null if your coverage is unknown.\n",
+    );
     if let Some(context) = context.filter(|c| !c.trim().is_empty()) {
         p.push_str("\nContext from the asking agent:\n");
         p.push_str(context.trim());
@@ -699,6 +744,31 @@ pub fn challenge_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_schema_requests_a_nullable_coverage_report() {
+        let review = schema(false);
+        let required = review["required"].as_array().unwrap();
+        assert!(required.contains(&json!("coverage_gaps")));
+        assert_eq!(
+            review["properties"]["coverage_gaps"]["type"],
+            json!(["array", "null"])
+        );
+        let challenge = schema(true);
+        assert!(challenge["properties"].get("coverage_gaps").is_none());
+
+        let (result, warnings) = normalize(
+            json!({"findings": [], "coverage_gaps": [{"path": "notes.txt", "status": "partial"}]}),
+            None,
+            &Map::new(),
+            &[],
+        );
+        assert!(result["coverage_gaps"].is_null());
+        assert_eq!(
+            warnings,
+            ["the reviewer returned a malformed coverage report"]
+        );
+    }
 
     #[test]
     fn prompts_name_the_files_left_out_and_why() {
