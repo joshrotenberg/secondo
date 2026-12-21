@@ -639,7 +639,18 @@ fn tree_fingerprint(cwd: &std::path::Path) -> Option<String> {
         &top,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
     )?;
-    if status.is_empty() {
+    let enabled = |name: &str| {
+        git(&top, &["config", "--bool", name]).is_some_and(|value| value.trim_ascii() == b"true")
+    };
+    let case_renames = if enabled("core.ignoreCase") {
+        let precompose = cfg!(target_os = "macos") && enabled("core.precomposeUnicode");
+        git(&top, &["ls-files", "--stage", "-z"])
+            .map(|index| secondo_core::git::unstaged_case_renames(&top, precompose, &index))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if status.is_empty() && case_renames.is_empty() {
         return None;
     }
     // Only compared with the last value this binary stored, so the
@@ -647,6 +658,9 @@ fn tree_fingerprint(cwd: &std::path::Path) -> Option<String> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     status.hash(&mut hasher);
+    if !case_renames.is_empty() {
+        case_renames.hash(&mut hasher);
+    }
     // Each changed path's contents; renames list the new path first. A path
     // that cannot be read (removed, a directory, a submodule) adds only a
     // marker, so it never hides edits to the others.

@@ -1497,9 +1497,13 @@ struct LinkCheck {
     unresolved: Vec<String>,
 }
 
-/// Directory entries indexed by their lowercase spelling. Keep the exact
-/// spelling too: a directory can contain more than one match for the key.
-type DirectoryNames = HashMap<Vec<u8>, Vec<OsString>>;
+/// Keep exact names for the common case. Build the folded lookup only if
+/// an indexed spelling resolves on disk and is absent from the listing.
+#[derive(Default)]
+struct DirectoryNames {
+    exact: HashSet<OsString>,
+    folded: Option<HashMap<Vec<u8>, Vec<OsString>>>,
+}
 
 fn folded_name(name: &OsStr, precompose: bool) -> Vec<u8> {
     match name.to_str() {
@@ -1521,51 +1525,69 @@ fn worktree_spelling(
     let mut actual = PathBuf::new();
     for component in path.components() {
         let name = component.as_os_str();
-        let directory = worktree.join(&actual);
         let names = directories.entry(actual.clone()).or_insert_with(|| {
-            let mut names = DirectoryNames::new();
+            let directory = worktree.join(&actual);
+            let mut names = DirectoryNames::default();
             if std::fs::symlink_metadata(&directory).is_ok_and(|meta| meta.is_dir())
                 && let Ok(entries) = std::fs::read_dir(&directory)
             {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    names
-                        .entry(folded_name(&name, precompose))
-                        .or_default()
-                        .push(name);
-                }
+                names
+                    .exact
+                    .extend(entries.flatten().map(|entry| entry.file_name()));
             }
             names
         });
-        let candidates = names.get(&folded_name(name, precompose))?;
-        if candidates.iter().any(|candidate| candidate == name) {
+        if names.exact.contains(name) {
             actual.push(name);
-        } else if let [candidate] = candidates.as_slice()
-            && std::fs::symlink_metadata(directory.join(name)).is_ok()
-        {
-            actual.push(candidate);
-        } else {
+            continue;
+        }
+        let folded = names.folded.get_or_insert_with(|| {
+            let mut folded = HashMap::<_, Vec<_>>::new();
+            for entry in &names.exact {
+                folded
+                    .entry(folded_name(entry, precompose))
+                    .or_default()
+                    .push(entry.clone());
+            }
+            folded
+        });
+        let [candidate] = folded.get(&folded_name(name, precompose))?.as_slice() else {
+            return None;
+        };
+        if std::fs::symlink_metadata(worktree.join(&actual).join(name)).is_err() {
             return None;
         }
+        actual.push(candidate);
     }
     Some(actual)
 }
 
-/// On a case-insensitive checkout, git add can keep the old spelling even
-/// though it stages the contents from the new one. Move that index entry to
-/// the spelling on disk, keeping Git's staged mode and object ID.
-fn stage_case_renames(worktree: &Path, precompose: bool, run: &RawGit<'_>) -> Result<(), String> {
-    let index = run(&["ls-files", "--stage", "-z"], None)?;
-    let indexed: HashMap<_, _> = index
+type IndexEntries<'a> = HashMap<&'a [u8], &'a [u8]>;
+
+fn index_entries(index: &[u8]) -> IndexEntries<'_> {
+    index
         .split(|byte| *byte == 0)
         .filter_map(|entry| {
             let tab = entry.iter().position(|byte| *byte == b'\t')?;
             Some((&entry[tab + 1..], &entry[..tab]))
         })
-        .collect();
+        .collect()
+}
+
+struct IndexCaseRename<'a> {
+    old: &'a [u8],
+    metadata: &'a [u8],
+    oid_len: usize,
+}
+
+fn indexed_case_renames<'a>(
+    worktree: &Path,
+    precompose: bool,
+    indexed: &IndexEntries<'a>,
+) -> HashMap<Vec<u8>, Option<IndexCaseRename<'a>>> {
     let mut directories = HashMap::new();
     let mut renames = HashMap::new();
-    for (&old, &metadata) in &indexed {
+    for (&old, &metadata) in indexed {
         let mut fields = metadata.split(|byte| *byte == b' ');
         let (Some(mode), Some(oid), Some(b"0")) = (fields.next(), fields.next(), fields.next())
         else {
@@ -1595,9 +1617,42 @@ fn stage_case_renames(worktree: &Path, precompose: bool, run: &RawGit<'_>) -> Re
             renames
                 .entry(new)
                 .and_modify(|rename| *rename = None)
-                .or_insert(Some((old, metadata, oid.len())));
+                .or_insert(Some(IndexCaseRename {
+                    old,
+                    metadata,
+                    oid_len: oid.len(),
+                }));
         }
     }
+    renames
+}
+
+/// Unstaged spelling changes on a case-insensitive checkout, using raw
+/// `git ls-files --stage -z` output. The pairs are sorted by indexed path.
+pub fn unstaged_case_renames(
+    worktree: &Path,
+    precompose: bool,
+    index: &[u8],
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let indexed = index_entries(index);
+    let mut renames: Vec<_> = indexed_case_renames(worktree, precompose, &indexed)
+        .into_iter()
+        .filter_map(|(new, rename)| {
+            let rename = rename?;
+            (!indexed.contains_key(new.as_slice())).then(|| (rename.old.to_vec(), new))
+        })
+        .collect();
+    renames.sort_unstable();
+    renames
+}
+
+/// On a case-insensitive checkout, git add can keep the old spelling even
+/// though it stages the contents from the new one. Move that index entry to
+/// the spelling on disk, keeping Git's staged mode and object ID.
+fn stage_case_renames(worktree: &Path, precompose: bool, run: &RawGit<'_>) -> Result<(), String> {
+    let index = run(&["ls-files", "--stage", "-z"], None)?;
+    let indexed = index_entries(&index);
+    let renames = indexed_case_renames(worktree, precompose, &indexed);
 
     // Git can stage both spellings, for example when non-ASCII letters
     // change case. Keep the new index entry and remove its stale alias
@@ -1623,7 +1678,12 @@ fn stage_case_renames(worktree: &Path, precompose: bool, run: &RawGit<'_>) -> Re
     let added: HashSet<_> = additions.split(|byte| *byte == 0).collect();
     let mut update = Vec::new();
     for (new, rename) in renames {
-        let Some((old, metadata, oid_len)) = rename else {
+        let Some(IndexCaseRename {
+            old,
+            metadata,
+            oid_len,
+        }) = rename
+        else {
             continue;
         };
         let target_exists = indexed.contains_key(new.as_slice());

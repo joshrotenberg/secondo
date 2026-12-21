@@ -40,6 +40,7 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 | Stop-review line counts | `stop_gate_counts_root_untracked_files_from_subdirectories`, `stop_gate_counts_the_unterminated_final_line_of_an_untracked_file` |
 | Delegate take uses the collected commit | `delegate_take_keeps_the_collected_commit_when_the_branch_moves` (including stored results and cleanup), `a_branch_made_before_the_server_died_gets_its_patch_and_result` (recovered commit), `delegate_result_offers_the_saved_patch_after_the_collected_commit_expires` (saved patch when Git removed the commit) |
 | Working-tree snapshots of unstaged case-only renames | `working_tree_snapshots_keep_unstaged_case_only_renames` |
+| Stop review of unstaged case-only renames | `stop_gate_sees_unstaged_case_only_renames` (case-insensitive volumes) |
 | Delegate case-only renames | `delegate_collects_case_only_file_and_directory_renames`, `delegate_collects_a_case_rename_with_a_precomposed_index` (case-insensitive volumes), `delegate_warns_about_case_only_paths_in_saved_and_cumulative_patches` (patch guidance) |
 | Delegate text after worktree or branch cleanup | `delegate_text_handoff_survives_worktree_removal` |
 | Delegate continuation result | `delegate_continues_an_earlier_delegate_on_its_branch`, `verification_only_continuations_point_to_the_latest_take_job`, `a_net_empty_delegate_chain_has_no_take_command` |
