@@ -2734,7 +2734,6 @@ async fn stop_gate_counts_the_unterminated_final_line_of_an_untracked_file() {
     server.close().await;
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn stop_gate_sees_unstaged_case_only_renames() {
     let dir = tempfile::tempdir().unwrap();
@@ -2781,7 +2780,7 @@ async fn stop_gate_sees_unstaged_case_only_renames() {
 
     std::fs::rename(work.join("SAMPLE.txt"), work.join("temporary")).unwrap();
     std::fs::rename(work.join("temporary"), work.join("sample.txt")).unwrap();
-    assert!(git(&work, &["status", "--porcelain"]).is_empty());
+    assert!(git(&work, &["--no-optional-locks", "status", "--porcelain"]).is_empty());
     let output = stop("original");
     assert!(
         output.contains("block") && output.contains("0 changed lines"),
@@ -2794,6 +2793,7 @@ async fn stop_gate_sees_unstaged_case_only_renames() {
     server.close().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn stop_gate_preserves_a_trailing_space_in_the_repository_path() {
     let dir = tempfile::tempdir().unwrap();
