@@ -2339,6 +2339,7 @@ async fn a_branch_made_before_the_server_died_gets_its_patch_and_result() {
     assert!(patch.contains("+partial work"), "{patch}");
 
     // An older recovered result has no recorded commit to pin its take to.
+    let pinned_take = take[0].clone();
     let legacy_take = take[0]
         .as_str()
         .unwrap()
@@ -2360,6 +2361,57 @@ async fn a_branch_made_before_the_server_died_gets_its_patch_and_result() {
             .to_string()
             .contains("take commands follow the current branch tip"),
         "{legacy}"
+    );
+
+    // Restore the pinned take in the saved result, then expire its commit
+    // while leaving a branch with the same name at a different tip.
+    envelope["result"]["take"][0] = pinned_take;
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET envelope = ?1 WHERE id = ?2",
+            [envelope.to_string(), id.clone()],
+        )
+        .unwrap();
+    git(&work, &["branch", "-f", &branch, "HEAD"]);
+    git(
+        &work,
+        &[
+            "reflog",
+            "expire",
+            "--expire=now",
+            "--expire-unreachable=now",
+            "--all",
+        ],
+    );
+    git(&work, &["gc", "-q", "--prune=now"]);
+    let (expired, _, _) = third
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert_eq!(
+        expired["result"]["take_uses_saved_patch"], true,
+        "{expired}"
+    );
+    assert_eq!(expired["result"]["branch"], Value::Null, "{expired}");
+    assert_eq!(expired["result"]["diff"], envelope["result"]["diff"]);
+    assert_eq!(
+        git(&work, &["rev-parse", &branch]),
+        git(&work, &["rev-parse", "HEAD"])
+    );
+    let patch_path = state.join("jobs").join(&id).join("diff.patch");
+    git(&work, &["apply", "--check", patch_path.to_str().unwrap()]);
+
+    std::fs::write(&patch_path, "").unwrap();
+    let (incomplete, _, _) = third
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert_eq!(incomplete["result"]["take"], Value::Null, "{incomplete}");
+    assert_eq!(incomplete["result"]["diff"], Value::Null, "{incomplete}");
+    assert!(
+        incomplete["warnings"]
+            .to_string()
+            .contains("unavailable or incomplete"),
+        "{incomplete}"
     );
     third.close().await;
 }
