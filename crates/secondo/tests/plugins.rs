@@ -227,6 +227,8 @@ fn the_validate_hook_check_gets_a_review_request() {
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_COMMON_DIR")
             .status();
         assert!(ok.unwrap().success());
     }
