@@ -2105,7 +2105,7 @@ async fn a_branch_made_before_the_server_died_gets_its_patch_and_result() {
         git(&work, &["show", &format!("{branch}:made.txt")]),
         "partial work\n"
     );
-    let (envelope, _, _) = third
+    let (mut envelope, _, _) = third
         .call("secondo_job_result", json!({"job_id": id}))
         .await;
     assert_eq!(envelope["job"]["state"], "failed", "{envelope}");
@@ -2123,13 +2123,43 @@ async fn a_branch_made_before_the_server_died_gets_its_patch_and_result() {
     );
     // Only the tree diff, and no `commit`: the branch may have moved.
     let take = envelope["result"]["take"].as_array().unwrap();
+    let collected = git(&work, &["rev-parse", &branch]);
     assert!(
-        take.len() == 1 && take[0].as_str().unwrap().starts_with("git diff --binary"),
+        take.len() == 1
+            && take[0].as_str().unwrap().starts_with("git diff --binary")
+            && take[0]
+                .as_str()
+                .unwrap()
+                .contains(&format!(" {} |", collected.trim())),
         "{envelope}"
     );
     assert!(envelope["result"]["commit"].is_null(), "{envelope}");
     let patch = std::fs::read_to_string(state.join("jobs").join(&id).join("diff.patch")).unwrap();
     assert!(patch.contains("+partial work"), "{patch}");
+
+    // An older recovered result has no recorded commit to pin its take to.
+    let legacy_take = take[0]
+        .as_str()
+        .unwrap()
+        .replace(&format!(" {} |", collected.trim()), &format!(" {branch} |"));
+    envelope["result"]["take"][0] = legacy_take.clone().into();
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET envelope = ?1 WHERE id = ?2",
+            [envelope.to_string(), id.clone()],
+        )
+        .unwrap();
+    let (legacy, _, _) = third
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert_eq!(legacy["result"]["take"][0], legacy_take);
+    assert!(
+        legacy["warnings"]
+            .to_string()
+            .contains("take commands follow the current branch tip"),
+        "{legacy}"
+    );
     third.close().await;
 }
 
@@ -3171,6 +3201,119 @@ async fn stop_review_note_mode_suggests_a_review_on_the_next_prompt() {
     let (out, _) = hook(dir.path(), "claude", &prompt("s-1"), &[]);
     assert!(out.is_empty(), "same changes: {out}");
     server.close().await;
+}
+
+#[tokio::test]
+async fn delegate_take_keeps_the_collected_commit_when_the_branch_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    git(&work, &["restore", "--", "notes.txt"]);
+    let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=delegated\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (mut delegate, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "edit the note", "include_uncommitted": false}),
+        )
+        .await;
+    assert!(!is_error, "{delegate}");
+    let id = delegate["job"]["id"].as_str().unwrap().to_string();
+    let result = &delegate["result"];
+    let commit = result["commit"].as_str().unwrap().to_string();
+    let branch = result["branch"].as_str().unwrap().to_string();
+    let base = result["base"].as_str().unwrap().to_string();
+    let take = result["take"].clone();
+    let (diff, _) = server
+        .request("resources/read", json!({"uri": result["diff"]}))
+        .await;
+    let saved_patch = diff["contents"][0]["text"].as_str().unwrap();
+    assert!(saved_patch.contains("+delegated"), "{saved_patch}");
+
+    let later = dir.path().join("later");
+    git(
+        &work,
+        &["worktree", "add", "-q", later.to_str().unwrap(), &branch],
+    );
+    std::fs::write(later.join("later.txt"), "unrelated edit\n").unwrap();
+    git(&later, &["add", "later.txt"]);
+    git(&later, &["commit", "-qm", "later edit"]);
+    git(&work, &["worktree", "remove", later.to_str().unwrap()]);
+    assert_ne!(git(&work, &["rev-parse", &branch]).trim(), commit);
+
+    let assert_pinned = |take: &Value| {
+        let diff_command = take[1].as_str().unwrap().split_once(" | ").unwrap().0;
+        let mut args = diff_command.split_ascii_whitespace();
+        assert_eq!(args.next(), Some("git"));
+        assert_eq!(git(&work, &args.collect::<Vec<_>>()), saved_patch);
+        let range = take[0]
+            .as_str()
+            .unwrap()
+            .strip_prefix("git cherry-pick ")
+            .unwrap();
+        assert_eq!(git(&work, &["rev-list", range]).trim(), commit);
+    };
+    assert_pinned(&take);
+    server.close().await;
+
+    // Simulate a stored result that still carries the old branch-based steps.
+    let state = dir.path().join("state");
+    let flags = secondo_core::git::PATCH_DIFF_ARGS.join(" ");
+    delegate["result"]["take"] = json!([
+        format!("git cherry-pick {base}..{branch}"),
+        format!(
+            "git diff {flags} {base} {branch} | git -C \"$(git rev-parse --show-toplevel)\" apply"
+        ),
+    ]);
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET envelope = ?1 WHERE id = ?2",
+            [delegate.to_string(), id.clone()],
+        )
+        .unwrap();
+
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (retrieved, is_error, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{retrieved}");
+    assert_eq!(retrieved["result"]["commit"], commit);
+    assert_eq!(retrieved["result"]["changed_files"], json!(["notes.txt"]));
+    assert_pinned(&retrieved["result"]["take"]);
+    let (resource, _) = server
+        .request(
+            "resources/read",
+            json!({"uri": format!("secondo://jobs/{id}/result")}),
+        )
+        .await;
+    let envelope: Value =
+        serde_json::from_str(resource["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["result"]["take"], retrieved["result"]["take"]);
+    server.close().await;
+
+    // Cleanup preserves a moved branch. Once restored to the collected tip,
+    // pruning still makes take use the saved patch.
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute("UPDATE jobs SET finished_at = 1 WHERE id = ?1", [&id])
+        .unwrap();
+    let sup =
+        secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state.clone())).unwrap();
+    let cleanup = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
+    assert_eq!(cleanup.branches_kept, 1, "{cleanup:?}");
+    git(&work, &["branch", "-f", &branch, &commit]);
+    let cleanup = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
+    assert_eq!(cleanup.branches_deleted, 1, "{cleanup:?}");
+    let pruned = sup.record(&id).unwrap().envelope.unwrap().result.unwrap();
+    assert!(pruned["branch"].is_null(), "{pruned}");
+    assert_eq!(pruned["take"].as_array().unwrap().len(), 1);
+    assert!(
+        pruned["take"][0].as_str().unwrap().contains("diff.patch"),
+        "{pruned}"
+    );
+    let path = state.join("jobs").join(&id).join("diff.patch");
+    git(&work, &["apply", "--check", path.to_str().unwrap()]);
+    assert_eq!(git(&work, &["status", "--porcelain"]), "");
 }
 
 #[tokio::test]

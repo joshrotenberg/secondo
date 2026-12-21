@@ -1201,12 +1201,15 @@ fn collect(
                 None
             } else if branch_made {
                 changes
-                    .branch
-                    .as_ref()
+                    .head
+                    .as_deref()
                     .filter(|_| !changes.changed_files.is_empty())
-                    .map(|b| vec![apply_patch_step(&take_from.base, b)])
+                    .map(|head| vec![apply_patch_step(&take_from.base, head)])
             } else {
-                changes.branch.as_ref().map(|b| take_steps(&take_from, b))
+                changes
+                    .head
+                    .as_deref()
+                    .map(|head| take_steps(&take_from, head))
             };
             let take_note = if no_net_changes {
                 Some(
@@ -1282,19 +1285,19 @@ pub const APPLY_FROM_ROOT: &str = "git -C \"$(git rev-parse --show-toplevel)\" a
 pub(crate) const TAKE_NOTE_UNCOMMITTED: &str = "The branch starts from a snapshot of your \
      uncommitted changes, so apply it to a tree that still has them.";
 
-fn apply_patch_step(base: &str, branch: &str) -> String {
+fn apply_patch_step(base: &str, commit: &str) -> String {
     let args = git::PATCH_DIFF_ARGS.join(" ");
-    format!("git diff {args} {base} {branch} | {APPLY_FROM_ROOT}")
+    format!("git diff {args} {base} {commit} | {APPLY_FROM_ROOT}")
 }
 
-fn take_steps(start: &DelegateStart, branch: &str) -> Vec<String> {
+fn take_steps(start: &DelegateStart, commit: &str) -> Vec<String> {
     let base = &start.base;
     if start.includes_uncommitted {
-        vec![apply_patch_step(base, branch)]
+        vec![apply_patch_step(base, commit)]
     } else {
         vec![
-            format!("git cherry-pick {base}..{branch}"),
-            apply_patch_step(base, branch),
+            format!("git cherry-pick {base}..{commit}"),
+            apply_patch_step(base, commit),
         ]
     }
 }
@@ -1368,7 +1371,8 @@ mod tests {
             copied_links: vec![],
             copied_lf_digests: vec![],
         };
-        let apply = &take_steps(&start, "secondo/j-1")[0];
+        let commit = git(&["rev-parse", "secondo/j-1"]);
+        let apply = &take_steps(&start, &commit)[0];
         let out = std::process::Command::new("sh")
             .args(["-c", apply])
             .current_dir(repo.join("pkg"))
