@@ -6096,9 +6096,37 @@ async fn continuing_a_job_whose_commit_is_gone_says_so() {
         message.contains("no longer in the repository") && !message.contains("base"),
         "{message}"
     );
+    let step = &envelope["error"]["next_step"];
+    assert_eq!(step["tool"], "secondo_job_result", "{envelope}");
+    assert_eq!(step["arguments"], json!({"job_id": first_id}));
+    let (recovered, is_error, _) = server
+        .call(step["tool"].as_str().unwrap(), step["arguments"].clone())
+        .await;
+    assert!(!is_error, "{recovered}");
+    assert_eq!(
+        recovered["result"]["take_uses_saved_patch"], true,
+        "{recovered}"
+    );
+
+    let patch = dir
+        .path()
+        .join("state")
+        .join("jobs")
+        .join(&first_id)
+        .join("diff.patch");
+    std::fs::remove_file(patch).unwrap();
+    let (without_patch, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "again", "continue_from": first_id}),
+        )
+        .await;
+    assert!(is_error, "{without_patch}");
+    let step = &without_patch["error"]["next_step"];
+    assert_eq!(step["tool"], "secondo_delegate", "{without_patch}");
     assert!(
-        envelope["error"]["next_step"]["arguments"]["continue_from"].is_null(),
-        "{envelope}"
+        step["arguments"]["continue_from"].is_null(),
+        "{without_patch}"
     );
     server.close().await;
 }
@@ -6138,7 +6166,7 @@ async fn continuation_reports_an_expired_commit_after_the_branch_moves() {
     let message = rejected["error"]["message"].as_str().unwrap();
     assert!(
         message.contains(&format!(
-            "commit {}) is no longer in the repository. Start a fresh delegate job",
+            "commit {}) is no longer in the repository. Retrieve the saved patch",
             &commit[..12]
         )),
         "{message}"

@@ -136,6 +136,8 @@ The backend and workspace come from the earlier job, and `base` and
 this, so they show up in the CLI's own session list.
 If a job saved edits before its backend reported a session, the suggested
 fresh delegate call starts from its recorded commit when it is still available.
+When the recorded result commit expires and its saved patch is available, the
+continuation error points to the earlier result for recovery.
 
 A chain is linear: each job can be continued once. A second continuation
 while the first is still running is refused; once the first finishes,

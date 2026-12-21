@@ -165,7 +165,7 @@ struct Continuation {
     worktree_copy: Vec<String>,
 }
 
-fn continuation(
+async fn continuation(
     sup: &secondo_core::Supervisor,
     input: &DelegateInput,
     continue_from: &str,
@@ -238,24 +238,43 @@ fn continuation(
     secondo_core::git::repo_root(&workspace)?;
     if secondo_core::git::resolve_commit(&workspace, &commit).is_none() {
         let short = commit.get(..12).unwrap_or(&commit);
-        let why = if result["commit"].is_string() {
+        let collected_commit = result["commit"].is_string();
+        let why = if collected_commit {
             format!("its result (commit {short}) is no longer in the repository")
         } else {
             format!(
                 "it made no changes, and the commit it started from ({short}) is no longer in the repository"
             )
         };
-        return Err(invalid(format!(
-            "job {id} cannot be continued: {why}. Start a fresh delegate job"
-        ))
-        .next_step(secondo_core::NextStep::tool(
-            "secondo_delegate",
-            json!({
-                "continue_from": null,
-                "workspace": workspace.display().to_string(),
-                "backend": record.info.backend,
-            }),
-        )));
+        let message = format!("job {id} cannot be continued: {why}");
+        if collected_commit
+            && let Some(envelope) = record.envelope
+            && sup
+                .with_current_take(envelope)
+                .await
+                .result
+                .is_some_and(|result| result["take_uses_saved_patch"].as_bool() == Some(true))
+        {
+            return Err(invalid(format!(
+                "{message}. Retrieve the saved patch before starting a fresh delegate job"
+            ))
+            .next_step(secondo_core::NextStep::tool(
+                "secondo_job_result",
+                json!({"job_id": id}),
+            )));
+        }
+        return Err(
+            invalid(format!("{message}. Start a fresh delegate job")).next_step(
+                secondo_core::NextStep::tool(
+                    "secondo_delegate",
+                    json!({
+                        "continue_from": null,
+                        "workspace": workspace.display().to_string(),
+                        "backend": record.info.backend,
+                    }),
+                ),
+            ),
+        );
     }
     // A job that continued another carries the chain's start.
     let origin_base = result["chain_base"]
@@ -425,7 +444,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     }
     let sup = Arc::clone(app.supervisor()?);
     let cont = match input.continue_from.as_deref() {
-        Some(c) => Some(continuation(&sup, &input, c)?),
+        Some(c) => Some(continuation(&sup, &input, c).await?),
         None => None,
     };
     let workspace = match &cont {
