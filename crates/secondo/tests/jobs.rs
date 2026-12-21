@@ -2766,6 +2766,87 @@ async fn stop_gate_skips_fingerprinting_below_the_line_threshold() {
 }
 
 #[tokio::test]
+async fn stop_gate_ignores_binary_content_edits_only_with_a_positive_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let binary = work.join("sample image.bin");
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+
+    for (session, threshold, staged) in [
+        ("untracked", 2, false),
+        ("staged", 2, true),
+        ("zero-threshold", 0, false),
+    ] {
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!("[review]\nauto_min_lines = {threshold}\n[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\ninbox = false\n"),
+        )
+        .unwrap();
+        let event = |name: &str| {
+            json!({"session_id": session, "cwd": work, "hook_event_name": name,
+                "source": "startup", "stop_hook_active": false})
+        };
+        let change_binary = |contents: &[u8]| {
+            std::fs::write(&binary, contents).unwrap();
+            if staged {
+                git(&work, &["add", "--", "sample image.bin"]);
+            }
+        };
+        let stop = || {
+            let (out, ok) = hook(dir.path(), "claude", &event("Stop"), &[]);
+            assert!(ok, "{session}: {out}");
+            out
+        };
+        let note = work.join("notes.txt");
+        std::fs::write(&note, "edited before the session\n").unwrap();
+        change_binary(b"\0binary 1");
+        assert!(hook(dir.path(), "claude", &event("SessionStart"), &[]).1);
+        assert!(stop().is_empty(), "{session}: unchanged baseline");
+        std::fs::write(&note, "edited during the session\n").unwrap();
+        assert!(
+            stop().contains("2 changed lines"),
+            "{session}: first text edit"
+        );
+
+        change_binary(b"\0binary 2");
+        let repeated = stop();
+        assert_eq!(
+            repeated.contains("block"),
+            threshold == 0,
+            "{session}: {repeated:?}"
+        );
+        #[cfg(unix)]
+        if threshold > 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+            git(&work, &["config", "core.filemode", "true"]);
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if staged {
+                git(&work, &["add", "--", "sample image.bin"]);
+            }
+            assert!(
+                stop().contains("2 changed lines"),
+                "{session}: binary mode changed"
+            );
+        }
+        change_binary(b"now a text file\n");
+        assert!(
+            stop().contains("3 changed lines"),
+            "{session}: binary became text"
+        );
+        std::fs::write(&note, "another text edit\n").unwrap();
+        assert!(
+            stop().contains("3 changed lines"),
+            "{session}: second text edit"
+        );
+        if staged {
+            git(&work, &["restore", "--staged", "--", "sample image.bin"]);
+        }
+        std::fs::remove_file(&binary).unwrap();
+    }
+    server.close().await;
+}
+
+#[tokio::test]
 async fn stop_gate_counts_root_untracked_files_from_subdirectories() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
