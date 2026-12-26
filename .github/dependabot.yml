@@ -11,6 +11,10 @@ updates:
 
   - package-ecosystem: github-actions
     directory: "/"
+    # cargo-dist generates release.yml and fails the plan check when it
+    # differs; `dist init` after a dist upgrade updates it.
+    exclude-paths:
+      - ".github/workflows/release.yml"
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
