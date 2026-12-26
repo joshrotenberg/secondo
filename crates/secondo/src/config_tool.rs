@@ -154,6 +154,10 @@ pub struct ConfigOutput {
     pub changed: Option<Change>,
     /// Keys only the user file may set.
     pub user_only_keys: Vec<String>,
+    /// Backend settings that a `backends` list makes secondo ignore, one
+    /// sentence each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored: Vec<String>,
 }
 
 fn invalid(message: impl Into<String>) -> ErrorInfo {
@@ -289,6 +293,11 @@ pub fn run_locked(
         settings,
         changed,
         user_only_keys: USER_ONLY.iter().map(|k| (*k).to_string()).collect(),
+        // From the files as they are now; a file that does not load has
+        // its problems listed above instead.
+        ignored: crate::config::load(user, Some(workspace))
+            .map(|c| c.ignored_backends())
+            .unwrap_or_default(),
     }
 }
 

@@ -520,6 +520,37 @@ impl Config {
             .filter(|b| self.allows_for(verb, *b))
     }
 
+    /// The `<tool>.backend` and `default_backend` settings that would pick a
+    /// tool's backend but that its `backends` list does not allow, so
+    /// [`Config::backend`] skips them: one sentence each, naming the key,
+    /// its file and the list (#566).
+    pub fn ignored_backends(&self) -> Vec<String> {
+        let names = self.layer_names();
+        let mut out: Vec<String> = Vec::new();
+        for verb in [Verb::Ask, Verb::Review, Verb::Challenge, Verb::Delegate] {
+            let found = self.layers().into_iter().enumerate().find_map(|(i, f)| {
+                match (verb_of(f, verb).backend, f.default_backend) {
+                    (Some(b), _) => Some((i, format!("{}.backend", verb.name()), b)),
+                    (None, Some(b)) => Some((i, "default_backend".to_string(), b)),
+                    (None, None) => None,
+                }
+            });
+            let Some((i, key, b)) = found else { continue };
+            if self.allows_for(verb, b) {
+                continue;
+            }
+            let line = format!(
+                "`{key} = \"{}\"` in {} is ignored for {}: {} does not allow it",
+                b.program(),
+                names[i],
+                verb.name(),
+                self.backends_source_for(verb)
+            );
+            out.push(line);
+        }
+        out
+    }
+
     /// The `backends` lists `pick` finds, layered (#420): the
     /// highest-precedence list, in its own order, keeps only the backends
     /// every lower list also allows. A repository can narrow or reorder
@@ -1200,6 +1231,39 @@ mod tests {
             .to_string();
         assert!(err.contains("\"block\", \"note\" or \"off\""), "{err}");
         assert!(!err.contains("untagged"), "{err}");
+    }
+
+    #[test]
+    fn a_backend_setting_the_list_does_not_allow_is_reported() {
+        let config = Config::from_file(
+            toml::from_str("backends = [\"claude\"]\n[review]\nbackend = \"codex\"\n").unwrap(),
+        );
+        assert_eq!(config.backend(Verb::Review), None);
+        let ignored = config.ignored_backends();
+        assert_eq!(ignored.len(), 1, "{ignored:?}");
+        assert!(
+            ignored[0].starts_with("`review.backend = \"codex\"`"),
+            "{ignored:?}"
+        );
+        assert!(ignored[0].contains("ignored for review"), "{ignored:?}");
+        assert!(ignored[0].contains("`backends`"), "{ignored:?}");
+
+        // default_backend, once per tool it would pick for.
+        let config = Config::from_file(
+            toml::from_str("default_backend = \"codex\"\n[ask]\nbackends = [\"claude\"]\n")
+                .unwrap(),
+        );
+        let ignored = config.ignored_backends();
+        assert_eq!(ignored.len(), 1, "{ignored:?}");
+        assert!(ignored[0].contains("ignored for ask"), "{ignored:?}");
+        assert!(ignored[0].contains("`ask.backends`"), "{ignored:?}");
+
+        // Allowed settings say nothing.
+        let config = Config::from_file(
+            toml::from_str("backends = [\"claude\", \"codex\"]\n[review]\nbackend = \"codex\"\n")
+                .unwrap(),
+        );
+        assert!(config.ignored_backends().is_empty());
     }
 
     #[test]
