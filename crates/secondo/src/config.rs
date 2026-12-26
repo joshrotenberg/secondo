@@ -540,7 +540,7 @@ impl Config {
                 continue;
             }
             let line = format!(
-                "`{key} = \"{}\"` in {} is ignored for {}: {} does not allow it",
+                "`{key} = \"{}\"` in {} is ignored for {}: it is not in the allowed list (from {})",
                 b.program(),
                 names[i],
                 verb.name(),
@@ -1246,7 +1246,7 @@ mod tests {
             "{ignored:?}"
         );
         assert!(ignored[0].contains("ignored for review"), "{ignored:?}");
-        assert!(ignored[0].contains("`backends`"), "{ignored:?}");
+        assert!(ignored[0].contains("not in the allowed list"), "{ignored:?}");
 
         // default_backend, once per tool it would pick for.
         let config = Config::from_file(
