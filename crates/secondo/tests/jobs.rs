@@ -1972,6 +1972,11 @@ fn hook(dir: &Path, host: &str, event: &Value, extra_env: &[(&str, &str)]) -> (S
         .args(["hook", "--host", host])
         .env("SECONDO_STATE_DIR", dir.join("state"))
         .env("SECONDO_CONFIG", dir.join("config.toml"))
+        // The hosts' plugin installs: never the real ones.
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude-home"))
+        .env("CODEX_HOME", dir.join("codex-home"))
+        .env_remove("PLUGIN_ROOT")
+        .env_remove("CLAUDE_PLUGIN_ROOT")
         .env_remove("SECONDO_DEPTH")
         .env_remove("SECONDO_DISABLE")
         .stdin(Stdio::piped())
@@ -2165,6 +2170,80 @@ fn hooks_exit_zero_and_never_create_state() {
     child.stdin.take().unwrap().write_all(b"{not json").unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success() && out.stdout.is_empty());
+}
+
+/// A session start says when the plugin the host loaded does not match the
+/// binary, with no state database and whatever the hook settings say, and
+/// says nothing when they match, after compaction or at depth 1.
+#[test]
+fn session_start_says_when_the_plugin_does_not_match() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("work")).unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[hooks]\nsession = false\ninbox = false\n",
+    )
+    .unwrap();
+    let root = dir.path().join("plugin");
+    std::fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(root.join(".codex-plugin")).unwrap();
+    let manifest = |version: &str| {
+        for d in [".claude-plugin", ".codex-plugin"] {
+            std::fs::write(
+                root.join(d).join("plugin.json"),
+                format!(r#"{{"name":"secondo","version":"{version}"}}"#),
+            )
+            .unwrap();
+        }
+    };
+    let start = |source: &str| {
+        json!({
+            "session_id": "s-1",
+            "cwd": dir.path().join("work"),
+            "hook_event_name": "SessionStart",
+            "source": source
+        })
+    };
+    let root_env = root.to_str().unwrap();
+    manifest("0.0.1");
+    for (host, var) in [("claude", "CLAUDE_PLUGIN_ROOT"), ("codex", "PLUGIN_ROOT")] {
+        let (out, ok) = hook(dir.path(), host, &start("startup"), &[(var, root_env)]);
+        assert!(ok, "{out}");
+        let v: Value = serde_json::from_str(out.trim()).unwrap();
+        let shown = v["systemMessage"].as_str().unwrap();
+        assert!(shown.contains("plugin version 0.0.1 differs"), "{shown}");
+        assert!(
+            shown.contains(&format!("secondo plugin install --host {host}")),
+            "{shown}"
+        );
+        let told = context(&out);
+        assert!(told.contains("offer to run the fix"), "{told}");
+        assert!(told.contains("unless they say yes"), "{told}");
+    }
+    assert!(!dir.path().join("state").exists(), "the hook created state");
+    let (out, _) = hook(
+        dir.path(),
+        "claude",
+        &start("compact"),
+        &[("CLAUDE_PLUGIN_ROOT", root_env)],
+    );
+    assert_eq!(out, "");
+    let (out, _) = hook(
+        dir.path(),
+        "claude",
+        &start("startup"),
+        &[("CLAUDE_PLUGIN_ROOT", root_env), ("SECONDO_DEPTH", "1")],
+    );
+    assert_eq!(out, "");
+    // The release's own version, as the GitHub marketplace serves it.
+    manifest(env!("CARGO_PKG_VERSION"));
+    let (out, _) = hook(
+        dir.path(),
+        "claude",
+        &start("resume"),
+        &[("CLAUDE_PLUGIN_ROOT", root_env)],
+    );
+    assert_eq!(out, "");
 }
 
 #[tokio::test]

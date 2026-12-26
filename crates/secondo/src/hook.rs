@@ -73,6 +73,8 @@ fn handle(host: Host) -> Option<String> {
     let config = crate::config::load_for_hook(user.as_deref(), Some(&cwd))
         .or_else(|_| crate::config::load_for_hook(user.as_deref(), None))
         .unwrap_or_default();
+    let mut lines = Vec::new();
+    let mut user = Vec::new();
     let (session_on, inbox_on) = (config.session_hook(), config.inbox_hook());
     let stop_mode = config.stop_review();
     // Note mode delivers through UserPromptSubmit even with the inbox off.
@@ -109,14 +111,18 @@ fn handle(host: Host) -> Option<String> {
         Kind::Other => false,
     };
     if !wanted {
-        return None;
+        return finish(host, &event, lines, user);
     }
     // The hook never creates the state database: no database, no jobs.
-    let db_path = default_state_dir().ok()?.join("state.db");
+    let Some(db_path) = default_state_dir().ok().map(|d| d.join("state.db")) else {
+        return finish(host, &event, lines, user);
+    };
     if !db_path.is_file() {
-        return None;
+        return finish(host, &event, lines, user);
     }
-    let db = Db::open(&db_path).ok()?;
+    let Ok(db) = Db::open(&db_path) else {
+        return finish(host, &event, lines, user);
+    };
     let host_pid = parent_pid();
     let host_started = host_pid.and_then(quick_start_time);
     let host_process = host_pid.map(|pid| HostProcess {
@@ -124,9 +130,8 @@ fn handle(host: Host) -> Option<String> {
         started: host_started.as_deref(),
     });
     let now = now_ms();
-    let mut lines = Vec::new();
-    // Shown to the user, not only the agent, so secondo is seen in the loop.
-    let mut user = Vec::new();
+    // `user` is shown to the user, not only the agent, so secondo is seen
+    // in the loop.
     match kind {
         Kind::BeforeTool => {
             // HEAD before the call, so the call after it can tell whether
@@ -375,6 +380,43 @@ fn handle(host: Host) -> Option<String> {
             return None;
         }
         Kind::Other => {}
+    }
+    finish(host, &event, lines, user)
+}
+
+/// The hook's output. A session start first says when the plugin files the
+/// host loaded do not match this binary: on every new, resumed or cleared
+/// session until fixed, whatever the hook settings say, since a stale
+/// plugin affects every feature. It runs last, so the session's own work is
+/// done even if reading the plugin is slow.
+fn finish(
+    host: Host,
+    event: &Event,
+    mut lines: Vec<String>,
+    mut user: Vec<String>,
+) -> Option<String> {
+    if event.hook_event_name == "SessionStart" && event.source.as_deref() != Some("compact") {
+        // Claude Code gives its hooks CLAUDE_PLUGIN_ROOT; Codex gives
+        // PLUGIN_ROOT and, for Claude plugins, CLAUDE_PLUGIN_ROOT too.
+        let root = match host {
+            Host::Claude => env_flag("CLAUDE_PLUGIN_ROOT"),
+            _ => env_flag("PLUGIN_ROOT").or_else(|| env_flag("CLAUDE_PLUGIN_ROOT")),
+        };
+        if let Some((problem, next)) = crate::hosts::plugin_mismatch(
+            host == Host::Claude,
+            root.as_deref().map(Path::new),
+            &crate::hosts::SetupPaths::from_env(),
+        ) {
+            lines.insert(
+                0,
+                format!(
+                    "[secondo] The secondo plugin does not match the secondo binary: {problem}. \
+                     Tell the user in one line, and offer to run the fix: {next}. \
+                     Run nothing for it unless they say yes."
+                ),
+            );
+            user.insert(0, format!("secondo: {problem}; fix: {next}"));
+        }
     }
     output_with(&event.hook_event_name, &lines, &user)
 }

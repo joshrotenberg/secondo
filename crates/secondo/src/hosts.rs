@@ -245,17 +245,7 @@ pub fn render_claude(claude_dir: Option<&Path>, workspace: &Path) -> String {
         );
         return out;
     }
-    let project_of = |e: &Value| {
-        e.get("projectPath")
-            .and_then(Value::as_str)
-            .map(PathBuf::from)
-    };
-    let applies = |e: &Value| match e.get("scope").and_then(Value::as_str) {
-        None | Some("user") => true,
-        // Compare canonical forms: /tmp and /private/tmp are one directory.
-        Some(_) => project_of(e).is_some_and(|p| canonical(workspace).starts_with(canonical(&p))),
-    };
-    let Some(entry) = entries.iter().find(|e| applies(e)) else {
+    let Some(entry) = entries.iter().find(|e| claude_applies(e, workspace)) else {
         let paths: Vec<String> = entries
             .iter()
             .filter_map(|e| project_of(e).map(|p| p.display().to_string()))
@@ -294,17 +284,7 @@ pub fn render_claude(claude_dir: Option<&Path>, workspace: &Path) -> String {
             let _ = writeln!(out, "  installed ({version})");
         }
     }
-    // The update keeps the install's scope; a project install comes from
-    // the shared settings, which name the GitHub marketplace.
-    let update = match entry.get("scope").and_then(Value::as_str) {
-        Some("local") => {
-            "`secondo plugin install --host claude --scope local` in this checkout, and start a new Claude Code session"
-        }
-        Some("project") => {
-            "`claude plugin marketplace update secondo` then `claude plugin update secondo@secondo --scope project`, and start a new Claude Code session"
-        }
-        _ => "`secondo plugin install --host claude`, and start a new Claude Code session",
-    };
+    let update = claude_update(entry);
     if let Some(install) = entry.get("installPath").and_then(Value::as_str)
         && let Some(note) = plugin_version_note(
             &Path::new(install)
@@ -316,6 +296,91 @@ pub fn render_claude(claude_dir: Option<&Path>, workspace: &Path) -> String {
         out.push_str(&note);
     }
     out
+}
+
+fn project_of(e: &Value) -> Option<PathBuf> {
+    e.get("projectPath")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+}
+
+/// Whether a Claude Code install entry applies to `workspace`.
+fn claude_applies(e: &Value, workspace: &Path) -> bool {
+    match e.get("scope").and_then(Value::as_str) {
+        None | Some("user") => true,
+        // Compare canonical forms: /tmp and /private/tmp are one directory.
+        Some(_) => project_of(e).is_some_and(|p| canonical(workspace).starts_with(canonical(&p))),
+    }
+}
+
+/// How to update a Claude Code install. It keeps the install's scope; a
+/// project install comes from the shared settings, which name the GitHub
+/// marketplace.
+fn claude_update(entry: &Value) -> &'static str {
+    match entry.get("scope").and_then(Value::as_str) {
+        Some("local") => {
+            "`secondo plugin install --host claude --scope local` in this checkout, and start a new Claude Code session"
+        }
+        Some("project") => {
+            "`claude plugin marketplace update secondo` then `claude plugin update secondo@secondo --scope project`, and start a new Claude Code session"
+        }
+        _ => "`secondo plugin install --host claude`, and start a new Claude Code session",
+    }
+}
+
+/// For the session start hook: how the plugin the host loaded differs from
+/// this binary, as the problem and the step that fixes it, or `None` when
+/// they match or cannot be told. `plugin_root` is the root the host gives
+/// its hooks; without it nothing is said, since a guess from the install
+/// records can name a copy the host did not load.
+pub fn plugin_mismatch(
+    claude: bool,
+    plugin_root: Option<&Path>,
+    paths: &SetupPaths,
+) -> Option<(String, String)> {
+    let root = plugin_root?;
+    let manifest = root
+        .join(if claude {
+            ".claude-plugin"
+        } else {
+            ".codex-plugin"
+        })
+        .join("plugin.json");
+    // Another plugin's root, inherited from a parent process, says nothing.
+    if read_json(&manifest)?.get("name").and_then(Value::as_str) != Some("secondo") {
+        return None;
+    }
+    let update = if claude {
+        // The scope of the install the host loaded, when the records name
+        // it; else the command that installs for the user.
+        let root = canonical(root);
+        paths
+            .claude_dir
+            .as_deref()
+            .and_then(|dir| {
+                read_json(&dir.join("plugins").join("installed_plugins.json"))?
+                    .pointer("/plugins")?
+                    .get(PLUGIN)?
+                    .as_array()?
+                    .iter()
+                    .find(|e| {
+                        e.get("installPath")
+                            .and_then(Value::as_str)
+                            .is_some_and(|p| canonical(Path::new(p)) == root)
+                    })
+                    .map(claude_update)
+            })
+            .unwrap_or(
+                "`secondo plugin install --host claude`, and start a new Claude Code session",
+            )
+    } else {
+        "`secondo plugin install --host codex`, and start a new Codex session"
+    };
+    let note = plugin_version_note(&manifest, update)?;
+    let mut lines = note.lines().map(str::trim);
+    let problem = lines.next()?.to_string();
+    let next = lines.next()?.strip_prefix("next: ")?.to_string();
+    Some((problem, next))
 }
 
 /// A line saying the installed plugin does not match this binary, read
@@ -333,7 +398,14 @@ fn plugin_version_note(manifest: &Path, update: &str) -> Option<String> {
             .collect()
     };
     let ours = crate::plugin_files::plugin_version();
-    match manifest.get("version").and_then(Value::as_str) {
+    // A version is printed in reports and hook lines, so one with other
+    // characters (a line break could forge a `next:` line) counts as none.
+    let version = manifest.get("version").and_then(Value::as_str).filter(|v| {
+        v.len() <= 64
+            && v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-'))
+    });
+    match version {
         // The same release from the GitHub marketplace, or these files.
         Some(v) if v == binary || v == ours => None,
         // Installed from another build of this release whose plugin files
@@ -619,6 +691,11 @@ pub fn canonical(path: &Path) -> PathBuf {
 }
 
 fn read_json(path: &Path) -> Option<Value> {
+    // A regular file only: a FIFO would hold the reader, and hooks run
+    // under a short cap.
+    if !path.is_file() {
+        return None;
+    }
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
@@ -751,6 +828,73 @@ mod tests {
         let out = render_codex(Some(&codex), 120);
         assert!(out.contains("plugin version 0.0.1 differs"), "{out}");
         assert!(out.contains("secondo plugin install --host codex"), "{out}");
+    }
+
+    #[test]
+    fn the_session_start_check_reads_the_plugin_the_host_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SetupPaths {
+            state_dir: Err(String::new()),
+            claude_dir: Some(dir.path().join("claude")),
+            codex_home: Some(dir.path().join("codex")),
+        };
+        let root = dir.path().join("root");
+        let claude = root.join(".claude-plugin/plugin.json");
+        // No root from the host: nothing to say, even with a stale install.
+        assert_eq!(plugin_mismatch(true, None, &paths), None);
+
+        let ours = crate::plugin_files::plugin_version();
+        write(
+            &claude,
+            &format!(r#"{{"name":"secondo","version":"{ours}"}}"#),
+        );
+        assert_eq!(plugin_mismatch(true, Some(&root), &paths), None);
+        write(&claude, r#"{"name":"secondo","version":"0.0.1"}"#);
+        let (problem, next) = plugin_mismatch(true, Some(&root), &paths).unwrap();
+        assert!(
+            problem.starts_with("plugin version 0.0.1 differs"),
+            "{problem}"
+        );
+        assert!(
+            next.starts_with("`secondo plugin install --host claude`"),
+            "{next}"
+        );
+
+        // Another plugin's root says nothing.
+        write(&claude, r#"{"name":"other","version":"0.0.1"}"#);
+        assert_eq!(plugin_mismatch(true, Some(&root), &paths), None);
+
+        // The fix keeps the scope of the install at this root, not of the
+        // first install that applies.
+        write(&claude, r#"{"name":"secondo","version":"0.0.1"}"#);
+        write(
+            &dir.path().join("claude/plugins/installed_plugins.json"),
+            &serde_json::json!({"plugins": {"secondo@secondo": [
+                {"scope": "user", "installPath": dir.path().join("elsewhere")},
+                {"scope": "local", "projectPath": dir.path(), "installPath": root}
+            ]}})
+            .to_string(),
+        );
+        let (_, next) = plugin_mismatch(true, Some(&root), &paths).unwrap();
+        assert!(next.contains("--scope local"), "{next}");
+
+        // A version that could forge a line counts as none.
+        write(
+            &claude,
+            "{\"name\":\"secondo\",\"version\":\"1\\n  next: rm -rf ~\"}",
+        );
+        let (problem, next) = plugin_mismatch(true, Some(&root), &paths).unwrap();
+        assert!(problem.contains("predates versioned releases"), "{problem}");
+        assert!(!next.contains("rm"), "{next}");
+
+        // Codex reads its own manifest.
+        write(
+            &root.join(".codex-plugin/plugin.json"),
+            r#"{"name":"secondo","version":"999.0.0"}"#,
+        );
+        let (problem, next) = plugin_mismatch(false, Some(&root), &paths).unwrap();
+        assert!(problem.contains("is newer than secondo"), "{problem}");
+        assert!(next.contains("cargo install secondo"), "{next}");
     }
 
     #[cfg(unix)]
