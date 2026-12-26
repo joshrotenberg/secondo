@@ -34,7 +34,7 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 | Output and rendering | `claude_garbage_is_returned_raw`, `non_utf8_backend_stdout_keeps_later_events_and_the_log`, `findings_text_that_is_not_json_is_raw`, `fenced_json_is_accepted`, `output_is_host_json_and_capped`, `an_oversized_diff_is_an_error_not_a_partial_patch`, `a_non_utf8_diff_reports_where_to_find_the_original_patch`, `a_review_diff_cut_inside_utf8_can_still_be_read`, `approved_reviews_render_nonblocking_findings`, `lists_tools_with_output_schemas` |
 | Review input and reviewer-reported coverage | `review_reports_model_coverage_gaps_separately_from_prepared_input`, `reviewer_coverage_distinguishes_unknown_from_no_reported_gaps` |
 | Bounded job logs | `job_log_keeps_complete_lines_and_reports_when_none_fit` |
-| Malformed structured findings | `malformed_findings_are_raw_without_a_structured_verdict` |
+| Malformed structured findings | `malformed_findings_are_raw_without_a_structured_verdict`, `a_stored_result_with_malformed_findings_reads_back_as_unparsed` |
 | CI broken by CLI releases | `unreadable_version_is_a_problem_not_a_failure`, `versions_below_the_minimum_are_too_old`, `parses_claude_version`, `parses_codex_version`, `unreadable_output_is_unknown_with_the_cli_message` |
 | Recursion | `ask_refuses_inside_a_job`, `ask_refuses_when_an_ancestor_is_a_running_job`, `config_set_refuses_inside_a_job`, `setup_and_argument_failures_have_their_own_codes` |
 | Delegate patch portability | `take_apply_from_a_subdirectory_applies_every_file` (POSIX shell), `delegate_take_applies_binary_files` (saved and generated patches), `pruned_take_applies_the_relocated_patch_from_a_subdirectory` (state move and shell quoting) |

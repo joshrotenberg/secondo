@@ -999,12 +999,55 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<JobRecord>>
     {
         pin_legacy_delegate_take(envelope);
     }
+    if (info.kind == "review" || info.kind == "challenge")
+        && let Some(envelope) = &mut envelope
+    {
+        flag_malformed_findings(envelope);
+    }
     Ok(Some(JobRecord {
         info,
         server_id,
         pid,
         envelope,
     }))
+}
+
+/// Keys of a review or challenge result that secondo writes whatever the
+/// backend replied.
+const PREPARED_KEYS: [&str; 4] = ["target", "snapshot", "coverage", "paths"];
+
+/// A review or challenge result stored before #562 can claim a verdict
+/// without a valid findings list (#563). Show it as a new malformed reply
+/// is shown: the claim in `raw`, the prepared keys kept, and
+/// `output_unparseable`, so no verdict is presented as a valid review.
+fn flag_malformed_findings(envelope: &mut Envelope) {
+    let Some(serde_json::Value::Object(result)) = &envelope.result else {
+        return;
+    };
+    if !result.contains_key("verdict") && !result.contains_key("findings") {
+        return;
+    }
+    let valid = matches!(
+        result.get("verdict").and_then(serde_json::Value::as_str),
+        Some("approve" | "needs_attention" | "block")
+    ) && result
+        .get("findings")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|f| f.iter().all(serde_json::Value::is_object));
+    if valid {
+        return;
+    }
+    let (kept, claimed): (serde_json::Map<_, _>, serde_json::Map<_, _>) = result
+        .clone()
+        .into_iter()
+        .partition(|(k, _)| PREPARED_KEYS.contains(&k.as_str()));
+    if envelope.raw.is_none() {
+        envelope.raw = Some(serde_json::Value::Object(claimed).to_string());
+    }
+    envelope.result = (!kept.is_empty()).then_some(serde_json::Value::Object(kept));
+    if !envelope.warnings.iter().any(|w| w == "output_unparseable") {
+        envelope.warnings.push("output_unparseable".to_string());
+    }
 }
 
 // Older envelopes used the branch name in take. Preserve the original diff
@@ -1249,6 +1292,48 @@ mod tests {
             warnings: vec![],
             error: None,
             next_step: None,
+        }
+    }
+
+    /// #563: a stored review whose findings are not a list reads back with
+    /// no verdict, its coverage kept and its claim in `raw`; a valid one
+    /// reads back unchanged.
+    #[test]
+    fn a_stored_result_with_malformed_findings_reads_back_as_unparsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        let now = 1_000_000;
+        db.register_server("s", 1, None, None, now).unwrap();
+        let coverage = serde_json::json!({"files_reviewed": ["notes.txt"]});
+        for (id, findings, valid) in [
+            ("j-1", serde_json::Value::Null, false),
+            ("j-2", serde_json::json!([{"title": "x"}]), true),
+        ] {
+            let mut info = job(id);
+            info.kind = "review".into();
+            assert!(db.insert_job_within_limit(&info, "s", 2, now).unwrap());
+            let mut env = finished(id);
+            env.job.as_mut().unwrap().kind = "review".into();
+            env.result = Some(serde_json::json!({
+                "verdict": "approve", "summary": "s", "findings": findings,
+                "coverage": coverage,
+            }));
+            env.warnings = vec!["the structured result has no findings list".into()];
+            db.finish(&env, now).unwrap();
+            let read = db.get(id).unwrap().unwrap().envelope.unwrap();
+            let result = read.result.unwrap();
+            assert_eq!(result["coverage"], coverage);
+            if valid {
+                assert_eq!(result["verdict"], "approve");
+                assert!(read.raw.is_none());
+                continue;
+            }
+            assert!(result.get("verdict").is_none(), "{result}");
+            let raw: serde_json::Value = serde_json::from_str(&read.raw.unwrap()).unwrap();
+            assert_eq!(raw["verdict"], "approve");
+            assert!(raw["findings"].is_null());
+            assert!(raw.get("coverage").is_none());
+            assert!(read.warnings.iter().any(|w| w == "output_unparseable"));
         }
     }
 
