@@ -107,6 +107,9 @@ Secondo narrows the backends in layers ([ADR 12](adr/0012-choose-backends-in-lay
    through `secondo_config`). A call or `continue_from` that names another
    backend is refused, and a configured `default_backend`, per-tool
    `backend` or `[review] native = true` that needs another is skipped.
+   `secondo doctor`, `secondo_backends` (`selection.ignored`) and
+   `secondo_config` (`ignored`) name a skipped `default_backend` or per-tool
+   `backend` and the list that rules it out.
 4. **Strategy:** a backend named in the call wins, then a configured
    `default_backend` or per-tool `backend`, then the `backends` list in its
    order. With no list, the provider that is not the host comes first (Codex

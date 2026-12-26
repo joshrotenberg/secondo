@@ -178,6 +178,10 @@ pub struct Selection {
     /// A tool's own `backends` list, which wins over `allowed` for it, by
     /// tool.
     pub lists: std::collections::BTreeMap<String, Vec<BackendKind>>,
+    /// Backend settings that a `backends` list makes secondo ignore, one
+    /// sentence each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored: Vec<String>,
     /// For a review: `list_order` (the `backends` order) or
     /// `cross_provider` (the provider that is not the host, then the
     /// host's own). `unavailable` means the configuration could not be loaded.
@@ -717,6 +721,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
                             settings: Vec::new(),
                             changed: None,
                             user_only_keys: Vec::new(),
+                            ignored: Vec::new(),
                         },
                     };
                     // Apply the user limits now, independently of repository config.
@@ -1166,6 +1171,7 @@ pub(crate) async fn selection(app: &App, host: Option<&str>) -> Selection {
             allowed_by: None,
             configured: Default::default(),
             lists: Default::default(),
+            ignored: Vec::new(),
             strategy: "unavailable".into(),
             default: DefaultChoice {
                 backend: None,
@@ -1205,6 +1211,7 @@ pub(crate) async fn selection_for(
         allowed_by: config.backends().map(|_| config.backends_source()),
         configured,
         lists,
+        ignored: config.ignored_backends(),
         strategy: if config.backends_for(Verb::Review).is_some() {
             "list_order".into()
         } else {

@@ -78,6 +78,9 @@ pub async fn render_selection(
     for (verb, b) in &s.configured {
         let _ = writeln!(out, "  {verb}: {} (configured)", b.program());
     }
+    for line in &s.ignored {
+        let _ = writeln!(out, "  ignored: {line}");
+    }
     for (label, host) in [
         ("from Claude Code", "claude-code"),
         ("from Codex", "codex-mcp-client"),
