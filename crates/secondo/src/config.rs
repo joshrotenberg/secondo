@@ -1246,7 +1246,10 @@ mod tests {
             "{ignored:?}"
         );
         assert!(ignored[0].contains("ignored for review"), "{ignored:?}");
-        assert!(ignored[0].contains("not in the allowed list"), "{ignored:?}");
+        assert!(
+            ignored[0].contains("not in the allowed list"),
+            "{ignored:?}"
+        );
 
         // default_backend, once per tool it would pick for.
         let config = Config::from_file(
