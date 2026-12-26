@@ -245,17 +245,7 @@ pub fn render_claude(claude_dir: Option<&Path>, workspace: &Path) -> String {
         );
         return out;
     }
-    let project_of = |e: &Value| {
-        e.get("projectPath")
-            .and_then(Value::as_str)
-            .map(PathBuf::from)
-    };
-    let applies = |e: &Value| match e.get("scope").and_then(Value::as_str) {
-        None | Some("user") => true,
-        // Compare canonical forms: /tmp and /private/tmp are one directory.
-        Some(_) => project_of(e).is_some_and(|p| canonical(workspace).starts_with(canonical(&p))),
-    };
-    let Some(entry) = entries.iter().find(|e| applies(e)) else {
+    let Some(entry) = entries.iter().find(|e| claude_applies(e, workspace)) else {
         let paths: Vec<String> = entries
             .iter()
             .filter_map(|e| project_of(e).map(|p| p.display().to_string()))
@@ -294,17 +284,7 @@ pub fn render_claude(claude_dir: Option<&Path>, workspace: &Path) -> String {
             let _ = writeln!(out, "  installed ({version})");
         }
     }
-    // The update keeps the install's scope; a project install comes from
-    // the shared settings, which name the GitHub marketplace.
-    let update = match entry.get("scope").and_then(Value::as_str) {
-        Some("local") => {
-            "`secondo plugin install --host claude --scope local` in this checkout, and start a new Claude Code session"
-        }
-        Some("project") => {
-            "`claude plugin marketplace update secondo` then `claude plugin update secondo@secondo --scope project`, and start a new Claude Code session"
-        }
-        _ => "`secondo plugin install --host claude`, and start a new Claude Code session",
-    };
+    let update = claude_update(entry);
     if let Some(install) = entry.get("installPath").and_then(Value::as_str)
         && let Some(note) = plugin_version_note(
             &Path::new(install)
@@ -316,6 +296,82 @@ pub fn render_claude(claude_dir: Option<&Path>, workspace: &Path) -> String {
         out.push_str(&note);
     }
     out
+}
+
+fn project_of(e: &Value) -> Option<PathBuf> {
+    e.get("projectPath")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+}
+
+/// Whether a Claude Code install entry applies to `workspace`.
+fn claude_applies(e: &Value, workspace: &Path) -> bool {
+    match e.get("scope").and_then(Value::as_str) {
+        None | Some("user") => true,
+        // Compare canonical forms: /tmp and /private/tmp are one directory.
+        Some(_) => project_of(e).is_some_and(|p| canonical(workspace).starts_with(canonical(&p))),
+    }
+}
+
+/// How to update a Claude Code install. It keeps the install's scope; a
+/// project install comes from the shared settings, which name the GitHub
+/// marketplace.
+fn claude_update(entry: &Value) -> &'static str {
+    match entry.get("scope").and_then(Value::as_str) {
+        Some("local") => {
+            "`secondo plugin install --host claude --scope local` in this checkout, and start a new Claude Code session"
+        }
+        Some("project") => {
+            "`claude plugin marketplace update secondo` then `claude plugin update secondo@secondo --scope project`, and start a new Claude Code session"
+        }
+        _ => "`secondo plugin install --host claude`, and start a new Claude Code session",
+    }
+}
+
+/// For the session start hook: how the plugin the host loaded differs from
+/// this binary, as the problem and the step that fixes it, or `None` when
+/// they match or the plugin cannot be found. `plugin_root` is the root the
+/// host gives its hooks; without it the install doctor reports is read.
+pub fn plugin_mismatch(
+    claude: bool,
+    plugin_root: Option<&Path>,
+    paths: &SetupPaths,
+    workspace: &Path,
+) -> Option<(String, String)> {
+    let (dir, update) = if claude {
+        let entry = paths.claude_dir.as_deref().and_then(|dir| {
+            read_json(&dir.join("plugins").join("installed_plugins.json"))?
+                .pointer("/plugins")?
+                .get(PLUGIN)?
+                .as_array()?
+                .iter()
+                .find(|e| claude_applies(e, workspace))
+                .cloned()
+        });
+        let update = entry.as_ref().map_or(
+            "`secondo plugin install --host claude`, and start a new Claude Code session",
+            claude_update,
+        );
+        let dir = match plugin_root {
+            Some(root) => root.to_path_buf(),
+            None => PathBuf::from(entry?.get("installPath")?.as_str()?),
+        };
+        (dir.join(".claude-plugin"), update)
+    } else {
+        let dir = match plugin_root {
+            Some(root) => root.to_path_buf(),
+            None => installed_plugin(paths.codex_home.as_deref()?)?,
+        };
+        (
+            dir.join(".codex-plugin"),
+            "`secondo plugin install --host codex`, and start a new Codex session",
+        )
+    };
+    let note = plugin_version_note(&dir.join("plugin.json"), update)?;
+    let mut lines = note.lines().map(str::trim);
+    let problem = lines.next()?.to_string();
+    let next = lines.next()?.strip_prefix("next: ")?.to_string();
+    Some((problem, next))
 }
 
 /// A line saying the installed plugin does not match this binary, read
@@ -751,6 +807,69 @@ mod tests {
         let out = render_codex(Some(&codex), 120);
         assert!(out.contains("plugin version 0.0.1 differs"), "{out}");
         assert!(out.contains("secondo plugin install --host codex"), "{out}");
+    }
+
+    #[test]
+    fn the_session_start_check_reads_the_plugin_the_host_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SetupPaths {
+            state_dir: Err(String::new()),
+            claude_dir: Some(dir.path().join("claude")),
+            codex_home: Some(dir.path().join("codex")),
+        };
+        let root = dir.path().join("root");
+        let ws = dir.path();
+        // Nothing installed and no root: nothing to say.
+        assert_eq!(plugin_mismatch(true, None, &paths, ws), None);
+        assert_eq!(plugin_mismatch(false, None, &paths, ws), None);
+
+        let ours = crate::plugin_files::plugin_version();
+        write(
+            &root.join(".claude-plugin/plugin.json"),
+            &format!(r#"{{"version":"{ours}"}}"#),
+        );
+        assert_eq!(plugin_mismatch(true, Some(&root), &paths, ws), None);
+        write(
+            &root.join(".claude-plugin/plugin.json"),
+            r#"{"version":"0.0.1"}"#,
+        );
+        let (problem, next) = plugin_mismatch(true, Some(&root), &paths, ws).unwrap();
+        assert!(
+            problem.starts_with("plugin version 0.0.1 differs"),
+            "{problem}"
+        );
+        assert!(
+            next.starts_with("`secondo plugin install --host claude`"),
+            "{next}"
+        );
+
+        // A local install keeps its scope in the fix.
+        write(
+            &dir.path().join("claude/plugins/installed_plugins.json"),
+            &serde_json::json!({"plugins": {"secondo@secondo": [
+                {"scope": "local", "projectPath": ws, "installPath": root}
+            ]}})
+            .to_string(),
+        );
+        let (_, next) = plugin_mismatch(true, None, &paths, ws).unwrap();
+        assert!(next.contains("--scope local"), "{next}");
+
+        // Codex reads its own manifest, from the root or the cache.
+        write(
+            &root.join(".codex-plugin/plugin.json"),
+            r#"{"version":"999.0.0"}"#,
+        );
+        let (problem, next) = plugin_mismatch(false, Some(&root), &paths, ws).unwrap();
+        assert!(problem.contains("is newer than secondo"), "{problem}");
+        assert!(next.contains("cargo install secondo"), "{next}");
+        let cached = dir.path().join("codex/plugins/cache/secondo/secondo/x");
+        write(&cached.join(".mcp.json"), "{}");
+        write(
+            &cached.join(".codex-plugin/plugin.json"),
+            r#"{"version":"0.0.1"}"#,
+        );
+        let (_, next) = plugin_mismatch(false, None, &paths, ws).unwrap();
+        assert!(next.contains("--host codex"), "{next}");
     }
 
     #[cfg(unix)]

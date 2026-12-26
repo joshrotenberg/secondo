@@ -73,6 +73,27 @@ fn handle(host: Host) -> Option<String> {
     let config = crate::config::load_for_hook(user.as_deref(), Some(&cwd))
         .or_else(|_| crate::config::load_for_hook(user.as_deref(), None))
         .unwrap_or_default();
+    // Plugin files that do not match this binary, on every new or resumed
+    // session until fixed, whatever the hook settings say: a stale plugin
+    // affects every feature. It needs no state database.
+    let mut lines = Vec::new();
+    let mut user = Vec::new();
+    if kind == Kind::SessionStart && event.source.as_deref() != Some("compact") {
+        let root = env_flag("PLUGIN_ROOT").or_else(|| env_flag("CLAUDE_PLUGIN_ROOT"));
+        if let Some((problem, next)) = crate::hosts::plugin_mismatch(
+            host == Host::Claude,
+            root.as_deref().map(Path::new),
+            &crate::hosts::SetupPaths::from_env(),
+            &cwd,
+        ) {
+            lines.push(format!(
+                "[secondo] The secondo plugin does not match the secondo binary: {problem}. \
+                 Tell the user in one line, and offer to run the fix: {next}. \
+                 Run nothing for it unless they say yes."
+            ));
+            user.push(format!("secondo: {problem}; fix: {next}"));
+        }
+    }
     let (session_on, inbox_on) = (config.session_hook(), config.inbox_hook());
     let stop_mode = config.stop_review();
     // Note mode delivers through UserPromptSubmit even with the inbox off.
@@ -108,15 +129,20 @@ fn handle(host: Host) -> Option<String> {
         }
         Kind::Other => false,
     };
+    let early = || output_with(&event.hook_event_name, &lines, &user);
     if !wanted {
-        return None;
+        return early();
     }
     // The hook never creates the state database: no database, no jobs.
-    let db_path = default_state_dir().ok()?.join("state.db");
+    let Some(db_path) = default_state_dir().ok().map(|d| d.join("state.db")) else {
+        return early();
+    };
     if !db_path.is_file() {
-        return None;
+        return early();
     }
-    let db = Db::open(&db_path).ok()?;
+    let Ok(db) = Db::open(&db_path) else {
+        return early();
+    };
     let host_pid = parent_pid();
     let host_started = host_pid.and_then(quick_start_time);
     let host_process = host_pid.map(|pid| HostProcess {
@@ -124,9 +150,8 @@ fn handle(host: Host) -> Option<String> {
         started: host_started.as_deref(),
     });
     let now = now_ms();
-    let mut lines = Vec::new();
-    // Shown to the user, not only the agent, so secondo is seen in the loop.
-    let mut user = Vec::new();
+    // `user` is shown to the user, not only the agent, so secondo is seen
+    // in the loop.
     match kind {
         Kind::BeforeTool => {
             // HEAD before the call, so the call after it can tell whether

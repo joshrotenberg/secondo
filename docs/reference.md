@@ -28,8 +28,9 @@ and install `secondo@secondo` from it (ADR 11). It needs no network, and
 the plugin matches the binary. The plugin version is the secondo version
 plus a hash of the plugin files, such as `0.2.1+3f9c0a1b2d4e`.
 
-- Run it again after upgrading secondo to refresh the plugin; `secondo
-  doctor` says when the installed plugin differs from the binary.
+- Run it again after upgrading secondo to refresh the plugin. A new
+  session says when the plugin it loaded differs from the binary, and so
+  does `secondo doctor`.
 - `--dry-run` prints the commands and writes nothing. `all` means every host
   found on `PATH`. `--scope user|local` picks Claude Code's settings scope.
   `--scope project` is refused: it would put a path on this machine in the
