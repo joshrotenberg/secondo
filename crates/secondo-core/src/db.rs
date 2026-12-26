@@ -1042,10 +1042,12 @@ fn flag_malformed_findings(envelope: &mut Envelope) {
             .and_then(serde_json::Value::as_array)
             .is_some_and(|f| f.iter().all(serde_json::Value::is_object))
         // Normalization turned an all-dismissed reply into an approval and
-        // kept the backend's own verdict, which must be valid too.
-        && result
-            .get("backend_verdict")
-            .is_none_or(|v| is_verdict(Some(v)));
+        // kept the backend's own verdict as a string, which must be valid
+        // too. A field of that name on any other result is the backend's.
+        && !(result.get("verdict").and_then(serde_json::Value::as_str) == Some("approve")
+            && result
+                .get("backend_verdict")
+                .is_some_and(|v| v.is_string() && !is_verdict(Some(v))));
     if valid {
         return;
     }
@@ -1391,6 +1393,15 @@ mod tests {
             (
                 "j-6",
                 serde_json::json!({"snapshot": "abc", "coverage": coverage}),
+                None,
+                vec![],
+                false,
+            ),
+            // A backend's own `backend_verdict` field on a valid block.
+            (
+                "j-8",
+                serde_json::json!({"verdict": "block", "backend_verdict": null,
+                    "findings": [{"title": "x"}]}),
                 None,
                 vec![],
                 false,
