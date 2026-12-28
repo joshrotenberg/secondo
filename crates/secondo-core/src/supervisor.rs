@@ -1618,10 +1618,16 @@ fn sweep_orphans(db: &Db, now: i64) {
 
 /// [`sweep_orphans`], stopping a group with `stop`.
 fn sweep_orphans_with(db: &Db, now: i64, stop: impl Fn(u32)) {
-    // A server with a stale heartbeat is kept when its PID is alive with
-    // the start time it registered (#586). Windows keeps the heartbeat
-    // rule alone: `alive` cannot tell there.
-    let server_started = |pid| cfg!(unix).then(|| crate::start_time(pid)).flatten();
+    // A server with a stale heartbeat is kept when its PID still runs with
+    // the start time it registered (#586). An exited server that was not
+    // reaped keeps its PID and start time, so `running` is asked, not
+    // `alive`. Windows keeps the heartbeat rule alone: `alive` cannot tell
+    // there.
+    let server_started = |pid| {
+        (cfg!(unix) && crate::running(pid))
+            .then(|| crate::start_time(pid))
+            .flatten()
+    };
     let Ok(orphans) = db.fail_orphans(now, orphan_envelope, crate::alive, server_started) else {
         return;
     };
@@ -1986,6 +1992,39 @@ mod sweep_tests {
             db.get("j-1").unwrap().unwrap().info.state,
             JobState::Running
         );
+    }
+
+    /// #586: a server that exited but was not reaped still has its PID and
+    /// start time. It is gone once its heartbeat is stale.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_sweep_fails_the_job_of_a_stale_server_that_is_a_zombie() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_ms();
+        let mut server = std::process::Command::new("true").spawn().unwrap();
+        for _ in 0..100 {
+            if !crate::running(server.id()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(crate::alive(server.id()), "not reaped yet");
+        let started = crate::start_time(server.id()).expect("a zombie's start time");
+        let (db, mut child) = job_of_a_stale_server(dir.path(), &started, now);
+        db.register_server(
+            "s-stale",
+            server.id(),
+            Some(&started),
+            None,
+            None,
+            now - db::SERVER_STALE_MS - 1,
+        )
+        .unwrap();
+        let pid = child.id();
+        let stopped = sweep(&db, now, &mut child);
+        server.wait().unwrap();
+        assert_eq!(stopped, [pid]);
+        assert_eq!(db.get("j-1").unwrap().unwrap().info.state, JobState::Failed);
     }
 
     /// #586: the server's PID is alive, but with another start time, so it

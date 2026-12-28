@@ -319,8 +319,9 @@ impl Db {
     /// server that was stopped or starved, leaves a stale heartbeat on a
     /// server that still runs its jobs (#586). A record with no start time
     /// (written by an older secondo) is judged by the heartbeat alone, and
-    /// so is every record where `start_time` returns `None`. Returns the
-    /// jobs marked.
+    /// so is every record where `start_time` returns `None`. `start_time`
+    /// may be slow (it runs `ps` on macOS), so it is called before the write
+    /// transaction, not inside it. Returns the jobs marked.
     pub fn fail_orphans(
         &self,
         now: i64,
@@ -328,6 +329,32 @@ impl Db {
         alive: impl Fn(u32) -> bool,
         start_time: impl Fn(u32) -> Option<String>,
     ) -> DbResult<Vec<Orphan>> {
+        // Servers with a stale heartbeat and a running job that are still
+        // the process that registered.
+        let stale: Vec<(String, u32, String)> = self.with(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT id, pid, pid_started FROM servers
+                     WHERE stopped_at IS NULL AND heartbeat_at < ?1 AND pid_started IS NOT NULL
+                       AND id IN (SELECT server_id FROM jobs WHERE state = 'running')",
+                )
+                .map_err(err)?;
+            let rows = stmt
+                .query_map(params![now - SERVER_STALE_MS], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .map_err(err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(err)?;
+            Ok(rows)
+        })?;
+        let same_process: std::collections::HashSet<String> = stale
+            .into_iter()
+            .filter(|(_, pid, started)| {
+                alive(*pid) && start_time(*pid).as_deref() == Some(started.as_str())
+            })
+            .map(|(id, _, _)| id)
+            .collect();
         self.with(|c| {
             let tx = c
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -336,8 +363,7 @@ impl Db {
                 let mut stmt = tx
                     .prepare(
                         "SELECT j.id, j.server_id, j.pid, j.info, j.pid_started, s.pid,
-                                CASE WHEN s.stopped_at IS NULL THEN s.heartbeat_at ELSE 0 END,
-                                CASE WHEN s.stopped_at IS NULL THEN s.pid_started END
+                                s.heartbeat_at, s.stopped_at IS NOT NULL
                          FROM jobs j LEFT JOIN servers s ON s.id = j.server_id
                          WHERE j.state = 'running'",
                     )
@@ -352,35 +378,26 @@ impl Db {
                             row.get::<_, Option<String>>(4)?,
                             row.get::<_, Option<i64>>(5)?,
                             row.get::<_, Option<i64>>(6)?,
-                            row.get::<_, Option<String>>(7)?,
+                            row.get::<_, Option<bool>>(7)?,
                         ))
                     })
                     .map_err(err)?;
                 rows.collect::<Result<Vec<_>, _>>().map_err(err)?
             };
             let mut out = Vec::new();
-            // One answer per server, so a server with several jobs is
-            // checked once.
-            let mut servers: std::collections::HashMap<String, bool> =
-                std::collections::HashMap::new();
-            for (id, server_id, pid, info, pid_started, server_pid, heartbeat, server_started) in
-                orphans
-            {
-                let gone = *servers.entry(server_id.clone()).or_insert_with(|| {
-                    let Some(p) = server_pid.and_then(|p| u32::try_from(p).ok()) else {
-                        return true;
-                    };
-                    if !alive(p) {
-                        return true;
+            for (id, server_id, pid, info, pid_started, server_pid, heartbeat, stopped) in orphans {
+                let gone = match server_pid.and_then(|p| u32::try_from(p).ok()) {
+                    None => true,
+                    Some(_) if stopped == Some(true) => true,
+                    Some(p) if !alive(p) => true,
+                    // A stale heartbeat, unless the server was found
+                    // above to be the same process still. One that
+                    // stopped since then was caught by the arm before.
+                    Some(_) => {
+                        heartbeat.is_some_and(|h| h < now - SERVER_STALE_MS)
+                            && !same_process.contains(&server_id)
                     }
-                    let stale = heartbeat.is_some_and(|h| h < now - SERVER_STALE_MS);
-                    // A stopped server has heartbeat 0 and no start time
-                    // here, so it is always gone.
-                    stale
-                        && !server_started
-                            .as_deref()
-                            .is_some_and(|s| start_time(p).as_deref() == Some(s))
-                });
+                };
                 if !gone {
                     continue;
                 }
