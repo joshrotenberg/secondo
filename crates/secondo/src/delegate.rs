@@ -125,7 +125,8 @@ fn write_mode(config: &Config, requested: Option<SandboxMode>) -> Result<(Write,
         SandboxMode::Full if config.allow_full_access() => Ok((Write::Full, false)),
         SandboxMode::Full => Err(ErrorInfo::new(
             ErrorCode::InvalidArgument,
-            "sandbox `full` needs `allow_full_access = true` in the user config file",
+            "sandbox `full` is off, and only the user turns it on: ask the user to add \
+             `allow_full_access = true` to the user config file. secondo_config does not set it",
         )),
         SandboxMode::ReadOnly => Err(ErrorInfo::new(
             ErrorCode::InvalidArgument,
@@ -1471,7 +1472,7 @@ mod tests {
         assert!(write_mode(&config, Some(SandboxMode::ReadOnly)).is_err());
         let full = write_mode(&config, Some(SandboxMode::Full)).unwrap_err();
         assert!(
-            full.message.contains("allow_full_access"),
+            full.message.contains("allow_full_access") && full.message.contains("ask the user"),
             "{}",
             full.message
         );

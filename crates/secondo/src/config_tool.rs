@@ -34,6 +34,11 @@ const LIST_KEYS: [&str; 6] = [
     "delegate.worktree_copy",
 ];
 
+/// The settings this tool reads and removes but never assigns: each lifts
+/// a limit on what the calling agent's own calls can do, so only the user
+/// turns one on, by editing the user file (#585).
+const BY_HAND: [&str; 2] = ["allow_extra_args", "allow_full_access"];
+
 /// A change to one setting.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(extend("additionalProperties" = false))]
@@ -45,6 +50,8 @@ pub struct SetRequest {
     /// for `backends`, `ask.backends`, `review.backends`,
     /// `challenge.backends`, `delegate.backends` and
     /// `delegate.worktree_copy`. `null`, or leaving it out, removes the key.
+    /// `allow_extra_args` and `allow_full_access` can be removed but not
+    /// given a value: the user adds those to the user file by hand.
     #[serde(default)]
     pub value: Value,
     /// The file to change. Default `user`. `max_jobs`, `idle_timeout_seconds`,
@@ -164,6 +171,18 @@ fn invalid(message: impl Into<String>) -> ErrorInfo {
     ErrorInfo::new(ErrorCode::InvalidArgument, message)
 }
 
+/// The refusal for assigning a `BY_HAND` key: where the user adds the line.
+fn by_hand(key: &str, user: Option<&Path>) -> ErrorInfo {
+    let file = match user {
+        Some(path) => format!("the user config file {}", path.display()),
+        None => "the user config file".to_string(),
+    };
+    invalid(format!(
+        "secondo_config does not set {key}: only the user turns it on. Do not edit the file \
+         yourself; ask the user to add the line `{key} = true` to {file}"
+    ))
+}
+
 /// Run the tool without a lock.
 #[cfg(test)]
 pub fn run(user: Option<&Path>, workspace: &Path, set: Option<&SetRequest>) -> ConfigOutput {
@@ -188,6 +207,9 @@ pub fn run_locked(
             Scope::Repository => Some(repo.clone()),
         };
         match path {
+            _ if !req.value.is_null() && BY_HAND.contains(&req.key.as_str()) => {
+                error = Some(by_hand(&req.key, user));
+            }
             Some(path) => match apply(&path, req, lock_dir) {
                 Ok(change) => changed = Some(change),
                 Err(e) => error = Some(e),
@@ -1424,6 +1446,66 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         std::fs::set_permissions(&user, perms).unwrap();
+    }
+
+    /// #585: `allow_extra_args` and `allow_full_access` are not assigned
+    /// through the tool, in either file and whatever the value. Removing
+    /// one still works.
+    #[test]
+    fn the_keys_only_the_user_turns_on_are_not_assigned() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        let ws = dir.path();
+        for key in ["allow_extra_args", "allow_full_access"] {
+            for file in [Scope::User, Scope::Repository] {
+                for value in [Value::Bool(true), Value::Bool(false), Value::from("true")] {
+                    let out = run(Some(&user), ws, Some(&set(key, value, file)));
+                    assert!(!out.ok, "{key} in {file:?}");
+                    assert!(out.changed.is_none());
+                    let error = out.error.unwrap();
+                    assert_eq!(error.code, ErrorCode::InvalidArgument);
+                    assert!(error.message.contains("ask the user"), "{}", error.message);
+                    assert!(
+                        error.message.contains(&format!("`{key} = true`")),
+                        "{}",
+                        error.message
+                    );
+                    assert!(
+                        error.message.contains(&user.display().to_string()),
+                        "{}",
+                        error.message
+                    );
+                }
+            }
+        }
+        assert!(!user.exists());
+        assert!(!ws.join(".secondo.toml").exists());
+
+        // With no user config path the refusal still stands.
+        let out = run(
+            None,
+            ws,
+            Some(&set("allow_extra_args", true.into(), Scope::Repository)),
+        );
+        assert!(!out.ok);
+        assert!(out.error.unwrap().message.contains("ask the user"));
+        assert!(!ws.join(".secondo.toml").exists());
+
+        // What the user wrote is reported, and can be removed.
+        std::fs::write(&user, "allow_extra_args = true\nallow_full_access = true\n").unwrap();
+        let out = run(Some(&user), ws, None);
+        assert!(out.ok);
+        for key in ["allow_extra_args", "allow_full_access"] {
+            assert!(
+                out.settings.iter().any(|s| s.key == key && s.value == true),
+                "{key}"
+            );
+            let out = run(Some(&user), ws, Some(&set(key, Value::Null, Scope::User)));
+            assert!(out.ok, "{:?}", out.error);
+            assert_eq!(out.changed.unwrap().before, true);
+        }
+        let config = crate::config::load(Some(&user), None).unwrap();
+        assert!(!config.allow_extra_args() && !config.allow_full_access());
     }
 
     #[test]

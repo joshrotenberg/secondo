@@ -684,7 +684,9 @@ pub fn router(app: Arc<App>) -> McpRouter {
              it changes one setting in one file, keeping the file's comments, and refuses a \
              change that would make the file invalid. Changes apply to the next call; no \
              restart. Use it when the user asks to change how secondo behaves, for example \
-             `{\"set\": {\"key\": \"hooks.stop_review\", \"value\": true}}`.",
+             `{\"set\": {\"key\": \"hooks.stop_review\", \"value\": true}}`. It does not set \
+             `allow_extra_args` or `allow_full_access`: the user adds those to the user file \
+             by hand.",
             )
             .idempotent()
             .output_schema_for::<crate::config_tool::ConfigOutput>()
@@ -1075,8 +1077,9 @@ pub(crate) fn check_sandbox(
                 .to_string(),
         ),
         SandboxMode::Full if !config.allow_full_access() => refuse(
-            "sandbox `full` needs `allow_full_access = true` in the user config file, and is \
-             only for secondo_delegate"
+            "sandbox `full` is off and is only for secondo_delegate. Only the user turns it on: \
+             ask the user to add `allow_full_access = true` to the user config file. \
+             secondo_config does not set it"
                 .to_string(),
         ),
         SandboxMode::WorkspaceWrite | SandboxMode::Full => refuse(
@@ -1095,7 +1098,8 @@ pub(crate) fn check_extra_args(
     if !args.is_empty() && !config.allow_extra_args() {
         return Err(ErrorInfo::new(
             ErrorCode::InvalidArgument,
-            "`extra_args` is off; set `allow_extra_args = true` in the user config file to allow it",
+            "`extra_args` is off, and only the user turns it on: ask the user to add \
+             `allow_extra_args = true` to the user config file. secondo_config does not set it",
         ));
     }
     Ok(args)
@@ -2733,6 +2737,51 @@ mod tests {
         // Reading still works.
         let result = client.call_tool("secondo_config", json!({})).await;
         assert!(!result.is_error, "{:?}", result.structured_content);
+    }
+
+    /// #585: the calling agent cannot turn on what only the user may. The
+    /// refusal gives the file and the line, and reading still works.
+    #[tokio::test]
+    async fn config_set_refuses_the_keys_only_the_user_turns_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.toml");
+        let mut app = test_app(dir.path());
+        app.user_config = Some(user.clone());
+        let mut client = TestClient::from_router(router(Arc::new(app)));
+        client.initialize().await;
+        for key in ["allow_extra_args", "allow_full_access"] {
+            for file in ["user", "repository"] {
+                let result = client
+                    .call_tool(
+                        "secondo_config",
+                        json!({"set": {"key": key, "value": true, "file": file}}),
+                    )
+                    .await;
+                assert!(result.is_error, "{key} in {file}");
+                let content = result.structured_content.unwrap();
+                assert_eq!(content["error"]["code"], "invalid_argument", "{content}");
+                let message = content["error"]["message"].as_str().unwrap();
+                assert!(message.contains("ask the user"), "{message}");
+                assert!(message.contains(&format!("{key} = true")), "{message}");
+                assert!(message.contains(&user.display().to_string()), "{message}");
+                assert!(content["changed"].is_null(), "{content}");
+            }
+        }
+        assert!(!user.exists(), "nothing was written");
+        assert!(!dir.path().join(".secondo.toml").exists());
+
+        // The user's own line is read back.
+        std::fs::write(&user, "allow_extra_args = true\n").unwrap();
+        let result = client.call_tool("secondo_config", json!({})).await;
+        assert!(!result.is_error, "{:?}", result.structured_content);
+        let content = result.structured_content.unwrap();
+        let settings = content["settings"].as_array().unwrap();
+        assert!(
+            settings
+                .iter()
+                .any(|s| s["key"] == "allow_extra_args" && s["value"] == true),
+            "{content}"
+        );
     }
 
     #[tokio::test]
