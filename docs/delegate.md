@@ -1,7 +1,11 @@
 # Delegate
 
-`secondo_delegate` is experimental in 0.1. It takes a `task` and runs the
-other agent in a temporary git worktree under the state directory. The
+`secondo_delegate` is experimental and frozen: it keeps working, and it gets
+fixes for lost work or a broken invariant, but no new features (ADR 13).
+Write-enabled work is planned to move to a separate tool.
+
+It takes a `task` and runs the other agent in a temporary git worktree under
+the state directory. The
 worktree starts at `HEAD` plus your uncommitted changes and untracked files
 (`include_uncommitted`, on by default), or at `base`. Your working tree, index
 and branch are not touched.
