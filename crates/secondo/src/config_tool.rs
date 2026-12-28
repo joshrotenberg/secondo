@@ -171,10 +171,15 @@ fn invalid(message: impl Into<String>) -> ErrorInfo {
     ErrorInfo::new(ErrorCode::InvalidArgument, message)
 }
 
-/// The refusal for assigning a `BY_HAND` key. Turning it off is a removal;
-/// anything else is answered with where the user puts the line.
+/// The refusal for assigning a `BY_HAND` key. `true` is answered with where
+/// the user puts the line; any other value with how to remove the key.
 fn by_hand(key: &str, value: &Value, user: Option<&Path>) -> ErrorInfo {
-    if value == &Value::Bool(false) {
+    let turns_on = match value {
+        Value::Bool(on) => *on,
+        Value::String(text) => text.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    };
+    if !turns_on {
         return invalid(format!(
             "secondo_config does not give {key} a value. It is off unless a file sets it: to \
              turn it off, remove the key with `value: null`"
@@ -1468,12 +1473,21 @@ mod tests {
             for file in [Scope::User, Scope::Repository] {
                 // Turning one off is a removal, and the refusal says so
                 // without asking for the line that turns it on.
-                let out = run(Some(&user), ws, Some(&set(key, false.into(), file)));
-                assert!(!out.ok, "{key} in {file:?}");
-                assert!(out.changed.is_none());
-                let message = out.error.unwrap().message;
-                assert!(message.contains("remove the key"), "{message}");
-                assert!(!message.contains("= true"), "{message}");
+                // Only `true` gets the line that turns the key on: any other
+                // value is refused the same way as `false`.
+                for value in [Value::Bool(false), Value::from("false"), Value::from(0)] {
+                    let out = run(Some(&user), ws, Some(&set(key, value.clone(), file)));
+                    assert!(!out.ok, "{key} = {value} in {file:?}");
+                    assert!(out.changed.is_none());
+                    let error = out.error.unwrap();
+                    assert_eq!(error.code, ErrorCode::InvalidArgument);
+                    assert!(
+                        error.message.contains("remove the key"),
+                        "{}",
+                        error.message
+                    );
+                    assert!(!error.message.contains("= true"), "{}", error.message);
+                }
 
                 for value in [Value::Bool(true), Value::from("true")] {
                     let out = run(Some(&user), ws, Some(&set(key, value, file)));

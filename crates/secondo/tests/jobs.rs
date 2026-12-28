@@ -2930,6 +2930,12 @@ async fn sandbox_inherit_only_in_a_snapshot_and_no_write_sandboxes() {
         assert!(message.contains(words), "{message}");
         // A read-only tool does not ask for an opt-in it cannot use.
         assert!(!message.contains("ask the user"), "{message}");
+        if sandbox == "full" {
+            assert!(
+                message.contains("only for secondo_delegate") && message.contains("read-only"),
+                "{message}"
+            );
+        }
     }
     assert_eq!(
         worktrees_left(dir.path()),
