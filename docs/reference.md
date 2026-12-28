@@ -176,6 +176,11 @@ the CLI exited with 0. If it had begun to answer, the error is retryable and
 the partial text is returned; a review then also has its `coverage`, which
 lists what the backend was given, not what it finished.
 
+Codex prints an `error` event for a notice it recovers from, such as a
+reconnect attempt. When the turn completes after it, the job succeeds and
+the notice is a warning in the result. A `turn.failed` event, or an `error`
+event with no completed turn after it, is a `backend_failed` error.
+
 At most `max_jobs` jobs (default 4) run at once across every secondo
 server that shares the state directory. A paid call beyond that fails with
 `concurrency_limit` at once, unless it passes `wait_for_slot_seconds` (at
