@@ -1,4 +1,4 @@
-{"type": "thread.started", "thread_id": "01a2be10-0000-7000-8000-000000000000"}
+{"type": "thread.started", "thread_id": "00000000-0000-7000-8000-000000000000"}
 {"type": "turn.started"}
 {"type": "error", "message": "Reconnecting... 2/5 (unexpected status 403 Forbidden: Unknown error, url: wss://chatgpt.com/backend-api/codex/responses)"}
 {"type": "error", "message": "Reconnecting... 3/5 (unexpected status 403 Forbidden: Unknown error, url: wss://chatgpt.com/backend-api/codex/responses)"}
