@@ -2746,7 +2746,7 @@ mod tests {
         let parent = secondo_core::parent_pid().unwrap();
         app.ancestors = vec![parent];
         let db = Db::open(&dir.path().join("state").join("state.db")).unwrap();
-        db.register_server("s-other", 1, None, None, i64::MAX / 2)
+        db.register_server("s-other", 1, None, None, None, i64::MAX / 2)
             .unwrap();
         let info = JobInfo {
             id: "j-outer".into(),

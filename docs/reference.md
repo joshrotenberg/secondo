@@ -170,6 +170,13 @@ sweep first waits 5 s, so it does
 not cut short a guard already stopping the group, and a continuation cannot
 take a failed job's worktree while its backend is still running.
 
+Every server sweeps for the running jobs of servers that are gone and marks
+them `failed`. A server is gone when its process has exited, or when it has
+sent no heartbeat for 90 s. On Unix a server with no heartbeat for 90 s is
+not gone while its PID still belongs to the process that registered (the
+same start time), so a machine that slept or a server that was stopped for
+a while keeps its jobs. On Windows the heartbeat alone decides.
+
 A backend run whose output stops before its closing event, as when the
 machine slept through it, is `failed` with a `backend_failed` error, even if
 the CLI exited with 0. If it had begun to answer, the error is retryable and

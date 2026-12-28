@@ -101,7 +101,7 @@ pub struct Dismissal {
 }
 
 /// Columns added after the first release, as (table, column, type).
-const ADDED_COLUMNS: [(&str, &str, &str); 8] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 9] = [
     ("servers", "host_pid", "INTEGER"),
     ("jobs", "announced_at", "INTEGER"),
     ("jobs", "pid_started", "TEXT"),
@@ -110,6 +110,7 @@ const ADDED_COLUMNS: [(&str, &str, &str); 8] = [
     ("servers", "stopped_at", "INTEGER"),
     ("stop_gates", "note_pending", "INTEGER NOT NULL DEFAULT 0"),
     ("jobs", "branch_pruned", "INTEGER NOT NULL DEFAULT 0"),
+    ("servers", "pid_started", "TEXT"),
 ];
 
 /// How long the record of a server that shut down cleanly is kept, so its
@@ -256,20 +257,23 @@ impl Db {
         f(&mut conn)
     }
 
-    /// Record this server and its first heartbeat.
+    /// Record this server and its first heartbeat. `pid_started` is the
+    /// server process's start time as `host::start_time` reports it, so a
+    /// later process that reused the PID is not taken for this server.
     pub fn register_server(
         &self,
         id: &str,
         pid: u32,
+        pid_started: Option<&str>,
         host_pid: Option<u32>,
         host_started: Option<&str>,
         now: i64,
     ) -> DbResult<()> {
         self.with(|c| {
             c.execute(
-                "INSERT OR REPLACE INTO servers (id, pid, host_pid, host_started, started_at, heartbeat_at)
-                 VALUES (?1, ?2, ?3, ?5, ?4, ?4)",
-                params![id, pid, host_pid, now, host_started],
+                "INSERT OR REPLACE INTO servers (id, pid, pid_started, host_pid, host_started, started_at, heartbeat_at)
+                 VALUES (?1, ?2, ?6, ?3, ?5, ?4, ?4)",
+                params![id, pid, host_pid, now, host_started, pid_started],
             )
             .map_err(err)?;
             Ok(())
@@ -307,13 +311,22 @@ impl Db {
         })
     }
 
-    /// Mark running jobs whose server went away as failed: its heartbeat is
-    /// stale, or `alive` says its PID is gone. Returns the jobs marked.
+    /// Mark running jobs whose server went away as failed. A server is gone
+    /// when it has no record, when it stopped, or when `alive` says its PID
+    /// is gone. A server with a stale heartbeat is gone too, unless its PID
+    /// still belongs to the same process: `start_time` of the PID equals
+    /// the start time recorded at registration. A machine that slept, or a
+    /// server that was stopped or starved, leaves a stale heartbeat on a
+    /// server that still runs its jobs (#586). A record with no start time
+    /// (written by an older secondo) is judged by the heartbeat alone, and
+    /// so is every record where `start_time` returns `None`. Returns the
+    /// jobs marked.
     pub fn fail_orphans(
         &self,
         now: i64,
         envelope_for: impl Fn(&JobRecord) -> Envelope,
         alive: impl Fn(u32) -> bool,
+        start_time: impl Fn(u32) -> Option<String>,
     ) -> DbResult<Vec<Orphan>> {
         self.with(|c| {
             let tx = c
@@ -323,7 +336,8 @@ impl Db {
                 let mut stmt = tx
                     .prepare(
                         "SELECT j.id, j.server_id, j.pid, j.info, j.pid_started, s.pid,
-                                CASE WHEN s.stopped_at IS NULL THEN s.heartbeat_at ELSE 0 END
+                                CASE WHEN s.stopped_at IS NULL THEN s.heartbeat_at ELSE 0 END,
+                                CASE WHEN s.stopped_at IS NULL THEN s.pid_started END
                          FROM jobs j LEFT JOIN servers s ON s.id = j.server_id
                          WHERE j.state = 'running'",
                     )
@@ -338,18 +352,35 @@ impl Db {
                             row.get::<_, Option<String>>(4)?,
                             row.get::<_, Option<i64>>(5)?,
                             row.get::<_, Option<i64>>(6)?,
+                            row.get::<_, Option<String>>(7)?,
                         ))
                     })
                     .map_err(err)?;
                 rows.collect::<Result<Vec<_>, _>>().map_err(err)?
             };
             let mut out = Vec::new();
-            for (id, server_id, pid, info, pid_started, server_pid, heartbeat) in orphans {
-                let gone = match (server_pid, heartbeat) {
-                    (None, _) => true,
-                    (Some(_), Some(h)) if h < now - SERVER_STALE_MS => true,
-                    (Some(p), _) => !u32::try_from(p).is_ok_and(&alive),
-                };
+            // One answer per server, so a server with several jobs is
+            // checked once.
+            let mut servers: std::collections::HashMap<String, bool> =
+                std::collections::HashMap::new();
+            for (id, server_id, pid, info, pid_started, server_pid, heartbeat, server_started) in
+                orphans
+            {
+                let gone = *servers.entry(server_id.clone()).or_insert_with(|| {
+                    let Some(p) = server_pid.and_then(|p| u32::try_from(p).ok()) else {
+                        return true;
+                    };
+                    if !alive(p) {
+                        return true;
+                    }
+                    let stale = heartbeat.is_some_and(|h| h < now - SERVER_STALE_MS);
+                    // A stopped server has heartbeat 0 and no start time
+                    // here, so it is always gone.
+                    stale
+                        && !server_started
+                            .as_deref()
+                            .is_some_and(|s| start_time(p).as_deref() == Some(s))
+                });
                 if !gone {
                     continue;
                 }
@@ -1215,7 +1246,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("state.db")).unwrap();
         let now = 1_000_000;
-        db.register_server("a", 1, None, None, now).unwrap();
+        db.register_server("a", 1, None, None, None, now).unwrap();
         // A free slot, but the caller no longer wants it.
         assert!(
             !db.insert_job_admitted(&job("j-1"), "a", 2, now, &|| false)
@@ -1233,8 +1264,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("state.db")).unwrap();
         let now = 1_000_000;
-        db.register_server("a", 1, None, None, now).unwrap();
-        db.register_server("dead", 2, None, None, now - SERVER_STALE_MS - 1)
+        db.register_server("a", 1, None, None, None, now).unwrap();
+        db.register_server("dead", 2, None, None, None, now - SERVER_STALE_MS - 1)
             .unwrap();
         assert!(
             db.insert_job_within_limit(&job("j-1"), "a", 2, now)
@@ -1256,16 +1287,122 @@ mod tests {
         assert!(db.get("j-3").unwrap().is_none());
     }
 
+    /// The envelope a sweep gives an orphan in these tests.
+    fn server_exited(r: &JobRecord) -> Envelope {
+        let mut info = r.info.clone();
+        info.state = JobState::Failed;
+        Envelope {
+            job: Some(info),
+            ..Envelope::error(crate::envelope::ErrorInfo::new(
+                crate::envelope::ErrorCode::BackendFailed,
+                "server exited",
+            ))
+        }
+    }
+
+    /// #586: a stale heartbeat alone does not make a server gone. A server
+    /// whose PID is alive with the start time recorded at registration is
+    /// the same process (suspended or starved), and its job is left running.
+    #[test]
+    fn a_stale_server_that_is_the_same_live_process_keeps_its_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("state.db")).unwrap();
+        let now = 5_000_000;
+        db.register_server(
+            "asleep",
+            7,
+            Some("t-7"),
+            None,
+            None,
+            now - SERVER_STALE_MS - 1,
+        )
+        .unwrap();
+        db.insert_job_within_limit(&job("j-asleep"), "asleep", 9, now - SERVER_STALE_MS - 1)
+            .unwrap();
+        let marked = db
+            .fail_orphans(
+                now,
+                server_exited,
+                |_| true,
+                |pid| (pid == 7).then(|| "t-7".to_string()),
+            )
+            .unwrap();
+        assert_eq!(marked, []);
+        assert_eq!(
+            db.get("j-asleep").unwrap().unwrap().info.state,
+            JobState::Running
+        );
+    }
+
+    /// #586: a stale server whose PID is alive is still gone when the start
+    /// time differs (the PID was reused), when the start time cannot be
+    /// read now, or when none was recorded (a row from an older secondo).
+    #[test]
+    fn a_stale_server_whose_pid_was_reused_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("state.db")).unwrap();
+        let now = 5_000_000;
+        let then = now - SERVER_STALE_MS - 1;
+        db.register_server("reused", 7, Some("t-7"), None, None, then)
+            .unwrap();
+        db.register_server("unreadable", 8, Some("t-8"), None, None, then)
+            .unwrap();
+        db.register_server("older", 9, None, None, None, then)
+            .unwrap();
+        for (id, server) in [
+            ("j-reused", "reused"),
+            ("j-unreadable", "unreadable"),
+            ("j-older", "older"),
+        ] {
+            db.insert_job_within_limit(&job(id), server, 9, then)
+                .unwrap();
+        }
+        let marked = db
+            .fail_orphans(
+                now,
+                server_exited,
+                |_| true,
+                |pid| match pid {
+                    7 => Some("t-later".to_string()),
+                    9 => Some("t-9".to_string()),
+                    _ => None,
+                },
+            )
+            .unwrap();
+        let mut ids: Vec<&str> = marked.iter().map(|o| o.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["j-older", "j-reused", "j-unreadable"]);
+        assert_eq!(db.list(true, 10).unwrap().len(), 0);
+    }
+
+    /// The servers here are gone by rules that #586 kept: a stale heartbeat
+    /// with no start time recorded, and a dead PID. Since #586 a stale
+    /// heartbeat with a recorded start time is checked against the process
+    /// (the two tests above), so "asleep" is added: before #586 this test
+    /// would have expected its job to be failed.
     #[test]
     fn orphans_of_stale_servers_are_failed() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("state.db")).unwrap();
         let now = 5_000_000;
-        db.register_server("live", 1, None, None, now).unwrap();
-        db.register_server("gone", 2, None, None, now - SERVER_STALE_MS - 1)
+        db.register_server("live", 1, None, None, None, now)
+            .unwrap();
+        db.register_server("gone", 2, None, None, None, now - SERVER_STALE_MS - 1)
+            .unwrap();
+        db.register_server(
+            "asleep",
+            5,
+            Some("t-5"),
+            None,
+            None,
+            now - SERVER_STALE_MS - 1,
+        )
+        .unwrap();
+        db.insert_job_within_limit(&job("j-asleep"), "asleep", 9, now)
             .unwrap();
         // Fresh heartbeat, but its process is dead.
-        db.register_server("killed", 3, None, None, now).unwrap();
+        db.register_server("killed", 3, None, None, None, now)
+            .unwrap();
         db.insert_job_within_limit(&job("j-live"), "live", 9, now)
             .unwrap();
         db.insert_job_within_limit(&job("j-gone"), "gone", 9, now)
@@ -1276,18 +1413,9 @@ mod tests {
         let marked = db
             .fail_orphans(
                 now,
-                |r| {
-                    let mut info = r.info.clone();
-                    info.state = JobState::Failed;
-                    Envelope {
-                        job: Some(info),
-                        ..Envelope::error(crate::envelope::ErrorInfo::new(
-                            crate::envelope::ErrorCode::BackendFailed,
-                            "server exited",
-                        ))
-                    }
-                },
+                server_exited,
                 |pid| pid != 3,
+                |pid| (pid == 5).then(|| "t-5".to_string()),
             )
             .unwrap();
         let ids: Vec<&str> = marked.iter().map(|o| o.id.as_str()).collect();
@@ -1302,7 +1430,11 @@ mod tests {
             db.get("j-live").unwrap().unwrap().info.state,
             JobState::Running
         );
-        assert_eq!(db.list(true, 10).unwrap().len(), 1);
+        assert_eq!(
+            db.get("j-asleep").unwrap().unwrap().info.state,
+            JobState::Running
+        );
+        assert_eq!(db.list(true, 10).unwrap().len(), 2);
     }
 
     fn finished(id: &str) -> Envelope {
@@ -1328,7 +1460,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("s.db")).unwrap();
         let now = 1_000_000;
-        db.register_server("s", 1, None, None, now).unwrap();
+        db.register_server("s", 1, None, None, None, now).unwrap();
         let coverage = serde_json::json!({"files_reviewed": ["notes.txt"]});
         for (id, findings, valid) in [
             ("j-1", serde_json::Value::Null, false),
@@ -1476,9 +1608,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("s.db")).unwrap();
         let now = 1_000_000;
-        db.register_server("mine", 1, Some(77), None, now).unwrap();
-        db.register_server("other", 2, Some(88), None, now).unwrap();
-        db.register_server("old", 3, Some(77), None, now - SERVER_STALE_MS - 1)
+        db.register_server("mine", 1, None, Some(77), None, now)
+            .unwrap();
+        db.register_server("other", 2, None, Some(88), None, now)
+            .unwrap();
+        db.register_server("old", 3, None, Some(77), None, now - SERVER_STALE_MS - 1)
             .unwrap();
         for (id, server) in [
             ("j-1", "mine"),
@@ -1509,7 +1643,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("s.db")).unwrap();
         let now = 1_000_000;
-        db.register_server("s", 1, Some(77), Some("t-early"), now)
+        db.register_server("s", 1, None, Some(77), Some("t-early"), now)
             .unwrap();
         assert!(
             db.insert_job_within_limit(&job("j-1"), "s", 99, now)
@@ -1537,9 +1671,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("s.db")).unwrap();
         let now = 1_000_000;
-        db.register_server("known", 1, Some(77), Some("t-1"), now)
+        db.register_server("known", 1, None, Some(77), Some("t-1"), now)
             .unwrap();
-        db.register_server("bare", 2, Some(88), None, now).unwrap();
+        db.register_server("bare", 2, None, Some(88), None, now)
+            .unwrap();
         for (id, server) in [("j-k", "known"), ("j-b", "bare")] {
             assert!(
                 db.insert_job_within_limit(&job(id), server, 99, now)
@@ -1557,7 +1692,7 @@ mod tests {
 
         // A stopped server's running job does not count toward the limit,
         // is not listed as running, and is failed as an orphan.
-        db.register_server("live", 4, Some(77), Some("t-1"), now)
+        db.register_server("live", 4, None, Some(77), Some("t-1"), now)
             .unwrap();
         assert!(
             db.insert_job_within_limit(&job("j-new"), "live", 1, now)
@@ -1577,7 +1712,7 @@ mod tests {
             .collect();
         assert_eq!(ids, ["j-new"]);
         let orphans = db
-            .fail_orphans(now, |r| finished(&r.info.id), |_| true)
+            .fail_orphans(now, |r| finished(&r.info.id), |_| true, |_| None)
             .unwrap();
         assert_eq!(
             orphans.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
@@ -1614,7 +1749,7 @@ mod tests {
         );
 
         // Old stopped records are removed at the next stop.
-        db.register_server("next", 3, Some(77), Some("t-1"), now)
+        db.register_server("next", 3, None, Some(77), Some("t-1"), now)
             .unwrap();
         db.stop_server("next", now + STOPPED_SERVER_KEEP_MS + 1)
             .unwrap();
@@ -1640,7 +1775,8 @@ mod tests {
             .unwrap();
         }
         let db = Db::open(&path).unwrap();
-        db.register_server("s", 1, Some(5), None, 10).unwrap();
+        db.register_server("s", 1, Some("t-1"), Some(5), None, 10)
+            .unwrap();
         db.insert_job_within_limit(&job("j-1"), "s", 9, 10).unwrap();
         db.mark_announced("j-1", 10).unwrap();
         // Opening again leaves the columns alone.
