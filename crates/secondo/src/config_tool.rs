@@ -171,15 +171,23 @@ fn invalid(message: impl Into<String>) -> ErrorInfo {
     ErrorInfo::new(ErrorCode::InvalidArgument, message)
 }
 
-/// The refusal for assigning a `BY_HAND` key: where the user adds the line.
-fn by_hand(key: &str, user: Option<&Path>) -> ErrorInfo {
+/// The refusal for assigning a `BY_HAND` key. Turning it off is a removal;
+/// anything else is answered with where the user puts the line.
+fn by_hand(key: &str, value: &Value, user: Option<&Path>) -> ErrorInfo {
+    if value == &Value::Bool(false) {
+        return invalid(format!(
+            "secondo_config does not give {key} a value. It is off unless a file sets it: to \
+             turn it off, remove the key with `value: null`"
+        ));
+    }
     let file = match user {
         Some(path) => format!("the user config file {}", path.display()),
         None => "the user config file".to_string(),
     };
     invalid(format!(
         "secondo_config does not set {key}: only the user turns it on. Do not edit the file \
-         yourself; ask the user to add the line `{key} = true` to {file}"
+         yourself; ask the user to put the line `{key} = true` at the top level of {file}, \
+         above the first `[table]` header, or to change the `{key}` line that is already there"
     ))
 }
 
@@ -208,7 +216,7 @@ pub fn run_locked(
         };
         match path {
             _ if !req.value.is_null() && BY_HAND.contains(&req.key.as_str()) => {
-                error = Some(by_hand(&req.key, user));
+                error = Some(by_hand(&req.key, &req.value, user));
             }
             Some(path) => match apply(&path, req, lock_dir) {
                 Ok(change) => changed = Some(change),
@@ -1458,7 +1466,16 @@ mod tests {
         let ws = dir.path();
         for key in ["allow_extra_args", "allow_full_access"] {
             for file in [Scope::User, Scope::Repository] {
-                for value in [Value::Bool(true), Value::Bool(false), Value::from("true")] {
+                // Turning one off is a removal, and the refusal says so
+                // without asking for the line that turns it on.
+                let out = run(Some(&user), ws, Some(&set(key, false.into(), file)));
+                assert!(!out.ok, "{key} in {file:?}");
+                assert!(out.changed.is_none());
+                let message = out.error.unwrap().message;
+                assert!(message.contains("remove the key"), "{message}");
+                assert!(!message.contains("= true"), "{message}");
+
+                for value in [Value::Bool(true), Value::from("true")] {
                     let out = run(Some(&user), ws, Some(&set(key, value, file)));
                     assert!(!out.ok, "{key} in {file:?}");
                     assert!(out.changed.is_none());
@@ -1466,7 +1483,8 @@ mod tests {
                     assert_eq!(error.code, ErrorCode::InvalidArgument);
                     assert!(error.message.contains("ask the user"), "{}", error.message);
                     assert!(
-                        error.message.contains(&format!("`{key} = true`")),
+                        error.message.contains(&format!("`{key} = true`"))
+                            && error.message.contains("above the first `[table]` header"),
                         "{}",
                         error.message
                     );

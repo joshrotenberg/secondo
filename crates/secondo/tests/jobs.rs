@@ -2928,9 +2928,8 @@ async fn sandbox_inherit_only_in_a_snapshot_and_no_write_sandboxes() {
         assert_eq!(envelope["error"]["code"], "invalid_argument", "{sandbox}");
         let message = envelope["error"]["message"].as_str().unwrap();
         assert!(message.contains(words), "{message}");
-        if sandbox == "full" {
-            assert!(message.contains("ask the user"), "{message}");
-        }
+        // A read-only tool does not ask for an opt-in it cannot use.
+        assert!(!message.contains("ask the user"), "{message}");
     }
     assert_eq!(
         worktrees_left(dir.path()),

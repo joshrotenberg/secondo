@@ -1077,9 +1077,9 @@ pub(crate) fn check_sandbox(
                 .to_string(),
         ),
         SandboxMode::Full if !config.allow_full_access() => refuse(
-            "sandbox `full` is off and is only for secondo_delegate. Only the user turns it on: \
-             ask the user to add `allow_full_access = true` to the user config file. \
-             secondo_config does not set it"
+            "sandbox `full` is only for secondo_delegate; ask, review and challenge are \
+             read-only. For secondo_delegate it also needs `allow_full_access = true` in the \
+             user config file, which only the user sets"
                 .to_string(),
         ),
         SandboxMode::WorkspaceWrite | SandboxMode::Full => refuse(
@@ -1098,8 +1098,9 @@ pub(crate) fn check_extra_args(
     if !args.is_empty() && !config.allow_extra_args() {
         return Err(ErrorInfo::new(
             ErrorCode::InvalidArgument,
-            "`extra_args` is off, and only the user turns it on: ask the user to add \
-             `allow_extra_args = true` to the user config file. secondo_config does not set it",
+            "`extra_args` is off, and only the user turns it on: ask the user to set \
+             `allow_extra_args = true` at the top level of the user config file. secondo_config \
+             does not set it",
         ));
     }
     Ok(args)
