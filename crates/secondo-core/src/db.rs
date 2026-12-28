@@ -321,7 +321,9 @@ impl Db {
     /// (written by an older secondo) is judged by the heartbeat alone, and
     /// so is every record where `start_time` returns `None`. `start_time`
     /// may be slow (it runs `ps` on macOS), so it is called before the write
-    /// transaction, not inside it. Returns the jobs marked.
+    /// transaction, not inside it. A stale server that got its first running
+    /// job between the two was not asked about: it is left for the next
+    /// call. Returns the jobs marked.
     pub fn fail_orphans(
         &self,
         now: i64,
@@ -348,6 +350,8 @@ impl Db {
                 .map_err(err)?;
             Ok(rows)
         })?;
+        let asked: std::collections::HashSet<String> =
+            stale.iter().map(|(id, _, _)| id.clone()).collect();
         let same_process: std::collections::HashSet<String> = stale
             .into_iter()
             .filter(|(_, pid, started)| {
@@ -363,7 +367,8 @@ impl Db {
                 let mut stmt = tx
                     .prepare(
                         "SELECT j.id, j.server_id, j.pid, j.info, j.pid_started, s.pid,
-                                s.heartbeat_at, s.stopped_at IS NOT NULL
+                                s.heartbeat_at, s.stopped_at IS NOT NULL,
+                                s.pid_started IS NOT NULL
                          FROM jobs j LEFT JOIN servers s ON s.id = j.server_id
                          WHERE j.state = 'running'",
                     )
@@ -379,13 +384,16 @@ impl Db {
                             row.get::<_, Option<i64>>(5)?,
                             row.get::<_, Option<i64>>(6)?,
                             row.get::<_, Option<bool>>(7)?,
+                            row.get::<_, Option<bool>>(8)?,
                         ))
                     })
                     .map_err(err)?;
                 rows.collect::<Result<Vec<_>, _>>().map_err(err)?
             };
             let mut out = Vec::new();
-            for (id, server_id, pid, info, pid_started, server_pid, heartbeat, stopped) in orphans {
+            for (id, server_id, pid, info, pid_started, server_pid, heartbeat, stopped, recorded) in
+                orphans
+            {
                 let gone = match server_pid.and_then(|p| u32::try_from(p).ok()) {
                     None => true,
                     Some(_) if stopped == Some(true) => true,
@@ -393,9 +401,14 @@ impl Db {
                     // A stale heartbeat, unless the server was found
                     // above to be the same process still. One that
                     // stopped since then was caught by the arm before.
+                    // One with a recorded start time that was not asked
+                    // about had no running job then: a live server whose
+                    // heartbeat is still stale can start a job in between,
+                    // so the next sweep decides.
                     Some(_) => {
                         heartbeat.is_some_and(|h| h < now - SERVER_STALE_MS)
                             && !same_process.contains(&server_id)
+                            && (asked.contains(&server_id) || recorded != Some(true))
                     }
                 };
                 if !gone {
@@ -1390,6 +1403,59 @@ mod tests {
         ids.sort_unstable();
         assert_eq!(ids, ["j-older", "j-reused", "j-unreadable"]);
         assert_eq!(db.list(true, 10).unwrap().len(), 0);
+    }
+
+    /// #586: the start times are read before the write transaction. A live
+    /// server whose heartbeat is still stale can start its first job in
+    /// between. That job is not failed on a server nobody asked about: the
+    /// next sweep asks and decides.
+    #[test]
+    fn a_job_started_while_the_sweep_reads_start_times_is_left_for_the_next_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("state.db")).unwrap();
+        let now = 5_000_000;
+        let then = now - SERVER_STALE_MS - 1;
+        db.register_server("busy", 7, Some("t-7"), None, None, then)
+            .unwrap();
+        db.register_server("late", 8, Some("t-8"), None, None, then)
+            .unwrap();
+        db.insert_job_within_limit(&job("j-busy"), "busy", 9, then)
+            .unwrap();
+        let asked = std::sync::Mutex::new(Vec::new());
+        let marked = db
+            .fail_orphans(
+                now,
+                server_exited,
+                |_| true,
+                |pid| {
+                    asked.lock().unwrap().push(pid);
+                    // "late" starts a job after the stale servers were read.
+                    if db.get("j-late").unwrap().is_none() {
+                        db.insert_job_within_limit(&job("j-late"), "late", 9, now)
+                            .unwrap();
+                    }
+                    Some(format!("t-{pid}"))
+                },
+            )
+            .unwrap();
+        assert_eq!(*asked.lock().unwrap(), [7], "only \"busy\" had a job");
+        assert_eq!(marked, []);
+        assert_eq!(
+            db.get("j-late").unwrap().unwrap().info.state,
+            JobState::Running
+        );
+        // The next sweep asks about "late". Its PID now belongs to another
+        // process, so its job is failed.
+        let marked = db
+            .fail_orphans(
+                now,
+                server_exited,
+                |_| true,
+                |pid| (pid == 7).then(|| "t-7".to_string()),
+            )
+            .unwrap();
+        let ids: Vec<&str> = marked.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, ["j-late"]);
     }
 
     /// The servers here are gone by rules that #586 kept: a stale heartbeat

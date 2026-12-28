@@ -1996,7 +1996,6 @@ mod sweep_tests {
 
     /// #586: a server that exited but was not reaped still has its PID and
     /// start time. It is gone once its heartbeat is stale.
-    #[cfg(target_os = "linux")]
     #[test]
     fn the_sweep_fails_the_job_of_a_stale_server_that_is_a_zombie() {
         let dir = tempfile::tempdir().unwrap();

@@ -61,11 +61,13 @@ pub fn alive(_pid: u32) -> bool {
     true
 }
 
-/// Whether a process with this PID can still run: [`alive`], and on Linux
+/// Whether a process with this PID can still run: [`alive`], and on Unix
 /// not an exited child waiting to be reaped (state `Z` in
-/// `/proc/<pid>/stat`). Where nothing reaps orphans, as under some
-/// container inits, an exited process stays a zombie that signal 0 still
-/// finds. For checks that a process was stopped.
+/// `/proc/<pid>/stat` on Linux, and in `ps -o stat=` on other Unix
+/// systems, which costs a process). Where nothing reaps orphans, as under
+/// some container inits or a host that does not wait for its children, an
+/// exited process stays a zombie that signal 0 still finds. For checks
+/// that a process was stopped.
 pub fn running(pid: u32) -> bool {
     if !alive(pid) {
         return false;
@@ -82,6 +84,18 @@ pub fn running(pid: u32) -> bool {
             // Field 3 is the state and field 20 the thread count.
             return !(fields.first() == Some(&"Z") && fields.get(17) == Some(&"1"));
         }
+    }
+    // A `ps` that cannot run or names no state leaves the answer of
+    // `alive`.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    if let Ok(out) = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .output()
+    {
+        return !String::from_utf8_lossy(&out.stdout)
+            .trim_start()
+            .starts_with('Z');
     }
     true
 }
@@ -382,7 +396,7 @@ mod tests {
 
     /// An exited child that is not reaped yet is a zombie: alive to signal
     /// 0, but not running (#303).
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn a_zombie_is_alive_but_not_running() {
         let mut child = std::process::Command::new("true").spawn().unwrap();
