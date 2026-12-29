@@ -194,18 +194,35 @@ fn handle(host: Host, started: Instant) -> Option<String> {
             // The baseline is taken last, after the output is written: its
             // git commands and file reads can outlast the hook's time
             // limit, and must not cost the announcements or the plugin
-            // notice with it. Reading the changes, which only tells
-            // binaries apart, stops at its own earlier limit: the baseline
-            // is then saved without that part, and still keeps changes
-            // made before the session from asking for a review.
+            // notice with it.
+            //
+            // The baseline is saved first, without waiting for the
+            // changes to be read: that only tells binaries apart, and
+            // stopping a git that outlasts its limit can itself take
+            // longer than the hook has left. So changes made before the
+            // session never ask for a review, whatever that command
+            // does. The part for binaries is added after, only if the
+            // changes were read well inside the hook's limit.
             if let Some(id) = baseline {
                 if let Some(text) = finish(host, &event, lines, user) {
                     emit(&text);
                 }
-                let tree = tree_fingerprint(&cwd, Some(started + BASELINE_CHANGES_BUDGET))
-                    .map(|tree| tree.stored())
-                    .unwrap_or_default();
+                let status = working_tree_status(&cwd);
+                let plain = status
+                    .as_ref()
+                    .and_then(|(top, status)| fingerprint_status(top, status, None));
+                let tree = plain.as_ref().map(Fingerprint::stored).unwrap_or_default();
                 let _ = db.record_stop_baseline(host.as_str(), id, &tree);
+                let by = started + BASELINE_CHANGES_BUDGET;
+                if plain.is_some()
+                    && let Some((top, status)) = &status
+                    && let Some(changes) = stop_changes(top, Some(by))
+                    && !changes.binaries.is_empty()
+                    && Instant::now() < by
+                    && let Some(tree) = fingerprint_status(top, status, Some(&changes))
+                {
+                    let _ = db.record_stop_baseline(host.as_str(), id, &tree.stored());
+                }
                 return None;
             }
         }

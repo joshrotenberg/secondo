@@ -3877,6 +3877,70 @@ async fn session_start_output_survives_a_slow_stop_baseline() {
     server.close().await;
 }
 
+/// The stop gate's baseline is saved before the changes are read for the
+/// part that tells binaries apart. A git that hangs there and ignores the
+/// signal that stops it takes longer to stop than the hook has, and the
+/// baseline is in the database all the same: the changes made before the
+/// session ask for no review (#503).
+#[cfg(unix)]
+#[tokio::test]
+async fn the_stop_baseline_is_saved_before_a_diff_that_hangs() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    std::fs::write(work.join("image.bin"), b"\0binary").unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[review]\nauto_min_lines = 2\n[hooks]\nsession = false\ninbox = false\nstop_review = true\nstop_review_interval_seconds = 0\n",
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    // A git whose line count hangs, and is not ended by SIGTERM.
+    let real = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    let bin = dir.path().join("hung-git");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(
+        bin.join("git"),
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *--numstat*) trap '' TERM; sleep 6;; esac\nexec '{}' \"$@\"\n",
+            real.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let start = json!({"session_id": "s-hung", "cwd": work, "hook_event_name": "SessionStart",
+        "source": "startup"});
+    let (out, ok) = hook(dir.path(), "claude", &start, &[("PATH", &path)]);
+    assert!(ok, "{out}");
+    let baseline: Option<String> = rusqlite::Connection::open(dir.path().join("state/state.db"))
+        .unwrap()
+        .query_row(
+            "SELECT tree FROM stop_gates WHERE session_id = 's-hung'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+    assert!(
+        baseline.as_deref().is_some_and(|tree| !tree.is_empty()),
+        "no baseline was saved: {baseline:?}"
+    );
+    let event = json!({"session_id": "s-hung", "cwd": work, "hook_event_name": "Stop",
+        "stop_hook_active": false});
+    let (out, ok) = hook(dir.path(), "claude", &event, &[]);
+    assert!(ok, "{out}");
+    assert!(out.is_empty(), "changes from before the session: {out}");
+    server.close().await;
+}
+
 #[tokio::test]
 async fn stop_gate_counts_root_untracked_files_from_subdirectories() {
     let dir = tempfile::tempdir().unwrap();
