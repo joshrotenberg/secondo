@@ -2575,6 +2575,82 @@ async fn cleanup_collects_work_a_branch_made_earlier_never_captured() {
     third.close().await;
 }
 
+/// A branch named like the job's and holding what its worktree holds, with
+/// no record that a collection of the job made it, is someone else's: the
+/// worktree is collected onto the fallback name, and that branch is
+/// neither named as the result nor moved, so pruning never deletes it
+/// (#583).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_branch_the_job_did_not_record_making_is_not_its_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let slow = "#version codex-cli 0.177.4\n#write made.txt=partial work\n#sleep 60000\n";
+    let mut first = Server::start(dir.path(), &claude_script(), slow, &[]).await;
+    let (envelope, _, _) = first
+        .call(
+            "secondo_delegate",
+            json!({"task": "t", "workspace": work, "wait_seconds": 0}),
+        )
+        .await;
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    let worktree = dir.path().join("state/worktrees").join(&id);
+    for _ in 0..100 {
+        if worktree.join("made.txt").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(worktree.join("made.txt").exists());
+    signal(first.child.id().unwrap(), "-KILL");
+    first.child.wait().await.unwrap();
+    // As if the server made the branch, then died before writing the
+    // patch and result (#318).
+    let branch = format!("secondo/{id}");
+    git(&worktree, &["add", "-A"]);
+    git(&worktree, &["commit", "-q", "-m", "collected"]);
+    git(&worktree, &["branch", &branch, "HEAD"]);
+    let made_by_someone = git(&work, &["rev-parse", &branch]);
+
+    // The next server fails the job; an hour later, cleanup collects its
+    // worktree into a branch before removing it.
+    let other = dir.path().join("second");
+    std::fs::create_dir_all(&other).unwrap();
+    let state = dir.path().join("state");
+    let env = [("SECONDO_STATE_DIR", state.to_str().unwrap())];
+    let second = Server::start(&other, &claude_script(), &codex_script(), &env).await;
+    second.close().await;
+    let db = secondo_core::db::Db::open(&state.join("state.db")).unwrap();
+    assert_eq!(db.get(&id).unwrap().unwrap().info.state.as_str(), "failed");
+    assert!(worktree.exists(), "removed before the grace period");
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET finished_at = finished_at - 7200000 WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    let mut third = Server::start(&other, &claude_script(), &codex_script(), &env).await;
+    for _ in 0..100 {
+        if !worktree.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!worktree.exists(), "cleanup left the worktree");
+    let (envelope, _, _) = third
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    let fallback = format!("secondo-{id}");
+    assert_eq!(envelope["result"]["branch"], fallback, "{envelope}");
+    assert_eq!(git(&work, &["rev-parse", &branch]), made_by_someone);
+    assert_eq!(
+        git(&work, &["show", &format!("{fallback}:made.txt")]),
+        "partial work\n"
+    );
+    third.close().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_branch_made_before_the_server_died_gets_its_patch_and_result() {
@@ -2605,6 +2681,13 @@ async fn a_branch_made_before_the_server_died_gets_its_patch_and_result() {
     git(&worktree, &["add", "-A"]);
     git(&worktree, &["commit", "-q", "-m", "collected"]);
     git(&worktree, &["branch", &branch, "HEAD"]);
+    // With its record of making it, as the collection writes one.
+    let head = git(&worktree, &["rev-parse", "HEAD"]);
+    std::fs::write(
+        dir.path().join("state/jobs").join(&id).join("branch.made"),
+        format!("{branch}\n{}\n", head.trim()),
+    )
+    .unwrap();
 
     // The next server fails the job; an hour later, cleanup collects its
     // worktree into a branch before removing it.

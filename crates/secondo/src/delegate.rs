@@ -1089,7 +1089,12 @@ pub(crate) fn collect_orphan(
     // remove the worktree with the only copy of the work (#583).
     let made = [branch.clone(), git::fallback_branch(&branch)]
         .into_iter()
-        .find(|name| git::branch_holds_result(&plan.start, name));
+        // And only one a collection of this job made, by its own
+        // record: the result names the branch, and pruning deletes it.
+        .find(|name| {
+            git::collection_made_branch(&job_dir.join("diff.patch"), name)
+                && git::branch_holds_result(&plan.start, name)
+        });
     let branch_made = made.is_some();
     let branch = made.unwrap_or(branch);
     let mut collected = envelope.clone();

@@ -2103,6 +2103,18 @@ pub fn collect_delegate_with_patch_status(
     let staged = run_wt(&["diff", "--cached", "--name-only"], &[])
         .map_err(|e| fail("git diff --cached failed", e))?;
     if !staged.trim().is_empty() {
+        // Never onto a branch: the worktree is made with HEAD detached,
+        // but the run, or a person in a worktree kept after a failed
+        // collection, can have checked one out there. HEAD is detached
+        // where it is, which moves no branch and leaves the index and the
+        // files alone, and the commit goes on that (#583).
+        // With `update-ref`, which runs no hook. A branch with no commit
+        // yet has nothing to detach at, and stops the collection.
+        if run_wt(&["symbolic-ref", "-q", "HEAD"], &[]).is_ok() {
+            let detach = |e| fail("could not detach HEAD in the worktree", e);
+            let at = run_wt(&["rev-parse", "--verify", "HEAD^{commit}"], &[]).map_err(detach)?;
+            run_wt(&["update-ref", "--no-deref", "HEAD", at.trim()], &[]).map_err(detach)?;
+        }
         run_wt(
             &[
                 "-c",
@@ -2156,8 +2168,8 @@ pub fn collect_delegate_with_patch_status(
             None,
         ));
     }
-    let branch =
-        place_result(root, branch, &head).map_err(|e| fail("could not create the branch", e))?;
+    let branch = place_result(root, branch, &head, &branch_record(diff_path))
+        .map_err(|e| fail("could not create the branch", e))?;
     let stat = git_line(root, &["diff", "--shortstat", &start.base, &head], &[])
         .map_err(|e| fail("git diff --shortstat failed", e))?;
     let patch = write_diff(root, &start.base, &head, diff_path, true);
@@ -2193,26 +2205,49 @@ pub fn fallback_branch(branch: &str) -> String {
 /// the branch.
 ///
 /// A branch that exists is never moved: it may be the user's, or one made
-/// by an earlier collection that they have built on since. Only one whose
-/// tip is this very commit is used: an earlier attempt at this collection
-/// made it. The same content in another commit is not enough, since the
-/// result names the branch for `take` and for pruning.
-fn place_result(root: &Path, branch: &str, head: &str) -> Result<String, String> {
+/// by an earlier collection that they have built on since. One that
+/// exists is used only when `record` says a collection of this job made
+/// it, at this very commit. A branch of that name at that commit with no
+/// such record is someone else's: the result names its branch for `take`
+/// and for pruning, which deletes it, so it is never a ref the job did not
+/// make (#583).
+fn place_result(root: &Path, branch: &str, head: &str, record: &Path) -> Result<String, String> {
+    let made_here = |name: &str| {
+        std::fs::read_to_string(record).is_ok_and(|text| text == format!("{name}\n{head}\n"))
+    };
     let mut refused = Vec::new();
     for name in [branch.to_string(), fallback_branch(branch)] {
         match resolve_commit(root, &format!("refs/heads/{name}")) {
-            Some(tip) if tip == head => return Ok(name),
+            Some(tip) if tip == head && made_here(&name) => return Ok(name),
             Some(_) => refused.push(format!(
                 "{name} exists and is not this result, so it was left as it is"
             )),
             // Without `-f`: a branch made in the meantime is not moved.
             None => match git(root, &["branch", &name, head], &[]) {
-                Ok(_) => return Ok(name),
+                Ok(_) => {
+                    // Best effort: without it a later attempt does not
+                    // take this branch for its own, and uses another name.
+                    let _ = std::fs::write(record, format!("{name}\n{head}\n"));
+                    return Ok(name);
+                }
                 Err(e) => refused.push(e.trim().to_string()),
             },
         }
     }
     Err(refused.join("; "))
+}
+
+/// Where a job keeps the name and commit of the branch its collection
+/// made: beside its patch, in the job's directory.
+fn branch_record(diff_path: &Path) -> PathBuf {
+    diff_path.with_file_name("branch.made")
+}
+
+/// Whether a collection of the job whose patch is at `diff_path` made
+/// `branch`, by its own record.
+pub fn collection_made_branch(diff_path: &Path, branch: &str) -> bool {
+    std::fs::read_to_string(branch_record(diff_path))
+        .is_ok_and(|text| text.lines().next() == Some(branch))
 }
 
 /// Whether `branch` holds everything collecting `start`'s worktree would
@@ -5231,6 +5266,98 @@ mod tests {
             git_line(repo.path(), &["rev-parse", "secondo/j-taken"], &[]).unwrap(),
             lookalike
         );
+        remove_worktree(&start.repo_root, &wt);
+    }
+
+    /// Collection never commits onto a branch checked out in the worktree,
+    /// by the run or by a person in a worktree kept for a retry: HEAD is
+    /// detached first, and the branch stays where it was (#583).
+    #[test]
+    fn collection_never_commits_onto_a_checked_out_branch() {
+        let repo = repo();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, true, &job, &wt).unwrap();
+        run(&wt, &["checkout", "-q", "-b", "mine"]);
+        let mine = git_line(repo.path(), &["rev-parse", "mine"], &[]).unwrap();
+        std::fs::write(wt.join("made.txt"), "work\n").unwrap();
+        let diff = job.join("diff.patch");
+        let changes = collect_delegate(&start, "secondo/j-branch", "m", &diff).unwrap();
+        let head = changes.head.clone().unwrap();
+        assert_ne!(head, mine);
+        assert_eq!(
+            git_line(repo.path(), &["rev-parse", "mine"], &[]).unwrap(),
+            mine,
+            "the checked-out branch was moved"
+        );
+        assert!(git(&wt, &["symbolic-ref", "-q", "HEAD"], &[]).is_err());
+        assert_eq!(git_line(&wt, &["rev-parse", "HEAD"], &[]).unwrap(), head);
+
+        // The retry of a kept worktree, with a branch checked out there
+        // since and more work left.
+        run(&wt, &["checkout", "-q", "-b", "later"]);
+        std::fs::write(wt.join("more.txt"), "more\n").unwrap();
+        let again = collect_delegate(&start, "secondo/j-branch-2", "m", &diff).unwrap();
+        assert_eq!(
+            git_line(repo.path(), &["rev-parse", "later"], &[]).unwrap(),
+            head,
+            "the branch checked out in the kept worktree was moved"
+        );
+        assert_ne!(again.head.as_deref(), Some(head.as_str()));
+        assert!(again.changed_files.contains(&"more.txt".to_string()));
+        remove_worktree(&start.repo_root, &wt);
+    }
+
+    /// A branch that is already at the result commit is the job's only by
+    /// the job's own record of making it. One with no record is someone
+    /// else's: it is not named as the result, so pruning never deletes it
+    /// (#583).
+    #[test]
+    fn a_branch_at_the_result_is_used_only_when_this_job_made_it() {
+        let repo = repo();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, true, &job, &wt).unwrap();
+        std::fs::write(wt.join("made.txt"), "work\n").unwrap();
+        let diff = job.join("diff.patch");
+        let first = collect_delegate(&start, "secondo/j-own", "m", &diff).unwrap();
+        assert_eq!(first.branch.as_deref(), Some("secondo/j-own"));
+        let head = first.head.clone().unwrap();
+        assert!(collection_made_branch(&diff, "secondo/j-own"));
+        assert!(!collection_made_branch(&diff, "secondo-j-own"));
+        // Its own branch, by its record: used again.
+        let again = collect_delegate(&start, "secondo/j-own", "m", &diff).unwrap();
+        assert_eq!(again, first);
+
+        // The same two branches with no record of this job making them, as
+        // a person's would be: both at the result commit, neither used.
+        std::fs::remove_file(branch_record(&diff)).unwrap();
+        run(repo.path(), &["branch", "secondo-j-own", &head]);
+        let refused = collect_delegate(&start, "secondo/j-own", "m", &diff).unwrap_err();
+        assert!(
+            refused.message.contains("was left as it is"),
+            "{}",
+            refused.message
+        );
+        assert!(!collection_made_branch(&diff, "secondo/j-own"));
+        // With the fallback name free the job makes that one, and the
+        // branch it did not make is not the result.
+        run(repo.path(), &["branch", "-D", "secondo-j-own"]);
+        let placed = collect_delegate(&start, "secondo/j-own", "m", &diff).unwrap();
+        assert_eq!(placed.branch.as_deref(), Some("secondo-j-own"));
+        assert_eq!(placed.head.as_deref(), Some(head.as_str()));
+        assert!(collection_made_branch(&diff, "secondo-j-own"));
+        // Pruning the result deletes the job's branch and leaves the other.
+        assert_eq!(
+            prune_branch_if(repo.path(), "secondo-j-own", &head, || true),
+            BranchPrune::Deleted
+        );
+        assert_eq!(
+            git_line(repo.path(), &["rev-parse", "secondo/j-own"], &[]).unwrap(),
+            head
+        );
+        // A record for another commit does not make a branch the job's.
+        std::fs::write(branch_record(&diff), "secondo/j-own\nabc\n").unwrap();
+        let other = collect_delegate(&start, "secondo/j-own", "m", &diff).unwrap();
+        assert_eq!(other.branch.as_deref(), Some("secondo-j-own"));
         remove_worktree(&start.repo_root, &wt);
     }
 
