@@ -681,6 +681,27 @@ impl Db {
         })
     }
 
+    /// Replace the working tree recorded for a host session's stop gate,
+    /// if it is still `old`: the same tree, described again. Nothing else
+    /// about the gate changes.
+    pub fn replace_stop_tree(
+        &self,
+        host: &str,
+        session_id: &str,
+        old: &str,
+        new: &str,
+    ) -> DbResult<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE stop_gates SET tree = ?4
+                 WHERE host = ?1 AND session_id = ?2 AND tree = ?3",
+                params![host, session_id, old, new],
+            )
+            .map(|_| ())
+            .map_err(err)
+        })
+    }
+
     /// Leave a review suggestion for the session's next prompt (note mode).
     pub fn set_stop_note(&self, host: &str, session_id: &str) -> DbResult<()> {
         self.with(|c| {

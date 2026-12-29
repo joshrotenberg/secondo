@@ -3528,6 +3528,68 @@ async fn stop_gate_classifies_renamed_and_converted_binaries_by_the_file_in_the_
     server.close().await;
 }
 
+/// A tracked symlink replaced by a regular binary is a type change to git,
+/// and a skipped binary like any other: edits to it ask for nothing (#503).
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_gate_skips_a_binary_that_replaced_a_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    git(&work, &["restore", "--", "notes.txt"]);
+    std::os::unix::fs::symlink("notes.txt", work.join("link.bin")).unwrap();
+    git(&work, &["add", "link.bin"]);
+    git(&work, &["commit", "-q", "-m", "a link"]);
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[review]\nauto_min_lines = 2\n[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\ninbox = false\n",
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    for (session, staged) in [("type-unstaged", false), ("type-staged", true)] {
+        let event = |name: &str| {
+            json!({"session_id": session, "cwd": work, "hook_event_name": name,
+                "source": "startup", "stop_hook_active": false})
+        };
+        let stop = || {
+            let (out, ok) = hook(dir.path(), "claude", &event("Stop"), &[]);
+            assert!(ok, "{session}: {out}");
+            out
+        };
+        let change_binary = |contents: &[u8]| {
+            let _ = std::fs::remove_file(work.join("link.bin"));
+            std::fs::write(work.join("link.bin"), contents).unwrap();
+            if staged {
+                git(&work, &["add", "link.bin"]);
+            }
+        };
+        change_binary(b"\0binary 1");
+        let status = git(&work, &["status", "--porcelain"]);
+        assert!(status.contains("T"), "{status}");
+        assert!(hook(dir.path(), "claude", &event("SessionStart"), &[]).1);
+        std::fs::write(work.join("notes.txt"), format!("edited in {session}\n")).unwrap();
+        assert!(stop().contains("2 changed lines"), "{session}: text edit");
+        for contents in [&b"\0binary 2"[..], b"\0binary 3"] {
+            change_binary(contents);
+            let out = stop();
+            assert!(out.is_empty(), "{session}: binary edit: {out:?}");
+        }
+        std::fs::write(
+            work.join("notes.txt"),
+            format!("edited again in {session}\n"),
+        )
+        .unwrap();
+        assert!(
+            stop().contains("2 changed lines"),
+            "{session}: later text edit"
+        );
+        git(
+            &work,
+            &["checkout", "-q", "HEAD", "--", "link.bin", "notes.txt"],
+        );
+    }
+    server.close().await;
+}
+
 /// Changing the line threshold between zero and a positive number changes
 /// how a tree with a skipped binary is fingerprinted. An unchanged tree
 /// asks for no review either way (#503).
@@ -3575,6 +3637,26 @@ async fn stop_gate_asks_nothing_for_an_unchanged_tree_when_the_threshold_changes
         )
         .unwrap();
         assert!(stop().contains("2 changed lines"), "{session}: later edit");
+        // After the change, the new threshold's own rule holds, each time:
+        // zero asks for every edit to the binary's contents, a positive
+        // one for none.
+        for (threshold, edits) in [(0, [1, 2]), (2, [3, 4]), (0, [5, 6])] {
+            configure(threshold);
+            assert!(
+                stop().is_empty(),
+                "{session}: threshold {threshold}, no edit"
+            );
+            for edit in edits {
+                std::fs::write(work.join("image.bin"), format!("\0binary {session} {edit}"))
+                    .unwrap();
+                let out = stop();
+                assert_eq!(
+                    out.contains("block"),
+                    threshold == 0,
+                    "{session}: threshold {threshold}, binary edit {edit}: {out:?}"
+                );
+            }
+        }
     }
     server.close().await;
 }
@@ -3588,9 +3670,10 @@ async fn session_start_output_survives_a_slow_stop_baseline() {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
+    std::fs::write(work.join("image.bin"), b"\0binary").unwrap();
     std::fs::write(
         dir.path().join("config.toml"),
-        "[review]\nauto_min_lines = 2\n[hooks]\nsession = false\ninbox = false\nstop_review = true\n",
+        "[review]\nauto_min_lines = 2\n[hooks]\nsession = false\ninbox = false\nstop_review = true\nstop_review_interval_seconds = 0\n",
     )
     .unwrap();
     let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
@@ -3636,6 +3719,36 @@ async fn session_start_output_survives_a_slow_stop_baseline() {
     );
     assert!(ok, "{out}");
     assert!(out.contains("plugin version 0.0.1 differs"), "{out:?}");
+    // The baseline was saved all the same, without the part the slow
+    // command was to give.
+    let baseline: String = rusqlite::Connection::open(dir.path().join("state/state.db"))
+        .unwrap()
+        .query_row(
+            "SELECT tree FROM stop_gates WHERE session_id = 's-slow'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        !baseline.is_empty() && !baseline.contains('+'),
+        "{baseline:?}"
+    );
+    // So the changes made before the session, enough lines for a review,
+    // ask for none.
+    let stop = || {
+        let event = json!({"session_id": "s-slow", "cwd": work, "hook_event_name": "Stop",
+            "stop_hook_active": false});
+        let (out, ok) = hook(dir.path(), "claude", &event, &[]);
+        assert!(ok, "{out}");
+        out
+    };
+    assert!(stop().is_empty(), "changes from before the session");
+    // That Stop completed the record: an edit to the binary alone asks
+    // for nothing, and a text edit does.
+    std::fs::write(work.join("image.bin"), b"\0binary 2").unwrap();
+    assert!(stop().is_empty(), "binary edit");
+    std::fs::write(work.join("notes.txt"), "edited in the session\n").unwrap();
+    assert!(stop().contains("2 changed lines"), "text edit");
     server.close().await;
 }
 

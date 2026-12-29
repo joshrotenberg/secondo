@@ -84,9 +84,10 @@ threshold, Stop deduplicates edits to skipped regular binaries using their
 paths, staging state and file mode. A zero threshold considers their contents
 as well. A file is a skipped binary when the file in the working tree is
 binary by Git's rules, including a renamed or copied one. A binary in HEAD
-that was rewritten as text is treated as text. Changing the threshold between
-zero and a positive number does not by itself ask for a review of an
-unchanged tree. For a commit the threshold counts the commit. For a pull request it
+that was rewritten as text is treated as text, and a symlink replaced by a
+binary file is a skipped binary. A tree whose contents and file modes have
+not changed asks for nothing, also after the threshold or Git's binary
+settings change. For a commit the threshold counts the commit. For a pull request it
 counts the branch since its merge base with that base.
 
 Commits and pull requests each keep their own record, apart from the stop
