@@ -1049,8 +1049,8 @@ pub struct AskJob {
 const MAX_SESSION_ID_BYTES: usize = 128;
 
 /// Whether `id` can be a backend session ID to resume: ASCII letters,
-/// digits, `-` and `_`, starting with a letter or digit, at most
-/// [`MAX_SESSION_ID_BYTES`] long. Both CLIs emit UUIDs today. The ID goes
+/// digits, `-` and `_`, starting with a letter or digit, at most 128
+/// bytes long. Both CLIs emit UUIDs today. The ID goes
 /// into the backend's arguments, where one that starts with `-` would be
 /// read as an option, so anything else is refused before a job is made
 /// (#588).
