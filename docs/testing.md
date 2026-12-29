@@ -45,6 +45,7 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 | Delegate take uses the collected commit | `delegate_take_keeps_the_collected_commit_when_the_branch_moves` (including stored results and cleanup), `a_branch_made_before_the_server_died_gets_its_patch_and_result` (recovery, moved branch and saved-patch fallback after expiry), `delegate_result_offers_the_saved_patch_after_the_collected_commit_expires` (expired commit, including a relocated Git directory) |
 | Expired starting snapshot of a recovered delegate | `a_recovered_delegate_offers_its_patch_after_the_starting_snapshot_expires` |
 | Recovering an expired continuation | `continuing_a_job_whose_commit_is_gone_says_so` (with and without a saved patch), `continuation_reports_an_expired_commit_after_the_branch_moves` |
+| Session IDs read as backend CLI options | `continue_from_refuses_a_session_id_that_could_be_a_flag` (both backends), `continue_from_refuses_a_job_whose_stored_session_could_be_a_flag`, `session_ids_are_limited_to_what_the_clis_emit`, `recorded_session_ids_are_valid` (fixtures), `a_resumed_claude_session_is_one_argument_with_its_flag` |
 | Retrying delegate work without a session | `a_retry_without_a_session_starts_from_the_collected_commit` |
 | Delegate patch write failure | `delegate_keeps_its_git_handoff_when_the_patch_cannot_be_saved` |
 | Cleanup with a missing or incomplete delegate patch | `cleanup_keeps_an_expired_delegate_branch_until_its_patch_is_restored` |

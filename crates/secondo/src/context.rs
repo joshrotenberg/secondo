@@ -278,6 +278,18 @@ pub(crate) fn resolve_continue(
             .or(record.info.session.clone())
             .map(|s| s.provider_id);
         return match session {
+            // The ID came from the backend's own output, and goes into
+            // the next run's arguments like one the caller gave (#588).
+            Some(session) if !secondo_backends::ask::valid_session_id(&session) => {
+                Err(ErrorInfo::new(
+                    ErrorCode::SessionNotFound,
+                    format!(
+                        "job {id} recorded a session ID that is not one a backend CLI emits, so \
+                         it cannot be continued"
+                    ),
+                )
+                .next_step(fresh_from(&record, None)))
+            }
             Some(session) => Ok(Resume {
                 backend,
                 session,
@@ -323,6 +335,19 @@ pub(crate) fn resolve_continue(
             )
             .next_step(fresh_from(&record, None))),
         };
+    }
+    // A raw session ID goes into the backend CLI's arguments. One that
+    // starts with `-` would be read there as an option, which only
+    // `extra_args` may pass, and only when the user config allows them
+    // (#588).
+    if !secondo_backends::ask::valid_session_id(id) {
+        return Err(ErrorInfo::new(
+            ErrorCode::InvalidArgument,
+            "`continue_from` is not a secondo job ID (j-...) or a backend session ID: a session \
+             ID holds only ASCII letters, digits, `-` and `_`, starts with a letter or digit, \
+             and is at most 128 characters long",
+        )
+        .next_step(fresh()));
     }
     match requested {
         Some(backend) => Ok(Resume {

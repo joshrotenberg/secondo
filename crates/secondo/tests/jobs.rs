@@ -1601,11 +1601,12 @@ async fn continue_from_a_job_resumes_its_session_on_both_backends() {
         let args: Vec<&str> = args.lines().collect();
         match backend {
             "claude" => {
-                let at = args
-                    .iter()
-                    .position(|a| *a == "--resume")
-                    .expect("--resume");
-                assert_eq!(args[at + 1], session);
+                // One argument, so the ID is never an option (#588).
+                assert!(
+                    args.contains(&format!("--resume={session}").as_str()),
+                    "{args:?}"
+                );
+                assert!(!args.contains(&"--resume"), "{args:?}");
                 assert!(!args.contains(&"--session-id"));
             }
             _ => {
@@ -1615,6 +1616,123 @@ async fn continue_from_a_job_resumes_its_session_on_both_backends() {
                 assert!(!args.contains(&"-C"), "exec resume takes no -C");
             }
         }
+    }
+    server.close().await;
+}
+
+/// A session ID that a backend CLI could read as an option, or that holds
+/// anything but the characters the CLIs emit, is refused before a job is
+/// made, for both backends (#588).
+#[tokio::test]
+async fn continue_from_refuses_a_session_id_that_could_be_a_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let long = "a".repeat(129);
+    for backend in ["claude", "codex"] {
+        for session in [
+            "--x",
+            "--version",
+            "-x",
+            "-",
+            " --x ",
+            "\t--x",
+            "--resume=abc",
+            "abc --x",
+            "abc\n--x",
+            "a=b",
+            // Dashes that are not ASCII.
+            "\u{2212}\u{2212}x",
+            "\u{2014}x",
+            "\u{ff0d}\u{ff0d}x",
+            long.as_str(),
+        ] {
+            for (tool, mut args) in [
+                ("secondo_ask", json!({"question": "q"})),
+                ("secondo_challenge", json!({"subject": {"text": "a plan"}})),
+            ] {
+                args["backend"] = json!(backend);
+                args["continue_from"] = json!(session);
+                let (envelope, is_error, _) = server.call(tool, args).await;
+                let case = format!("{backend} {tool} {session:?}: {envelope}");
+                assert!(is_error, "{case}");
+                assert_eq!(envelope["error"]["code"], "invalid_argument", "{case}");
+                assert!(
+                    envelope["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("continue_from"),
+                    "{case}"
+                );
+                assert!(envelope["job"].is_null(), "{case}");
+                // The backend was never started.
+                assert!(
+                    server
+                        .file(&format!("secondo-fake-{backend}.args"))
+                        .is_none(),
+                    "{case}"
+                );
+            }
+        }
+        // Without `backend` too, and for delegate, which takes job IDs only.
+        for (tool, args) in [
+            (
+                "secondo_ask",
+                json!({"question": "q", "continue_from": "--x"}),
+            ),
+            (
+                "secondo_delegate",
+                json!({"task": "t", "backend": backend, "continue_from": "--x"}),
+            ),
+        ] {
+            let (envelope, is_error, _) = server.call(tool, args).await;
+            assert!(is_error, "{backend} {tool}: {envelope}");
+            assert_eq!(
+                envelope["error"]["code"], "invalid_argument",
+                "{backend} {tool}: {envelope}"
+            );
+        }
+        assert!(
+            server
+                .file(&format!("secondo-fake-{backend}.args"))
+                .is_none()
+        );
+    }
+    server.close().await;
+}
+
+/// A job whose backend reported a session ID that could be read as an
+/// option cannot be continued: the stored ID is checked like one the
+/// caller gives (#588).
+#[tokio::test]
+async fn continue_from_refuses_a_job_whose_stored_session_could_be_a_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let claude = claude_script().replace("11111111-2222-4333-8444-555555555555", "--evil");
+    let codex = codex_script().replace("01a28cb2-228e-7ef1-afeb-a808da87e0e6", "--evil");
+    assert!(claude.contains("--evil") && codex.contains("--evil"));
+    let mut server = Server::start(dir.path(), &claude, &codex, &[]).await;
+    for backend in ["claude", "codex"] {
+        let (first, is_error, _) = server
+            .call("secondo_ask", json!({"question": "q1", "backend": backend}))
+            .await;
+        assert!(!is_error, "{first}");
+        assert_eq!(first["job"]["session"]["provider_id"], "--evil", "{first}");
+        let id = first["job"]["id"].as_str().unwrap().to_string();
+        let args = dir.path().join(format!("secondo-fake-{backend}.args"));
+        std::fs::remove_file(&args).unwrap();
+        let (second, is_error, _) = server
+            .call(
+                "secondo_ask",
+                json!({"question": "q2", "continue_from": id}),
+            )
+            .await;
+        assert!(is_error, "{backend}: {second}");
+        assert_eq!(
+            second["error"]["code"], "session_not_found",
+            "{backend}: {second}"
+        );
+        assert!(!args.exists(), "{backend}: the backend was started");
     }
     server.close().await;
 }
