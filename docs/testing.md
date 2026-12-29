@@ -47,6 +47,7 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 | Recovering an expired continuation | `continuing_a_job_whose_commit_is_gone_says_so` (with and without a saved patch), `continuation_reports_an_expired_commit_after_the_branch_moves` |
 | Retrying delegate work without a session | `a_retry_without_a_session_starts_from_the_collected_commit` |
 | Delegate patch write failure | `delegate_keeps_its_git_handoff_when_the_patch_cannot_be_saved` |
+| Delegate collection failure | `delegate_keeps_its_worktree_when_collection_fails` (kept worktree, its path in the result, and the retry at cleanup), `delegate_uses_a_fallback_branch_when_a_secondo_branch_is_in_the_way` |
 | Cleanup with a missing or incomplete delegate patch | `cleanup_keeps_an_expired_delegate_branch_until_its_patch_is_restored` |
 | Delegate diff during collection | `a_delegate_diff_is_unavailable_until_collection_is_recorded` |
 | Incomplete saved diffs | `a_truncated_saved_delegate_diff_is_neither_served_nor_offered_for_take`, `untruncated_review_and_challenge_diffs_must_match_the_recorded_size` |

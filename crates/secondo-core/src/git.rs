@@ -1040,6 +1040,9 @@ pub fn prepare_delegate(
 pub struct DelegateChanges {
     /// The branch holding the result, `None` when nothing changed.
     pub branch: Option<String>,
+    /// Why the branch asked for could not be made, when `branch` is the
+    /// fallback name instead (see [`fallback_branch`]).
+    pub branch_refused: Option<String>,
     /// The last commit on it.
     pub head: Option<String>,
     /// Changed paths, relative to the repository root.
@@ -2021,8 +2024,7 @@ pub fn collect_delegate_with_patch_status(
             let ids: Vec<&str> = by_digest.iter().map(|i| entries[*i].3.as_str()).collect();
             let digests = blob_digests(&ids, &raw).map_err(|e| {
                 internal(format!(
-                    "could not read staged files to check them against worktree_copy, so \
-                     the worktree is kept: {e}"
+                    "could not read staged files to check them against worktree_copy: {e}"
                 ))
             })?;
             for i in &by_digest {
@@ -2147,15 +2149,30 @@ pub fn collect_delegate_with_patch_status(
             None,
         ));
     }
-    git(root, &["branch", "-f", branch, &head], &[])
-        .map_err(|e| fail("could not create the branch", e))?;
+    // A ref in the way (a branch named `secondo` blocks every
+    // `secondo/<id>`) must not cost the commit: it goes on the fallback
+    // name instead (#583).
+    let (branch, branch_refused) = match git(root, &["branch", "-f", branch, &head], &[]) {
+        Ok(_) => (branch.to_string(), None),
+        Err(refused) => {
+            let fallback = fallback_branch(branch);
+            git(root, &["branch", "-f", &fallback, &head], &[]).map_err(|e| {
+                fail(
+                    "could not create the branch",
+                    format!("{}; nor {fallback}: {}", refused.trim(), e.trim()),
+                )
+            })?;
+            (fallback, Some(refused.trim().to_string()))
+        }
+    };
     let stat = git_line(root, &["diff", "--shortstat", &start.base, &head], &[])
         .map_err(|e| fail("git diff --shortstat failed", e))?;
     let patch = write_diff(root, &start.base, &head, diff_path, true);
     let diff_bytes = patch.as_ref().copied().unwrap_or(0);
     Ok((
         DelegateChanges {
-            branch: Some(branch.to_string()),
+            branch: Some(branch),
+            branch_refused,
             head: Some(head),
             changed_files,
             stat,
@@ -2169,6 +2186,13 @@ pub fn collect_delegate_with_patch_status(
         },
         patch.err(),
     ))
+}
+
+/// The branch a delegate result goes on when `branch` cannot be made: the
+/// same name with `-` for each `/`, so `secondo/<id>` becomes
+/// `secondo-<id>`, which a branch named `secondo` does not block.
+pub fn fallback_branch(branch: &str) -> String {
+    branch.replace('/', "-")
 }
 
 /// The changes on a branch collection made before, for a server that

@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use schemars::JsonSchema;
@@ -807,19 +808,29 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         ));
     }
     let job_id = id.clone();
-    let after_run = Box::new(move |envelope: &mut Envelope| {
-        if let Some(job_dir) = diff_path.parent() {
-            record_commands(backend, job_dir, &job_id, envelope);
-        }
-        let _ = collect(
-            &plan,
-            &branch,
-            &job_id,
-            &diff_path,
-            envelope,
-            CollectMode::Completed,
-        );
-    }) as secondo_core::AfterRun;
+    // Whether collection ran and did not succeed: `on_finish` then keeps
+    // the worktree, the only place the run's work may be (#583). Set before
+    // collecting, so a collector that panics keeps it too; never set when
+    // the job was not admitted and nothing ran.
+    let uncollected = Arc::new(AtomicBool::new(false));
+    let after_run = {
+        let uncollected = Arc::clone(&uncollected);
+        Box::new(move |envelope: &mut Envelope| {
+            uncollected.store(true, Ordering::SeqCst);
+            if let Some(job_dir) = diff_path.parent() {
+                record_commands(backend, job_dir, &job_id, envelope);
+            }
+            let collected = collect(
+                &plan,
+                &branch,
+                &job_id,
+                &diff_path,
+                envelope,
+                CollectMode::Completed,
+            );
+            uncollected.store(collected.is_err(), Ordering::SeqCst);
+        }) as secondo_core::AfterRun
+    };
     let (root, wt) = (start.repo_root.clone(), start.worktree.clone());
     let finish_claim = claimed.clone();
     let finish_tmp = dir.join("tmp");
@@ -829,6 +840,12 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         let _ = std::fs::remove_dir_all(&finish_tmp);
         // Run when admission fails, while this call still holds the lock.
         finish_lock.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // Uncollected work stays where it is, and a continuation's claim
+        // keeps naming this job, so the next cleanup tries to collect it
+        // again instead of removing it.
+        if uncollected.load(Ordering::SeqCst) {
+            return;
+        }
         // A continuation whose claim another job took over (it expired
         // while this server was suspended, say) leaves that job's worktree.
         // The check and the removal hold the claim lock together (#318).
@@ -955,26 +972,40 @@ pub(crate) fn collect_orphan(
         return Collected::Nothing;
     };
     // Collected already: its result has `branch` (null when nothing
-    // changed), or its own server tried and said why it could not.
+    // changed).
     if envelope
         .result
         .as_ref()
         .is_some_and(|r| r.get("branch").is_some())
-        || envelope
-            .warnings
-            .iter()
-            .any(|w| w.starts_with(COLLECT_FAILED))
     {
         return Collected::Nothing;
     }
+    // Its own server tried and could not, and kept the worktree (#583):
+    // collecting is tried again.
+    let retry = envelope
+        .warnings
+        .iter()
+        .any(|w| w.starts_with(COLLECT_FAILED));
     let id = &record.info.id;
     let failed = |mut envelope: Envelope, why: String| {
-        let warning = format!(
-            "the server that ran this job exited before it finished, and what the run left at \
-             {} could not be collected ({why}); the worktree is kept and collecting is tried \
-             again at the next cleanup",
-            worktree.display()
-        );
+        let warning = if retry {
+            format!(
+                "{RETRY_FAILED} {} could still not be collected ({why}); the worktree is kept \
+                 and collecting is tried again at the next cleanup",
+                worktree.display()
+            )
+        } else {
+            format!(
+                "the server that ran this job exited before it finished, and what the run left \
+                 at {} could not be collected ({why}); the worktree is kept and collecting is \
+                 tried again at the next cleanup",
+                worktree.display()
+            )
+        };
+        if retry {
+            // One line for the latest attempt, not one for each cleanup.
+            envelope.warnings.retain(|w| !w.starts_with(RETRY_FAILED));
+        }
         if !envelope.warnings.contains(&warning) {
             envelope.warnings.push(warning);
         }
@@ -1047,6 +1078,15 @@ pub(crate) fn collect_orphan(
     let branch_made =
         git::resolve_commit(&plan.start.repo_root, &format!("refs/heads/{branch}")).is_some();
     let mut collected = envelope.clone();
+    if retry {
+        // The earlier failure no longer describes the result.
+        collected
+            .warnings
+            .retain(|w| !w.starts_with(COLLECT_FAILED) && !w.starts_with(RETRY_FAILED));
+        if let Some(result) = collected.result.as_mut().and_then(Value::as_object_mut) {
+            result.remove(KEPT_WORKTREE);
+        }
+    }
     if let Err(why) = collect(
         &plan,
         &branch,
@@ -1061,7 +1101,11 @@ pub(crate) fn collect_orphan(
     ) {
         return failed(envelope, why);
     }
-    collected.warnings.push(if branch_made {
+    collected.warnings.push(if retry {
+        "the changes could not be collected when the job ended; what the run left in the \
+         worktree was collected later"
+            .to_string()
+    } else if branch_made {
         format!(
             "the server that ran this job exited after making {branch} but before recording it; \
              the result was made from the branch as it is, without the collection's own \
@@ -1130,6 +1174,13 @@ fn record_commands(backend: BackendKind, job_dir: &Path, job_id: &str, envelope:
 /// The start of the warning [`collect`] adds when it fails.
 const COLLECT_FAILED: &str = "could not collect the changes";
 
+/// The start of the warning [`collect_orphan`] adds when a later attempt at
+/// a kept worktree fails too.
+const RETRY_FAILED: &str = "what the run left at";
+
+/// The result field that names the worktree kept because collecting failed.
+const KEPT_WORKTREE: &str = "kept_worktree";
+
 enum CollectMode {
     Completed,
     OrphanedWorktree,
@@ -1173,6 +1224,12 @@ fn collect(
                 envelope.warnings.push(format!(
                     "could not save the delegate patch: {}",
                     error.message
+                ));
+            }
+            if let (Some(made), Some(why)) = (&changes.branch, &changes.branch_refused) {
+                envelope.warnings.push(format!(
+                    "could not create the branch {branch} ({why}), so the result is on the \
+                     branch {made}"
                 ));
             }
             if !changes.removed_git_entries.is_empty() {
@@ -1329,9 +1386,23 @@ fn collect(
             })
         }
         Err(e) => {
-            envelope
-                .warnings
-                .push(format!("{COLLECT_FAILED}: {}", e.message));
+            // The caller keeps the worktree: when the job has just ended,
+            // the result says where it is (#583).
+            if matches!(mode, CollectMode::Completed) {
+                let kept = start.worktree.display().to_string();
+                envelope.warnings.push(format!(
+                    "{COLLECT_FAILED}: {}; what the run left is kept in the worktree {kept}, \
+                     and collecting is tried again at a later cleanup",
+                    e.message
+                ));
+                let result = envelope.result.get_or_insert_with(|| json!({}));
+                if !result.is_object() {
+                    *result = json!({ "answer": result.clone() });
+                }
+                if let Some(obj) = result.as_object_mut() {
+                    obj.insert(KEPT_WORKTREE.to_string(), json!(kept));
+                }
+            }
             return Err(e.message);
         }
     };
