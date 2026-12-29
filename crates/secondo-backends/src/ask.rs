@@ -1837,9 +1837,22 @@ pub(crate) struct CodexParser {
     /// Codex gave its final answer or ended its turn.
     finished: bool,
     usage: Option<Usage>,
+    /// A `turn.failed` event was seen.
+    turn_failed: bool,
+    /// The message of a `turn.failed` event, when it has one.
     failure: Option<String>,
+    /// The messages of `error` events since the last `turn.completed`.
+    /// Codex prints one for a notice it recovers from, such as a reconnect
+    /// attempt, so they fail the run only when no turn completes after them.
+    errors: Vec<String>,
+    /// An `error` event with no message was seen since the last
+    /// `turn.completed`.
+    bare_error: bool,
     unparsed: Vec<String>,
 }
+
+/// What stands in for the text of a Codex `error` event that has none.
+const NO_MESSAGE: &str = "an error event with no message";
 
 impl CodexParser {
     pub(crate) fn new(warnings: Vec<String>, shape: Shape) -> Self {
@@ -1897,6 +1910,18 @@ impl OutputParser for CodexParser {
             }
             Some("turn.completed") => {
                 self.finished = true;
+                if !self.errors.is_empty() || self.bare_error {
+                    let said = if self.errors.is_empty() {
+                        NO_MESSAGE.to_string()
+                    } else {
+                        self.errors.join("; ")
+                    };
+                    self.warnings.push(format!(
+                        "Codex reported an error and then completed its turn: {said}"
+                    ));
+                    self.errors.clear();
+                    self.bare_error = false;
+                }
                 if let Some(u) = event.get("usage") {
                     let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
                     self.usage = Some(Usage {
@@ -1909,18 +1934,17 @@ impl OutputParser for CodexParser {
                 Some("Codex finished".to_string())
             }
             Some("turn.failed") => {
-                self.failure = event
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| Some("turn failed".to_string()));
+                self.turn_failed = true;
+                if let Some(message) = event.pointer("/error/message").and_then(Value::as_str) {
+                    self.failure = Some(message.to_string());
+                }
                 None
             }
             Some("error") => {
-                self.failure = event
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                match event.get("message").and_then(Value::as_str) {
+                    Some(message) => self.errors.push(message.to_string()),
+                    None => self.bare_error = true,
+                }
                 None
             }
             _ => None,
@@ -1955,9 +1979,16 @@ impl OutputParser for CodexParser {
             parsed.raw = Some(self.unparsed.join("\n"));
             parsed.warnings.push("output_unparseable".to_string());
         }
-        let failure = self.failure.clone();
+        // A failed turn is the failure. An `error` event is one only when no
+        // turn completed after it. The text is the failed turn's own message,
+        // or else that of the last such `error` event.
+        let failure = self
+            .failure
+            .or_else(|| self.errors.last().cloned())
+            .or_else(|| self.turn_failed.then(|| "turn failed".to_string()))
+            .or_else(|| self.bare_error.then(|| NO_MESSAGE.to_string()));
         if exit.stopped.is_none() {
-            if let Some(failure) = self.failure {
+            if let Some(failure) = &failure {
                 parsed.error = Some(ErrorInfo::new(
                     ErrorCode::BackendFailed,
                     format!("Codex reported an error: {failure}"),
@@ -2310,6 +2341,120 @@ mod tests {
                 .message
                 .contains("usage limit reached")
         );
+    }
+
+    const CODEX_RECONNECT: &str = include_str!("../fixtures/codex-0.180.0-reconnect.jsonl");
+
+    #[test]
+    fn codex_error_events_before_a_completed_turn_are_a_warning() {
+        // Codex 0.180.0 prints an `error` event for each reconnect attempt,
+        // then goes on and completes the turn (#584).
+        let mut p = CodexParser::new(vec![], findings_shape());
+        feed(&mut p, CODEX_RECONNECT);
+        let parsed = Box::new(p).finish(&ok_exit());
+        assert!(parsed.error.is_none(), "{:?}", parsed.error);
+        assert_eq!(parsed.result.unwrap()["verdict"], "approve");
+        let notices: Vec<_> = parsed
+            .warnings
+            .iter()
+            .filter(|w| w.contains("Reconnecting..."))
+            .collect();
+        assert_eq!(notices.len(), 1, "{:?}", parsed.warnings);
+        assert!(notices[0].contains("2/5") && notices[0].contains("5/5"));
+    }
+
+    #[test]
+    fn a_codex_error_event_with_no_completed_turn_is_an_error() {
+        let mut p = CodexParser::new(vec![], Shape::Answer);
+        p.line(r#"{"type":"turn.started"}"#);
+        p.line(r#"{"type":"error","message":"stream disconnected"}"#);
+        let parsed = Box::new(p).finish(&Exit {
+            code: Some(1),
+            ..ok_exit()
+        });
+        let e = parsed.error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendFailed, "{e:?}");
+        assert!(e.message.contains("stream disconnected"), "{}", e.message);
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+
+        // One that comes after the turn completed is not excused by it.
+        let mut p = CodexParser::new(vec![], Shape::Answer);
+        feed(&mut p, CODEX);
+        p.line(r#"{"type":"error","message":"late failure"}"#);
+        let e = Box::new(p).finish(&ok_exit()).error.unwrap();
+        assert!(e.message.contains("late failure"), "{}", e.message);
+
+        // Nor is one that has no message.
+        let mut p = CodexParser::new(vec![], Shape::Answer);
+        feed(&mut p, CODEX);
+        p.line(r#"{"type":"error"}"#);
+        let e = Box::new(p).finish(&ok_exit()).error.unwrap();
+        assert_eq!(e.code, ErrorCode::BackendFailed, "{e:?}");
+
+        // With no message and a completed turn after it, it is a warning.
+        let mut p = CodexParser::new(vec![], Shape::Answer);
+        p.line(r#"{"type":"error"}"#);
+        feed(&mut p, CODEX);
+        let parsed = Box::new(p).finish(&ok_exit());
+        assert!(parsed.error.is_none(), "{:?}", parsed.error);
+        assert_eq!(parsed.warnings.len(), 1, "{:?}", parsed.warnings);
+    }
+
+    #[test]
+    fn a_failed_codex_turn_with_no_message_takes_the_error_events() {
+        // Codex prints the cause as an `error` event next to `turn.failed`.
+        for lines in [
+            [
+                r#"{"type":"error","message":"unexpected status 401 Unauthorized"}"#,
+                r#"{"type":"turn.failed"}"#,
+            ],
+            [
+                r#"{"type":"turn.failed"}"#,
+                r#"{"type":"error","message":"unexpected status 401 Unauthorized"}"#,
+            ],
+        ] {
+            let mut p = CodexParser::new(vec![], Shape::Answer);
+            feed(&mut p, &lines.join("\n"));
+            let e = Box::new(p)
+                .finish(&Exit {
+                    code: Some(1),
+                    ..ok_exit()
+                })
+                .error
+                .unwrap();
+            assert_eq!(e.code, ErrorCode::BackendSignedOut, "{e:?}");
+        }
+
+        let mut p = CodexParser::new(vec![], Shape::Answer);
+        p.line(r#"{"type":"turn.failed"}"#);
+        let e = Box::new(p).finish(&ok_exit()).error.unwrap();
+        assert!(e.message.contains("turn failed"), "{}", e.message);
+    }
+
+    #[test]
+    fn a_codex_error_event_does_not_erase_a_failed_turn() {
+        // With no message, and with one: `turn.failed` is what failed.
+        for error in [
+            r#"{"type":"error"}"#,
+            r#"{"type":"error","message":"Reconnecting... 1/5"}"#,
+        ] {
+            let mut p = CodexParser::new(vec![], Shape::Answer);
+            p.line(r#"{"type":"turn.failed","error":{"message":"usage limit reached"}}"#);
+            p.line(error);
+            let parsed = Box::new(p).finish(&Exit {
+                code: Some(1),
+                ..ok_exit()
+            });
+            let message = parsed.error.unwrap().message;
+            assert!(message.contains("usage limit reached"), "{message}");
+        }
+
+        // A completed turn does not excuse a failed one.
+        let mut p = CodexParser::new(vec![], Shape::Answer);
+        p.line(r#"{"type":"turn.failed","error":{"message":"usage limit reached"}}"#);
+        feed(&mut p, CODEX);
+        let message = Box::new(p).finish(&ok_exit()).error.unwrap().message;
+        assert!(message.contains("usage limit reached"), "{message}");
     }
 
     #[test]
