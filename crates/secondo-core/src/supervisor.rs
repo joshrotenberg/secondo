@@ -1425,57 +1425,45 @@ impl Supervisor {
             let mut line = Vec::new();
             loop {
                 let mut last = false;
+                // Set when this turn of the loop read nothing new.
+                let mut no_read = false;
                 if let Some(until) = drain_until {
                     // The backend has exited: neither the job timeout nor
                     // the idle timeout applies to it any more.
-                    tokio::select! {
-                        biased;
-                        _ = cancel.notified() => {
-                            stopped = Some(StopReason::Cancelled);
+                    // A cancel does not either: the exit already seen is
+                    // the job's outcome, and what the backend wrote is
+                    // read, for at most `DRAIN_GRACE`.
+                    match tokio::time::timeout_at(until, stdout.read_until(b'\n', &mut line)).await
+                    {
+                        Err(_) => {
+                            drain_cut = true;
                             last = true;
                         }
-                        next = tokio::time::timeout_at(until, stdout.read_until(b'\n', &mut line)) => match next {
-                            Err(_) => {
-                                drain_cut = true;
-                                last = true;
-                            }
-                            Ok(Ok(0) | Err(_)) => last = true,
-                            Ok(Ok(_)) => {}
-                        },
+                        Ok(Ok(0) | Err(_)) => last = true,
+                        Ok(Ok(_)) => {}
                     }
                 } else {
                     tokio::select! {
                         biased;
-                        _ = cancel.notified() => {
-                            stopped = Some(StopReason::Cancelled);
-                            last = true;
-                        }
                         // The job ends when the backend exits, not when
                         // its stdout closes: a process it started can hold
                         // the pipe open long after (#590). Before the read,
                         // which a process that keeps writing would always
                         // win; the lines not yet read are read below.
-                        // Before the timeout too: a backend that has
-                        // exited by itself was not stopped for one, even
+                        // Before the cancel and the timeout too: a backend
+                        // that has exited by itself was not stopped, even
                         // when both are seen at once, as after the machine
                         // slept.
                         status = tree.child.wait(), if !wait_failed => {
                             match status {
-                                Ok(status) => {
-                                    exited = Some(status);
-                                    // Kills what the backend left in its
-                                    // group, a holder of stdout included.
-                                    // Once, and now: the group's ID is free
-                                    // for another process afterwards.
-                                    tree.reap();
-                                    // Waited on, so the PID may go to
-                                    // another process (#397).
-                                    let _ = self.db.clear_pid(&info.id);
-                                    drain_until = Some(tokio::time::Instant::now() + DRAIN_GRACE);
-                                }
+                                Ok(status) => exited = Some(status),
                                 Err(_) => wait_failed = true,
                             }
-                            continue;
+                            no_read = true;
+                        }
+                        _ = cancel.notified() => {
+                            stopped = Some(StopReason::Cancelled);
+                            last = true;
                         }
                         _ = tokio::time::sleep_until(deadline) => {
                             stopped = Some(StopReason::Timeout);
@@ -1490,6 +1478,31 @@ impl Supervisor {
                             Ok(Ok(_)) => {}
                         },
                     }
+                }
+                // A cancel or a timeout can be seen before an exit that
+                // came first, since the exit is reported through a signal:
+                // ask once more, and the exit is the outcome.
+                if exited.is_none()
+                    && stopped.is_some()
+                    && let Ok(Some(status)) = tree.child.try_wait()
+                {
+                    exited = Some(status);
+                    stopped = None;
+                    last = false;
+                    no_read = true;
+                }
+                if exited.is_some() && drain_until.is_none() {
+                    // Kills what the backend left in its group, a holder
+                    // of stdout included. Once, and now: the group's ID is
+                    // free for another process afterwards.
+                    tree.reap();
+                    // Waited on, so the PID may go to another process
+                    // (#397).
+                    let _ = self.db.clear_pid(&info.id);
+                    drain_until = Some(tokio::time::Instant::now() + DRAIN_GRACE);
+                }
+                if no_read {
+                    continue;
                 }
                 // On the way out, bytes with no newline yet are a line too:
                 // output is never dropped.
@@ -1538,17 +1551,27 @@ impl Supervisor {
         if exited.is_none() && stopped.is_none() && !parser_panicked {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             let remaining = left.min(EXIT_GRACE);
+            // The exit first, as in the loop above: seen together with a
+            // cancel or the timeout, it is the outcome.
             tokio::select! {
                 biased;
-                _ = cancel.notified() => stopped = Some(StopReason::Cancelled),
-                status = tokio::time::timeout(remaining, tree.child.wait()) => match status {
-                    Ok(Ok(status)) => exited = Some(status),
-                    Ok(Err(_)) => {}
-                    Err(_) => {
-                        stopped = Some(StopReason::Timeout);
-                        closed_without_exit = left > EXIT_GRACE;
+                status = tree.child.wait() => {
+                    if let Ok(status) = status {
+                        exited = Some(status);
                     }
                 }
+                _ = cancel.notified() => stopped = Some(StopReason::Cancelled),
+                _ = tokio::time::sleep(remaining) => {
+                    stopped = Some(StopReason::Timeout);
+                    closed_without_exit = left > EXIT_GRACE;
+                }
+            }
+            if stopped.is_some()
+                && let Ok(Some(status)) = tree.child.try_wait()
+            {
+                exited = Some(status);
+                stopped = None;
+                closed_without_exit = false;
             }
         }
         // A backend stopped for a timeout after it wrote the event that
@@ -1599,12 +1622,13 @@ impl Supervisor {
         #[cfg(not(unix))]
         let signal: Option<i32> = None;
 
+        // One deadline for both streams: stderr gets what is left of the
+        // time stdout was read for after the exit, so a process holding
+        // both keeps the job no longer than one holding either.
         if let Some(task) = stderr_task {
             let mut task = task;
-            if tokio::time::timeout(Duration::from_secs(2), &mut task)
-                .await
-                .is_err()
-            {
+            let until = drain_until.unwrap_or_else(|| tokio::time::Instant::now() + DRAIN_GRACE);
+            if tokio::time::timeout_at(until, &mut task).await.is_err() {
                 task.abort();
             }
         }

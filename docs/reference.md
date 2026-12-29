@@ -176,7 +176,8 @@ the backend's process group (the Job Object on Windows). Output is read for
 up to 2 s after the exit; a process in a group of its own on Unix can keep
 the output open past that, and the result then carries a warning. The job
 reports the backend's exit code, and a warning names the signal when one
-ended it. A backend stopped by the job timeout or the inactivity watchdog
+ended it. Once the backend has exited, a cancel or a timeout does not change
+the outcome. A backend stopped by the job timeout or the inactivity watchdog
 after it wrote its final result is `completed` with that result and a
 warning, not `job_timeout`.
 

@@ -528,10 +528,59 @@ async fn output_is_read_for_a_bounded_time_after_the_backend_exits() {
     assert!(envelope["usage"].is_object(), "{envelope}");
     let warnings = envelope["warnings"].to_string();
     assert!(warnings.contains("held its output open"), "{envelope}");
-    assert!(
-        envelope["job"]["duration_ms"].as_u64().unwrap() < 14_000,
-        "{envelope}"
-    );
+    // The holder has stderr too: both streams share the one bound, so the
+    // job ends about 2 s after the backend, not 4. The holder was started
+    // just before the backend wrote its output and exited.
+    let since_hold = std::fs::metadata(dir.path().join("secondo-fake-claude.child"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .elapsed()
+        .unwrap();
+    assert!(since_hold < Duration::from_millis(3_700), "{since_hold:?}");
+    server.close().await;
+}
+
+/// A cancel that arrives after the backend has exited, while its output is
+/// still being read, does not undo the exit: the job is the result the
+/// backend wrote (#590).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cancel_after_the_backend_exited_keeps_its_result() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("held.jsonl"), CLAUDE_FIXTURE.trim_end()).unwrap();
+    // The holder is in a group of its own, so the output stays open for
+    // the whole bound and the cancel lands inside it.
+    let script = "#version 2.1.353 (Claude Code)\n#hold-detached\n#stdout-file held.jsonl\n";
+    let mut server = Server::start(dir.path(), script, &codex_script(), &[]).await;
+    let (envelope, _, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "wait_seconds": 0}),
+        )
+        .await;
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    let holder: u32 = server
+        .wait_for_file("secondo-fake-claude.child")
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+    // Long enough for the backend to write its output and exit, and well
+    // inside the 2 s the output is read for.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let (envelope, is_error, _) = server
+        .call("secondo_job_cancel", json!({"job_id": id}))
+        .await;
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &holder.to_string()])
+        .status();
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["state"], "completed", "{envelope}");
+    // The last line, with no newline, was still read after the cancel.
+    assert!(envelope["result"].is_object(), "{envelope}");
+    assert!(envelope["usage"].is_object(), "{envelope}");
+    assert!(envelope["error"].is_null(), "{envelope}");
     server.close().await;
 }
 
