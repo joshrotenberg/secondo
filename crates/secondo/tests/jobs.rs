@@ -5450,6 +5450,60 @@ async fn delegate_keeps_its_worktree_when_collection_fails() {
 }
 
 #[tokio::test]
+async fn a_repeated_failed_orphan_collection_restarts_its_retry_delay() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=changed\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (envelope, is_error, _) = server
+        .call("secondo_delegate", json!({"task": "t", "workspace": work}))
+        .await;
+    assert!(!is_error, "{envelope}");
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    server.close().await;
+
+    // A leftover worktree whose collection fails the same way each time:
+    // the collector returns the stored envelope as it is.
+    let state = dir.path().join("state");
+    let leftover = state.join("worktrees").join(&id);
+    std::fs::create_dir_all(&leftover).unwrap();
+    let db = rusqlite::Connection::open(state.join("state.db")).unwrap();
+    let sup =
+        secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state.clone())).unwrap();
+    let failing = |record: &secondo_core::db::JobRecord, _: &Path, _: &Path| {
+        secondo_core::Collected::Failed(record.envelope.clone().unwrap())
+    };
+    for attempt in 0..2 {
+        db.execute("UPDATE jobs SET finished_at = 1 WHERE id = ?1", [&id])
+            .unwrap();
+        // A claim lock can look held for a moment (#397), so retry.
+        let mut kept = 0;
+        for _ in 0..50 {
+            kept += sup
+                .cleanup_collecting(None, Duration::ZERO, &failing)
+                .worktrees_kept;
+            if kept > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(kept, 1, "attempt {attempt}");
+        assert!(leftover.exists());
+        // Each failed attempt moves `finished_at`, so the next one waits
+        // for the grace period again.
+        let finished_at: i64 = db
+            .query_row("SELECT finished_at FROM jobs WHERE id = ?1", [&id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(
+            finished_at > 1,
+            "attempt {attempt}: the retry delay did not restart"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_delegate_diff_is_unavailable_until_collection_is_recorded() {
     let dir = tempfile::tempdir().unwrap();
     work_repo(dir.path());
