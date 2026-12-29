@@ -1045,6 +1045,23 @@ pub struct AskJob {
     pub resolved: Resolved,
 }
 
+/// The most bytes in a backend session ID.
+const MAX_SESSION_ID_BYTES: usize = 128;
+
+/// Whether `id` can be a backend session ID to resume: ASCII letters,
+/// digits, `-` and `_`, starting with a letter or digit, at most 128
+/// bytes long. Both CLIs emit UUIDs today. The ID goes
+/// into the backend's arguments, where one that starts with `-` would be
+/// read as an option, so anything else is refused before a job is made
+/// (#588).
+pub fn valid_session_id(id: &str) -> bool {
+    id.len() <= MAX_SESSION_ID_BYTES
+        && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Build an ask job: a new session, or a resumed one when `req.resume` is
 /// set. A thin wrapper over [`crate::Backend`].
 pub fn ask_job(req: AskRequest) -> AskJob {
@@ -1088,10 +1105,13 @@ pub(crate) fn claude_job(req: AskRequest) -> AskJob {
         warnings.push("Claude Code has no profiles; `profile` was ignored".to_string());
     }
     let mut args = claude_ask_args(&session_id, req.model.as_deref(), req.effort.as_deref());
+    // The session in the same argument as its flag: `--resume` takes an
+    // optional value, so a separate one that began with `-` would be read
+    // as an option of its own (#588).
     if req.resume.is_some()
-        && let Some(flag) = args.iter_mut().find(|a| *a == "--session-id")
+        && let Some(at) = args.iter().position(|a| a == "--session-id")
     {
-        *flag = "--resume".to_string();
+        args.splice(at..at + 2, [format!("--resume={session_id}")]);
     }
     let git_reads = req
         .git_reads
@@ -1359,7 +1379,10 @@ pub(crate) fn codex_ask_args(
         args.extend(["-p".into(), profile.into()]);
     }
     if let Some(effort) = effort {
-        args.extend(["-c".into(), format!("model_reasoning_effort={effort}")]);
+        args.extend([
+            "-c".into(),
+            format!("model_reasoning_effort={}", toml_string(effort)),
+        ]);
     }
     for name in secondo_entries {
         args.extend(["-c".into(), format!("mcp_servers.{name}.enabled=false")]);
@@ -2492,7 +2515,16 @@ command = 'C:\tools\secondo.exe'
         let joined = args.join(" ");
         assert!(joined.starts_with("exec --json -C /w -s read-only"));
         assert!(joined.contains("-p fast"));
-        assert!(joined.contains("-c model_reasoning_effort=high"));
+        assert!(joined.contains(r#"-c model_reasoning_effort="high""#));
+        // Quoted as a TOML string, like the resume path, so a value is
+        // never read as another TOML type or as more than one key.
+        let odd = codex_ask_args(Path::new("/w"), None, Some("a\"\nb=1"), None, &[]);
+        let value = odd
+            .iter()
+            .find_map(|a| a.strip_prefix("model_reasoning_effort="))
+            .unwrap();
+        let parsed: toml::Table = toml::from_str(&format!("k = {value}")).unwrap();
+        assert_eq!(parsed["k"].as_str(), Some("a\"\nb=1"));
         assert!(joined.contains("-c mcp_servers.secondo.enabled=false"));
         assert!(joined.contains("-c mcp_servers.second-opinion.enabled=false"));
         assert!(!joined.contains("mcp_servers.other"));
@@ -2840,6 +2872,128 @@ command = 'C:\tools\secondo.exe'
         assert!(
             warnings.iter().any(|w| w.contains("shared temporary")),
             "{warnings:?}"
+        );
+    }
+
+    /// A session ID is refused unless it is made of the characters the
+    /// CLIs emit and cannot be read as an option (#588).
+    #[test]
+    fn session_ids_are_limited_to_what_the_clis_emit() {
+        for id in [
+            "1b2dac84-ae7a-4ef4-aa51-f7e99dd0e8fe",
+            "01a28cb2-228e-7ef1-afeb-a808da87e0e6",
+            "00000000-0000-0000-0000-000000000000",
+            "abc",
+            "s-1",
+            "thread_1",
+            "A",
+            &"a".repeat(MAX_SESSION_ID_BYTES),
+        ] {
+            assert!(valid_session_id(id), "{id:?}");
+        }
+        for id in [
+            "",
+            "-",
+            "--x",
+            "--version",
+            "-x",
+            "_x",
+            " abc",
+            "abc ",
+            "a b",
+            "a\tb",
+            "a\nb",
+            "abc\n--x",
+            "a=b",
+            "a/b",
+            "a.b",
+            "a\0b",
+            // Dashes and digits that are not ASCII.
+            "\u{2010}x",
+            "\u{2212}\u{2212}x",
+            "a\u{2014}b",
+            "\u{ff0d}x",
+            "\u{0661}23",
+            "caf\u{e9}",
+            &"a".repeat(MAX_SESSION_ID_BYTES + 1),
+        ] {
+            assert!(!valid_session_id(id), "{id:?}");
+        }
+    }
+
+    /// Every session and thread ID in the recorded CLI output passes, so
+    /// the check refuses nothing the CLIs emit today.
+    #[test]
+    fn recorded_session_ids_are_valid() {
+        fn ids(value: &Value, out: &mut Vec<String>) {
+            match value {
+                Value::Object(map) => {
+                    for (key, value) in map {
+                        match value.as_str() {
+                            Some(id) if ["session_id", "thread_id"].contains(&key.as_str()) => {
+                                out.push(id.to_string());
+                            }
+                            _ => ids(value, out),
+                        }
+                    }
+                }
+                Value::Array(items) => items.iter().for_each(|item| ids(item, out)),
+                _ => {}
+            }
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(fixtures).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "jsonl") {
+                continue;
+            }
+            for line in std::fs::read_to_string(&path).unwrap().lines() {
+                if let Ok(value) = serde_json::from_str::<Value>(line) {
+                    ids(&value, &mut found);
+                }
+            }
+        }
+        assert!(found.len() > 5, "{found:?}");
+        for id in &found {
+            assert!(valid_session_id(id), "{id:?}");
+        }
+    }
+
+    /// A resumed Claude Code session is one argument with its flag, so the
+    /// ID can never be read as an option of its own (#588).
+    #[test]
+    fn a_resumed_claude_session_is_one_argument_with_its_flag() {
+        let args = claude_job(AskRequest {
+            git_reads: None,
+            protect: Vec::new(),
+            write_root: None,
+            tmp_dir: None,
+            backend: BackendKind::Claude,
+            program: PathBuf::from("cli"),
+            workspace: PathBuf::from("/w"),
+            prompt: "p".into(),
+            model: None,
+            effort: None,
+            profile: None,
+            codex_home: None,
+            cli_version: None,
+            structured: None,
+            persist_session: true,
+            resume: Some("abc-1".to_string()),
+            warnings: vec![],
+            extra_args: vec![],
+            inherit_sandbox: false,
+            write: Write::None,
+        })
+        .spec
+        .args;
+        assert!(args.contains(&"--resume=abc-1".to_string()), "{args:?}");
+        assert!(
+            !args
+                .iter()
+                .any(|a| a == "--resume" || a == "--session-id" || a == "abc-1"),
+            "{args:?}"
         );
     }
 
