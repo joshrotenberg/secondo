@@ -624,10 +624,13 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                     match collected {
                         Collected::Stored(envelope)
                             if sup.store_envelope(&owner.info.id, &envelope).is_ok() => {}
-                        Collected::Stored(envelope) | Collected::Failed(envelope) => {
-                            // An unchanged result keeps its `finished_at`.
-                            if owner.envelope.as_ref() != Some(&envelope) {
-                                let _ = sup.store_envelope(&owner.info.id, &envelope);
+                        Collected::Nothing => {}
+                        kept => {
+                            // `Kept` stores nothing: the result is as its
+                            // own server left it (#583).
+                            if let Collected::Stored(envelope) | Collected::Failed(envelope) = &kept
+                            {
+                                let _ = sup.store_envelope(&owner.info.id, envelope);
                             }
                             let _ = std::fs::write(
                                 wt.with_file_name(format!("{}.claim", c.chain_root)),
@@ -645,7 +648,6 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                                 ),
                             ));
                         }
-                        Collected::Nothing => {}
                     }
                 }
                 git::remove_worktree(&workspace, &wt);
@@ -998,7 +1000,7 @@ pub(crate) fn collect_orphan(
         .iter()
         .any(|w| w.starts_with(COLLECT_FAILED))
     {
-        return Collected::Failed(envelope);
+        return Collected::Kept;
     }
     let id = &record.info.id;
     let failed = |mut envelope: Envelope, why: String| {

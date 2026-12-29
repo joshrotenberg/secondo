@@ -258,6 +258,10 @@ pub enum Collected {
     /// Collecting failed: store this envelope (which says so) and keep the
     /// worktree, to try again at the next cleanup.
     Failed(Envelope),
+    /// Keep the worktree and leave the job's stored result as it is:
+    /// its own server could not collect it and said so. Storing would
+    /// move `finished_at`, which orders the results hooks announce (#583).
+    Kept,
 }
 
 /// What [`Supervisor::cleanup`] did.
@@ -501,12 +505,7 @@ impl Supervisor {
                             continue;
                         }
                         let keep = |envelope: &Envelope| {
-                            // An unchanged result is not stored again:
-                            // storing moves `finished_at`, which orders
-                            // the results hooks announce (#583).
-                            if record.envelope.as_ref() != Some(envelope) {
-                                let _ = self.db.replace_envelope(&id, envelope, now_ms());
-                            }
+                            let _ = self.db.replace_envelope(&id, envelope, now_ms());
                             // The claim names the job again, for next time.
                             let _ = std::fs::write(&claim, &id);
                         };
@@ -520,6 +519,12 @@ impl Supervisor {
                             }
                             Some(Collected::Failed(envelope)) => {
                                 keep(&envelope);
+                                report.worktrees_kept += 1;
+                                continue;
+                            }
+                            Some(Collected::Kept) => {
+                                // The claim names the job again, as above.
+                                let _ = std::fs::write(&claim, &id);
                                 report.worktrees_kept += 1;
                                 continue;
                             }
