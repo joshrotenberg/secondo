@@ -397,6 +397,316 @@ async fn hard_timeout_stops_the_job() {
     server.close().await;
 }
 
+/// A backend that exits while a process it started still holds its stdout
+/// ends the job then, with the result it wrote, and the holder is killed
+/// with it. Before, the job ran to the idle timeout and was `job_timeout`
+/// (#590).
+#[tokio::test]
+async fn a_job_ends_when_its_backend_exits_with_stdout_still_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(
+        dir.path(),
+        &format!("#hold\n{}", claude_script()),
+        &format!("#hold\n{}", codex_script()),
+        &[("SECONDO_IDLE_TIMEOUT_SECONDS", "10")],
+    )
+    .await;
+    for backend in ["claude", "codex"] {
+        let (envelope, is_error, _) = server
+            .call(
+                "secondo_ask",
+                json!({"question": "q", "backend": backend, "wait_seconds": 60}),
+            )
+            .await;
+        assert!(!is_error, "{backend}: {envelope}");
+        assert_eq!(
+            envelope["job"]["state"], "completed",
+            "{backend}: {envelope}"
+        );
+        assert_eq!(envelope["ok"], true, "{backend}: {envelope}");
+        // Every line was read, the last ones after the exit was seen.
+        assert!(envelope["result"].is_object(), "{backend}: {envelope}");
+        assert!(envelope["usage"].is_object(), "{backend}: {envelope}");
+        assert!(envelope["warnings"].is_null(), "{backend}: {envelope}");
+        let holder: u32 = server
+            .wait_for_file(&format!("secondo-fake-{backend}.child"))
+            .await
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            gone(holder).await,
+            "{backend}: holder {holder} outlived the job"
+        );
+    }
+    server.close().await;
+}
+
+/// The exit code and stderr of a backend that failed are reported when a
+/// process it started still holds its output open (#590).
+#[tokio::test]
+async fn a_failed_backend_reports_its_exit_code_with_stdout_still_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = "#hold\n#stderr boom\n#exit 3\n";
+    let mut server = Server::start(
+        dir.path(),
+        script,
+        script,
+        &[("SECONDO_IDLE_TIMEOUT_SECONDS", "10")],
+    )
+    .await;
+    for backend in ["claude", "codex"] {
+        let (envelope, is_error, _) = server
+            .call(
+                "secondo_ask",
+                json!({"question": "q", "backend": backend, "wait_seconds": 60}),
+            )
+            .await;
+        assert!(is_error, "{backend}: {envelope}");
+        assert_eq!(envelope["job"]["state"], "failed", "{backend}: {envelope}");
+        assert_eq!(
+            envelope["error"]["code"], "backend_failed",
+            "{backend}: {envelope}"
+        );
+        let message = envelope["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("exited with code 3"),
+            "{backend}: {envelope}"
+        );
+        assert!(message.contains("boom"), "{backend}: {envelope}");
+        let holder: u32 = server
+            .wait_for_file(&format!("secondo-fake-{backend}.child"))
+            .await
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            gone(holder).await,
+            "{backend}: holder {holder} outlived the job"
+        );
+    }
+    server.close().await;
+}
+
+/// A holder in a process group of its own is not killed with the backend's
+/// group, so stdout never closes: reading stops a short time after the
+/// exit, and the last line, which has no newline, is still used (#590).
+#[cfg(unix)]
+#[tokio::test]
+async fn output_is_read_for_a_bounded_time_after_the_backend_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("held.jsonl"), CLAUDE_FIXTURE.trim_end()).unwrap();
+    let script = "#version 2.1.353 (Claude Code)\n#hold-detached\n#stdout-file held.jsonl\n";
+    let mut server = Server::start(
+        dir.path(),
+        script,
+        &codex_script(),
+        &[("SECONDO_IDLE_TIMEOUT_SECONDS", "15")],
+    )
+    .await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "wait_seconds": 60}),
+        )
+        .await;
+    let holder: u32 = server
+        .wait_for_file("secondo-fake-claude.child")
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+    // Not secondo's to find: it left the backend's group, and its parent
+    // is gone.
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &holder.to_string()])
+        .status();
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["state"], "completed", "{envelope}");
+    // The `result` event is the line with no newline.
+    assert!(envelope["result"].is_object(), "{envelope}");
+    assert!(envelope["usage"].is_object(), "{envelope}");
+    let warnings = envelope["warnings"].to_string();
+    assert!(warnings.contains("held its output open"), "{envelope}");
+    // The holder has stderr too: both streams share the one bound, so the
+    // job ends about 2 s after the backend, not 4. The holder was started
+    // just before the backend wrote its output and exited.
+    let since_hold = std::fs::metadata(dir.path().join("secondo-fake-claude.child"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .elapsed()
+        .unwrap();
+    assert!(since_hold < Duration::from_millis(3_700), "{since_hold:?}");
+    server.close().await;
+}
+
+/// A process the backend left behind that keeps writing to stdout and
+/// stderr does not keep the job: a read that is always ready is still
+/// stopped at the bound, and the backend's own result is kept (#590).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_process_that_keeps_writing_does_not_keep_the_job() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("held.jsonl"), CLAUDE_FIXTURE).unwrap();
+    // The writer starts a second after the backend has written and exited.
+    let script = "#version 2.1.353 (Claude Code)\n#chatter-detached\n#stdout-file held.jsonl\n";
+    let mut server = Server::start(dir.path(), script, &codex_script(), &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "wait_seconds": 20}),
+        )
+        .await;
+    let child = dir.path().join("secondo-fake-claude.child");
+    let since_start = std::fs::metadata(&child)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .elapsed()
+        .unwrap();
+    let writer = std::fs::read_to_string(&child).unwrap();
+    let _ = std::process::Command::new("kill")
+        .args(["-9", writer.trim()])
+        .status();
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["state"], "completed", "{envelope}");
+    assert!(envelope["result"].is_object(), "{envelope}");
+    assert!(
+        envelope["warnings"]
+            .to_string()
+            .contains("held its output open"),
+        "{envelope}"
+    );
+    assert!(
+        since_start < Duration::from_millis(3_700),
+        "{since_start:?}"
+    );
+    // What was read after the exit is bounded: the log holds the
+    // backend's output and at most 4 MiB more.
+    let id = envelope["job"]["id"].as_str().unwrap();
+    let log = std::fs::metadata(dir.path().join("state/jobs").join(id).join("log.jsonl"))
+        .unwrap()
+        .len();
+    assert!(
+        log > CLAUDE_FIXTURE.len() as u64,
+        "the writer was read: {log}"
+    );
+    assert!(log < 6 * 1024 * 1024, "{log}");
+    server.close().await;
+}
+
+/// A cancel that arrives after the backend has exited, while its output is
+/// still being read, does not undo the exit: the job is the result the
+/// backend wrote (#590).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cancel_after_the_backend_exited_keeps_its_result() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("held.jsonl"), CLAUDE_FIXTURE.trim_end()).unwrap();
+    // The holder is in a group of its own, so the output stays open for
+    // the whole bound and the cancel lands inside it.
+    let script = "#version 2.1.353 (Claude Code)\n#hold-detached\n#stdout-file held.jsonl\n";
+    let mut server = Server::start(dir.path(), script, &codex_script(), &[]).await;
+    let (envelope, _, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "wait_seconds": 0}),
+        )
+        .await;
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    let holder: u32 = server
+        .wait_for_file("secondo-fake-claude.child")
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+    // Long enough for the backend to write its output and exit, and well
+    // inside the 2 s the output is read for.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let (envelope, is_error, _) = server
+        .call("secondo_job_cancel", json!({"job_id": id}))
+        .await;
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &holder.to_string()])
+        .status();
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["state"], "completed", "{envelope}");
+    // The last line, with no newline, was still read after the cancel.
+    assert!(envelope["result"].is_object(), "{envelope}");
+    assert!(envelope["usage"].is_object(), "{envelope}");
+    assert!(envelope["error"].is_null(), "{envelope}");
+    server.close().await;
+}
+
+/// A backend that wrote its final result and then did not exit is stopped
+/// by the idle timeout or the job timeout, and the job is that result,
+/// not `job_timeout` (#590).
+#[tokio::test]
+async fn a_timeout_after_the_final_result_keeps_the_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(
+        dir.path(),
+        &format!("{}#hang\n", claude_script()),
+        &format!("{}#hang\n", codex_script()),
+        &[("SECONDO_IDLE_TIMEOUT_SECONDS", "5")],
+    )
+    .await;
+    for (backend, timeout, says) in [
+        ("claude", 600, "seconds without output"),
+        ("codex", 3, "3 second timeout"),
+    ] {
+        let (envelope, is_error, _) = server
+            .call(
+                "secondo_ask",
+                json!({
+                    "question": "q",
+                    "backend": backend,
+                    "timeout_seconds": timeout,
+                    "wait_seconds": 60,
+                }),
+            )
+            .await;
+        assert!(!is_error, "{backend}: {envelope}");
+        assert_eq!(
+            envelope["job"]["state"], "completed",
+            "{backend}: {envelope}"
+        );
+        assert_eq!(envelope["ok"], true, "{backend}: {envelope}");
+        assert!(envelope["result"].is_object(), "{backend}: {envelope}");
+        assert!(envelope["error"].is_null(), "{backend}: {envelope}");
+        let warnings = envelope["warnings"].to_string();
+        assert!(warnings.contains("did not exit"), "{backend}: {envelope}");
+        assert!(warnings.contains(says), "{backend}: {envelope}");
+    }
+    server.close().await;
+}
+
+/// A backend ended by a signal has no exit code; the result says which
+/// signal.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_backend_ended_by_a_signal_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), "#signal 9\n", &codex_script(), &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "wait_seconds": 60}),
+        )
+        .await;
+    assert!(is_error, "{envelope}");
+    assert_eq!(envelope["job"]["state"], "failed", "{envelope}");
+    assert_eq!(envelope["error"]["code"], "backend_failed", "{envelope}");
+    assert!(
+        envelope["warnings"]
+            .to_string()
+            .contains("ended by signal 9"),
+        "{envelope}"
+    );
+    server.close().await;
+}
+
 #[tokio::test]
 async fn idle_watchdog_stops_a_silent_job() {
     let dir = tempfile::tempdir().unwrap();
