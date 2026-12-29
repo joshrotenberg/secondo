@@ -33,11 +33,17 @@ pub fn run(host: Host) {
         std::process::exit(0);
     });
     if let Some(text) = handle(host) {
-        let mut out = std::io::stdout().lock();
-        let _ = out.write_all(text.as_bytes());
-        let _ = out.write_all(b"\n");
-        let _ = out.flush();
+        emit(&text);
     }
+}
+
+/// Write the hook's output and flush it, so nothing run afterwards can
+/// lose it.
+fn emit(text: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
 }
 
 fn env_flag(name: &str) -> Option<String> {
@@ -170,18 +176,26 @@ fn handle(host: Host) -> Option<String> {
             // with, so changes made before it never ask for a review. Only
             // on a fresh start: a resume or compaction keeps the baseline,
             // and after /clear the last session's ungated changes still
-            // count. After the running-jobs report and before the
-            // announcements, so a slow git costs neither.
-            if stop_mode != StopReview::Off
+            // count.
+            let baseline = (stop_mode != StopReview::Off
                 && host == Host::Claude
-                && matches!(event.source.as_deref(), None | Some("startup"))
-                && let Some(id) = &event.session_id
-            {
-                let tree = tree_fingerprint(&cwd, config.auto_min_lines() > 0).unwrap_or_default();
-                let _ = db.record_stop_baseline(host.as_str(), id, &tree);
-            }
+                && matches!(event.source.as_deref(), None | Some("startup")))
+            .then_some(event.session_id.as_deref())
+            .flatten();
             if inbox_on && let Some(pid) = host_process {
                 announce(&db, pid, now, &mut lines, &mut user);
+            }
+            // The baseline is taken last, after the output is written: its
+            // git commands and file reads can outlast the hook's time
+            // limit, and must not cost the announcements or the plugin
+            // notice with it.
+            if let Some(id) = baseline {
+                if let Some(text) = finish(host, &event, lines, user) {
+                    emit(&text);
+                }
+                let tree = tree_fingerprint(&cwd, config.auto_min_lines() > 0).unwrap_or_default();
+                let _ = db.record_stop_baseline(host.as_str(), id, &tree);
+                return None;
             }
         }
         Kind::SessionEnd => {
@@ -356,6 +370,32 @@ fn handle(host: Host) -> Option<String> {
                 None
             };
             let tree = fingerprint_status(&top, &status, changes.as_ref())?;
+            // The stored fingerprint may be in the other format: the
+            // threshold was zero when it was taken and is positive now, or
+            // the reverse. The formats differ only for a tree with a
+            // skipped binary, which the tag marks. An unchanged tree gives
+            // the stored value again in the stored format, and asks for
+            // nothing.
+            let other_format = match db.stop_tree(host.as_str(), session_id).ok().flatten() {
+                Some(stored) if stored != tree => {
+                    let stored_skips = stored.starts_with(SKIPPED_BINARY_TAG);
+                    let other = if min_lines > 0 && !stored_skips {
+                        tree.starts_with(SKIPPED_BINARY_TAG)
+                            .then(|| fingerprint_status(&top, &status, None))
+                            .flatten()
+                    } else if min_lines == 0 && stored_skips {
+                        stop_changes(&top)
+                            .and_then(|skipped| fingerprint_status(&top, &status, Some(&skipped)))
+                    } else {
+                        None
+                    };
+                    other.is_some_and(|other| other == stored)
+                }
+                _ => false,
+            };
+            if other_format {
+                return None;
+            }
             let changed = changes
                 .or_else(|| stop_changes(&top))
                 .map_or(0, |c| c.lines);
@@ -627,6 +667,11 @@ fn numstat_lines(numstat: &str) -> u64 {
         .sum()
 }
 
+/// The start of a fingerprint that left out the contents of a skipped
+/// binary. Without one, the fingerprint is the same whether or not binary
+/// contents are skipped.
+const SKIPPED_BINARY_TAG: &str = "b:";
+
 #[derive(Default)]
 struct StopChanges {
     lines: u64,
@@ -635,6 +680,7 @@ struct StopChanges {
 }
 
 /// Parse the raw file descriptors followed by the NUL-delimited line counts.
+/// `binaries` holds the regular files that may be binary now.
 fn tracked_stop_changes(diff: &[u8]) -> Option<StopChanges> {
     let mut records = diff.split(|&byte| byte == 0).peekable();
     let mut modes = HashMap::new();
@@ -644,10 +690,14 @@ fn tracked_stop_changes(diff: &[u8]) -> Option<StopChanges> {
         let old_mode = fields.next()?;
         let mode = fields.next()?;
         let kind = fields.nth(2)?;
-        if matches!(kind.first(), Some(b'R' | b'C')) {
-            records.next()?;
-        } else if matches!(kind, b"A" | b"M")
-            && matches!(old_mode, b"000000" | b"100644" | b"100755")
+        // A rename or copy lists its source, then its destination: the
+        // destination is the file in the tree now.
+        let path = match kind.first() {
+            Some(b'R' | b'C') => records.next()?,
+            Some(b'A' | b'M') if kind.len() == 1 => path,
+            _ => continue,
+        };
+        if matches!(old_mode, b"000000" | b"100644" | b"100755")
             && matches!(mode, b"100644" | b"100755")
         {
             modes.insert(path, mode == b"100755");
@@ -658,12 +708,18 @@ fn tracked_stop_changes(diff: &[u8]) -> Option<StopChanges> {
     while let Some(entry) = records.next().filter(|entry| !entry.is_empty()) {
         let mut fields = entry.splitn(3, |&byte| byte == b'\t');
         let (added, deleted, name) = (fields.next()?, fields.next()?, fields.next()?);
-        if name.is_empty() {
-            // A rename or copy has two path fields after its counts.
+        let name = if name.is_empty() {
+            // A rename or copy has two path fields after its counts: its
+            // source, then its destination.
             records.next()?;
-            records.next()?;
-        } else if added == b"-"
-            && deleted == b"-"
+            records.next()?
+        } else {
+            name
+        };
+        // `-` means either side is binary, and an exact rename or a mode
+        // change alone has no counts at all, so neither says what the file
+        // is now: `stop_changes` checks each of these.
+        if matches!((added, deleted), (b"-", b"-") | (b"0", b"0"))
             && let Some(&mode) = modes.get(name)
         {
             changes.binaries.insert(name.to_vec(), mode);
@@ -696,6 +752,46 @@ fn stop_changes(top: &Path) -> Option<StopChanges> {
     let diff = git(&["diff", "--numstat", "--raw", "-z", "HEAD"])
         .or_else(|| git(&["diff", "--numstat", "--raw", "-z", "--cached"]))?;
     let mut changes = tracked_stop_changes(&diff)?;
+    let mut driver_modes = HashMap::new();
+    let mut binary_setting = |attr: &[u8]| match attr {
+        b"set" => Some(false),
+        b"unset" => Some(true),
+        driver => {
+            let driver = std::str::from_utf8(driver).ok()?;
+            *driver_modes.entry(driver.to_owned()).or_insert_with(|| {
+                git(&["config", "--bool", &format!("diff.{driver}.binary")])
+                    .map(|value| value.trim_ascii() == b"true")
+            })
+        }
+    };
+    // A tracked file counts as binary only if the file in the tree is one
+    // now, by Git's own rules: a binary in HEAD rewritten as text shows no
+    // line counts, but edits to it are text edits.
+    if !changes.binaries.is_empty() {
+        let mut paths = Vec::new();
+        for name in changes.binaries.keys() {
+            paths.extend_from_slice(name);
+            paths.push(0);
+        }
+        let attributes = secondo_core::git::diff_attributes(top, &paths, Duration::from_secs(5))
+            .unwrap_or_default();
+        changes.binaries.retain(|name, _| {
+            let setting = attributes
+                .get(name)
+                .map(Vec::as_slice)
+                .and_then(&mut binary_setting);
+            setting.unwrap_or_else(|| {
+                let mut sample = Vec::new();
+                std::fs::File::open(top.join(String::from_utf8_lossy(name).as_ref()))
+                    .and_then(|file| {
+                        file.take(GIT_BINARY_SAMPLE_BYTES as u64)
+                            .read_to_end(&mut sample)
+                    })
+                    .is_ok()
+                    && sample.contains(&0)
+            })
+        });
+    }
     if let Some(untracked) = git(&[
         "ls-files",
         "--others",
@@ -708,18 +804,6 @@ fn stop_changes(top: &Path) -> Option<StopChanges> {
         let attributes =
             secondo_core::git::diff_attributes(top, &untracked, Duration::from_secs(5))
                 .unwrap_or_default();
-        let mut driver_modes = HashMap::new();
-        let mut binary_setting = |attr: &[u8]| match attr {
-            b"set" => Some(false),
-            b"unset" => Some(true),
-            driver => {
-                let driver = std::str::from_utf8(driver).ok()?;
-                *driver_modes.entry(driver.to_owned()).or_insert_with(|| {
-                    git(&["config", "--bool", &format!("diff.{driver}.binary")])
-                        .map(|value| value.trim_ascii() == b"true")
-                })
-            }
-        };
         for name in untracked.split(|b| *b == 0).filter(|p| !p.is_empty()) {
             let path = top.join(String::from_utf8_lossy(name).as_ref());
             let Ok(metadata) = std::fs::metadata(&path) else {
@@ -835,6 +919,7 @@ fn fingerprint_status(top: &Path, status: &[u8], changes: Option<&StopChanges>) 
     // Split without filtering first: a rename's old path follows it as its
     // own field and may be as short as one byte.
     let mut buffer = [0; FINGERPRINT_BUFFER_BYTES];
+    let mut skipped_binary = false;
     let mut entries = status.split(|b| *b == 0).filter(|e| !e.is_empty());
     while let Some(entry) = entries.next() {
         if entry.len() > 1 && (entry[0] == b'R' || entry[0] == b'C') {
@@ -851,6 +936,7 @@ fn fingerprint_status(top: &Path, status: &[u8], changes: Option<&StopChanges>) 
             // Status retains the path and staging state; keep the binary
             // classification and mode without fingerprinting the contents.
             (b"binary", executable).hash(&mut hasher);
+            skipped_binary = true;
             continue;
         }
         let contents = std::fs::File::open(&path).and_then(|file| {
@@ -861,7 +947,12 @@ fn fingerprint_status(top: &Path, status: &[u8], changes: Option<&StopChanges>) 
             0u8.hash(&mut hasher);
         }
     }
-    Some(format!("{:016x}", hasher.finish()))
+    let tag = if skipped_binary {
+        SKIPPED_BINARY_TAG
+    } else {
+        ""
+    };
+    Some(format!("{tag}{:016x}", hasher.finish()))
 }
 
 fn hash_file_contents(
@@ -927,14 +1018,29 @@ mod tests {
         let diff = concat!(
             ":100644 100755 1234567 2345678 M\0art\tasset.bin\0",
             ":100644 100644 3456789 4567890 R099\0old.txt\0new.txt\0",
+            ":100644 100755 5678901 6789012 R080\0old.bin\0new.bin\0",
+            ":100644 100644 7890123 7890123 R100\0same-old.bin\0same-new.bin\0",
+            ":100644 100644 8901234 9012345 C075\0old.bin\0copy.bin\0",
+            ":100644 000000 0123456 0000000 D\0gone.bin\0",
             "-\t-\tart\tasset.bin\0",
             "2\t3\t\0old.txt\0new.txt\0",
+            "-\t-\t\0old.bin\0new.bin\0",
+            "0\t0\t\0same-old.bin\0same-new.bin\0",
+            "-\t-\t\0old.bin\0copy.bin\0",
+            "-\t-\tgone.bin\0",
         );
         let changes = tracked_stop_changes(diff.as_bytes()).unwrap();
         assert_eq!(changes.lines, 5);
+        // Rename and copy destinations count, with the destination's mode
+        // (#503); a source and a deleted file do not.
         assert_eq!(
             changes.binaries,
-            HashMap::from([(b"art\tasset.bin".to_vec(), true)])
+            HashMap::from([
+                (b"art\tasset.bin".to_vec(), true),
+                (b"new.bin".to_vec(), true),
+                (b"same-new.bin".to_vec(), false),
+                (b"copy.bin".to_vec(), false),
+            ])
         );
     }
 

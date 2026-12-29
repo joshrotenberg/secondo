@@ -667,6 +667,20 @@ impl Db {
         })
     }
 
+    /// The working tree recorded for a host session's stop gate: its
+    /// baseline, or the tree last gated.
+    pub fn stop_tree(&self, host: &str, session_id: &str) -> DbResult<Option<String>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT tree FROM stop_gates WHERE host = ?1 AND session_id = ?2",
+                params![host, session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(err)
+        })
+    }
+
     /// Leave a review suggestion for the session's next prompt (note mode).
     pub fn set_stop_note(&self, host: &str, session_id: &str) -> DbResult<()> {
         self.with(|c| {
