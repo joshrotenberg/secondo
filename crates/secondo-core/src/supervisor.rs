@@ -27,8 +27,9 @@ const STDERR_TAIL_BYTES: usize = 4096;
 const KILL_GRACE: Duration = Duration::from_secs(5);
 /// How long to wait for the process to exit after it closes stdout.
 const EXIT_GRACE: Duration = Duration::from_secs(10);
-/// How long stdout is read after the backend has exited. What the backend
-/// wrote is already in the pipe and is read at once; the wait is for a
+/// How long stdout is read after the backend has exited and what it had
+/// written by then has been read. Handling that output does not count,
+/// however long writing the log and parsing take; the wait is for a
 /// process it left holding the pipe open, which is killed with the
 /// backend's group but may be in a group of its own (#590).
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
@@ -1421,6 +1422,9 @@ impl Supervisor {
         let mut drain_until: Option<tokio::time::Instant> = None;
         let mut drain_cut = false;
         let mut drained = 0usize;
+        // Set once a read after the exit found nothing there to read:
+        // all the backend had written by then has been read.
+        let mut caught_up = false;
         let mut wait_failed = false;
         if let Some(stdout) = tree.child.stdout.take() {
             let mut stdout = BufReader::new(stdout);
@@ -1438,17 +1442,38 @@ impl Supervisor {
                     // A cancel does not either: the exit already seen is
                     // the job's outcome, and what the backend wrote is
                     // read, for at most `DRAIN_GRACE`.
-                    // The time and the size are checked on every turn, not
-                    // left to the timer: a read that is ready is taken
-                    // before the timer is looked at, so a process that
-                    // keeps writing would be read from for good. One
+                    // What is there to read when the backend exits is
+                    // read however long writing the log and parsing take,
+                    // and never dropped for the time: the time bound
+                    // starts once a read finds nothing there, and is on
+                    // what comes after, from a process that held the pipe.
+                    // The size, and then the time, are checked on every
+                    // turn, not left to the timer: a read that is ready is
+                    // taken before the timer is looked at, so a process
+                    // that keeps writing would be read from for good. One
                     // buffer at a time, so a line with no end is bounded
                     // too.
-                    if tokio::time::Instant::now() >= until || drained >= DRAIN_MAX_BYTES {
+                    let now = tokio::time::Instant::now();
+                    if drained >= DRAIN_MAX_BYTES {
+                        drain_cut = true;
+                        last = true;
+                    } else if !caught_up
+                        && tokio::time::timeout(Duration::ZERO, stdout.fill_buf())
+                            .await
+                            .is_err()
+                    {
+                        caught_up = true;
+                        drain_until = Some(until.max(now + DRAIN_GRACE));
+                        no_read = true;
+                    } else if caught_up && now >= until {
                         drain_cut = true;
                         last = true;
                     } else {
-                        match tokio::time::timeout_at(until, stdout.fill_buf()).await {
+                        // Before that, the read is of what the check above
+                        // found, and does not wait.
+                        let until = if caught_up { until } else { now + DRAIN_GRACE };
+                        let read = tokio::time::timeout_at(until, stdout.fill_buf()).await;
+                        match read {
                             Err(_) => {
                                 drain_cut = true;
                                 last = true;
@@ -2404,6 +2429,94 @@ mod state_dir_tests {
         if std::env::var_os("SECONDO_TEST_PARSER_BACKEND_SLEEP").is_some() {
             std::thread::sleep(Duration::from_secs(30));
         }
+    }
+
+    // The backend of the test below: lines, then an exit at once.
+    #[test]
+    fn slow_parser_backend() {
+        for n in 0..SLOW_LINES {
+            println!("slow line {n}");
+        }
+    }
+
+    const SLOW_LINES: usize = 12;
+
+    /// Output that is there to read when the backend exits is all read,
+    /// even when parsing it takes longer than `DRAIN_GRACE`: the time
+    /// bound is on waiting for output, not on handling it (#590).
+    #[tokio::test]
+    async fn output_there_at_the_exit_is_read_however_slow_the_parser() {
+        struct SlowParser(usize);
+
+        impl OutputParser for SlowParser {
+            fn line(&mut self, line: &str) -> Option<String> {
+                if line.starts_with("slow line ") {
+                    self.0 += 1;
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                None
+            }
+
+            fn session(&self) -> Option<SessionInfo> {
+                None
+            }
+
+            fn finish(self: Box<Self>, _: &Exit) -> Parsed {
+                Parsed {
+                    result: Some(serde_json::json!({ "lines": self.0 })),
+                    ..Parsed::default()
+                }
+            }
+        }
+
+        // The parser alone takes longer than the time bound.
+        assert!(Duration::from_millis(300) * SLOW_LINES as u32 > DRAIN_GRACE);
+        let dir = tempfile::tempdir().unwrap();
+        let sup = Supervisor::open(SupervisorConfig::new(dir.path().join("state"))).unwrap();
+        let job = sup
+            .start(JobRequest {
+                id: None,
+                kind: "ask".to_string(),
+                backend: "fixture".to_string(),
+                workspace: dir.path().to_path_buf(),
+                resolved: Resolved::default(),
+                spec: ProcessSpec {
+                    program: std::env::current_exe().unwrap(),
+                    args: [
+                        "--exact",
+                        "supervisor::state_dir_tests::slow_parser_backend",
+                        "--nocapture",
+                    ]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                    env: Vec::new(),
+                    cwd: dir.path().to_path_buf(),
+                    stdin: None,
+                },
+                timeout: Duration::from_secs(60),
+                parser: Box::new(SlowParser(0)),
+                on_finish: None,
+                host_session: None,
+                after_run: None,
+            })
+            .unwrap();
+        let envelope = sup
+            .wait(&job.id, Duration::from_secs(30), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            envelope.result,
+            Some(serde_json::json!({ "lines": SLOW_LINES })),
+            "{envelope:?}"
+        );
+        assert!(
+            !envelope
+                .warnings
+                .iter()
+                .any(|w| w.contains("held its output open")),
+            "{envelope:?}"
+        );
     }
 
     #[tokio::test]
