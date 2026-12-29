@@ -20,7 +20,9 @@
 //!   `#stdout-file <name>` (copy a sibling fixture file to stdout as bytes),
 //!   `#hold` (like `#child`, but the grandchild inherits stdout and stderr
 //!   and so holds them open after this process exits), `#hold-detached`
-//!   (the same, in a process group of its own on Unix), and `#signal <n>`
+//!   (the same, in a process group of its own on Unix), `#chatter-detached`
+//!   (like `#hold-detached`, but after a second the grandchild writes to
+//!   stdout and stderr without pause), and `#signal <n>`
 //!   (on Unix, send this process signal `n`).
 
 use std::io::{Read, Write};
@@ -46,6 +48,22 @@ pub fn run(script: &Path) -> ExitCode {
     let text = std::fs::read_to_string(script).unwrap_or_default();
     let mut out = std::io::stdout().lock();
 
+    if args.first().map(String::as_str) == Some("--fake-chatter") {
+        // Quiet while the backend that started this writes and exits,
+        // then lines on stdout and stderr with no pause, until both are
+        // closed or five minutes pass.
+        std::thread::sleep(Duration::from_secs(1));
+        let started = std::time::Instant::now();
+        let mut err = std::io::stderr().lock();
+        while started.elapsed() < Duration::from_secs(300) {
+            let wrote = writeln!(out, "chatter from a process the backend left behind");
+            let wrote_err = writeln!(err, "chatter");
+            if wrote.is_err() && wrote_err.is_err() {
+                break;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
     if args.first().map(String::as_str) == Some("--fake-sleep") {
         std::thread::sleep(Duration::from_secs(600));
         return ExitCode::SUCCESS;
@@ -114,17 +132,21 @@ pub fn run(script: &Path) -> ExitCode {
         } else if line == "#hang" {
             let _ = out.flush();
             std::thread::sleep(Duration::from_secs(600));
-        } else if line == "#hold" || line == "#hold-detached" {
+        } else if line == "#hold" || line == "#hold-detached" || line == "#chatter-detached" {
             let _ = out.flush();
             if let Ok(exe) = std::env::current_exe() {
                 let mut command = std::process::Command::new(exe);
                 command
-                    .arg("--fake-sleep")
+                    .arg(if line == "#chatter-detached" {
+                        "--fake-chatter"
+                    } else {
+                        "--fake-sleep"
+                    })
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::inherit())
                     .stderr(std::process::Stdio::inherit());
                 #[cfg(unix)]
-                if line == "#hold-detached" {
+                if line != "#hold" {
                     std::os::unix::process::CommandExt::process_group(&mut command, 0);
                 }
                 if let Ok(child) = command.spawn() {

@@ -32,6 +32,10 @@ const EXIT_GRACE: Duration = Duration::from_secs(10);
 /// process it left holding the pipe open, which is killed with the
 /// backend's group but may be in a group of its own (#590).
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
+/// The most stdout read after the backend has exited. What the backend
+/// itself left unread fits in the pipe, which holds far less; the rest
+/// would come from a process that kept writing to it.
+const DRAIN_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Turns a backend's output into a result. One per job.
 pub trait OutputParser: Send + 'static {
@@ -1416,6 +1420,7 @@ impl Supervisor {
         // read until then, and no longer.
         let mut drain_until: Option<tokio::time::Instant> = None;
         let mut drain_cut = false;
+        let mut drained = 0usize;
         let mut wait_failed = false;
         if let Some(stdout) = tree.child.stdout.take() {
             let mut stdout = BufReader::new(stdout);
@@ -1433,14 +1438,36 @@ impl Supervisor {
                     // A cancel does not either: the exit already seen is
                     // the job's outcome, and what the backend wrote is
                     // read, for at most `DRAIN_GRACE`.
-                    match tokio::time::timeout_at(until, stdout.read_until(b'\n', &mut line)).await
-                    {
-                        Err(_) => {
-                            drain_cut = true;
-                            last = true;
+                    // The time and the size are checked on every turn, not
+                    // left to the timer: a read that is ready is taken
+                    // before the timer is looked at, so a process that
+                    // keeps writing would be read from for good. One
+                    // buffer at a time, so a line with no end is bounded
+                    // too.
+                    if tokio::time::Instant::now() >= until || drained >= DRAIN_MAX_BYTES {
+                        drain_cut = true;
+                        last = true;
+                    } else {
+                        match tokio::time::timeout_at(until, stdout.fill_buf()).await {
+                            Err(_) => {
+                                drain_cut = true;
+                                last = true;
+                            }
+                            Ok(Err(_)) => last = true,
+                            Ok(Ok([])) => last = true,
+                            Ok(Ok(buffer)) => {
+                                let room = DRAIN_MAX_BYTES - drained;
+                                let (take, whole) = match buffer.iter().position(|b| *b == b'\n') {
+                                    Some(at) if at < room => (at + 1, true),
+                                    _ => (buffer.len().min(room), false),
+                                };
+                                line.extend_from_slice(&buffer[..take]);
+                                stdout.consume(take);
+                                drained += take;
+                                // The rest of the line comes next turn.
+                                no_read = !whole;
+                            }
                         }
-                        Ok(Ok(0) | Err(_)) => last = true,
-                        Ok(Ok(_)) => {}
                     }
                 } else {
                     tokio::select! {
@@ -1692,10 +1719,11 @@ impl Supervisor {
         }
         if drain_cut {
             parsed.warnings.push(format!(
-                "a process the backend started still held its output open {} seconds after the \
-                 backend exited; output after that was not read, and that process may still be \
-                 running",
-                DRAIN_GRACE.as_secs()
+                "a process the backend started still held its output open after the backend \
+                 exited; reading stopped after {} seconds or {} MiB, and that process may still \
+                 be running",
+                DRAIN_GRACE.as_secs(),
+                DRAIN_MAX_BYTES / (1024 * 1024)
             ));
         }
         match stopped_after_result {

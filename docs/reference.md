@@ -173,8 +173,9 @@ take a failed job's worktree while its backend is still running.
 A job ends when its backend process exits, not when its output closes. A
 process the backend started that still holds the output open is killed with
 the backend's process group (the Job Object on Windows). Output is read for
-up to 2 s after the exit; a process in a group of its own on Unix can keep
-the output open past that, and the result then carries a warning. The job
+up to 2 s and 4 MiB after the exit; a process in a group of its own on Unix
+can keep the output open past that, or keep writing to it, and the result
+then carries a warning. The job
 reports the backend's exit code, and a warning names the signal when one
 ended it. Once the backend has exited, a cancel or a timeout does not change
 the outcome. A backend stopped by the job timeout or the inactivity watchdog

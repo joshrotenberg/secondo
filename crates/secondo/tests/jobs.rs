@@ -541,6 +541,61 @@ async fn output_is_read_for_a_bounded_time_after_the_backend_exits() {
     server.close().await;
 }
 
+/// A process the backend left behind that keeps writing to stdout and
+/// stderr does not keep the job: a read that is always ready is still
+/// stopped at the bound, and the backend's own result is kept (#590).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_process_that_keeps_writing_does_not_keep_the_job() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("held.jsonl"), CLAUDE_FIXTURE).unwrap();
+    // The writer starts a second after the backend has written and exited.
+    let script = "#version 2.1.353 (Claude Code)\n#chatter-detached\n#stdout-file held.jsonl\n";
+    let mut server = Server::start(dir.path(), script, &codex_script(), &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "q", "backend": "claude", "wait_seconds": 20}),
+        )
+        .await;
+    let child = dir.path().join("secondo-fake-claude.child");
+    let since_start = std::fs::metadata(&child)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .elapsed()
+        .unwrap();
+    let writer = std::fs::read_to_string(&child).unwrap();
+    let _ = std::process::Command::new("kill")
+        .args(["-9", writer.trim()])
+        .status();
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["state"], "completed", "{envelope}");
+    assert!(envelope["result"].is_object(), "{envelope}");
+    assert!(
+        envelope["warnings"]
+            .to_string()
+            .contains("held its output open"),
+        "{envelope}"
+    );
+    assert!(
+        since_start < Duration::from_millis(3_700),
+        "{since_start:?}"
+    );
+    // What was read after the exit is bounded: the log holds the
+    // backend's output and at most 4 MiB more.
+    let id = envelope["job"]["id"].as_str().unwrap();
+    let log = std::fs::metadata(dir.path().join("state/jobs").join(id).join("log.jsonl"))
+        .unwrap()
+        .len();
+    assert!(
+        log > CLAUDE_FIXTURE.len() as u64,
+        "the writer was read: {log}"
+    );
+    assert!(log < 6 * 1024 * 1024, "{log}");
+    server.close().await;
+}
+
 /// A cancel that arrives after the backend has exited, while its output is
 /// still being read, does not undo the exit: the job is the result the
 /// backend wrote (#590).
