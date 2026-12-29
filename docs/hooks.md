@@ -45,6 +45,8 @@ config with `[hooks] session = false` or `inbox = false`.
   stop is not blocked: the next prompt in that session gets one line
   suggesting `secondo_review`, under the same rules, even with the inbox
   hook off. The Codex plugin does not register it.
+  It does not ask for a review of a tree that was already reviewed in the
+  session; see "Reviews already done" below.
 
 ## Review triggers
 
@@ -89,6 +91,34 @@ the stop gate's limits:
 - at most one request per `stop_review_interval_seconds`;
 - none while a review for that host is running;
 - one request per commit (or per head and base for a pull request).
+
+### Reviews already done
+
+No hook asks for a review whose result the session already has. When a
+`secondo_review` or `secondo_job_result` call returns a completed review,
+the `PostToolUse` hook records for that session what the review covered,
+read from secondo's own record of the job:
+
+- for `working_tree`, the repository and a fingerprint of the uncommitted
+  changes, taken when the review starts, by the code the stop gate uses;
+- for `commit`, the commit;
+- for `branch`, HEAD and its merge base with the base.
+
+The stop gate then skips a tree with that fingerprint, the commit trigger
+skips that commit, and the pull request trigger skips that head and merge
+base. Nothing else is skipped:
+
+- a review that failed, was cancelled, timed out or returned no findings
+  list covers nothing, and neither does one whose diff was cut at
+  `max_diff_bytes`, or a review of staged changes alone;
+- an edit made while the review ran, or after it, changes the fingerprint;
+- another session, and the same session after `/clear`, is asked as before;
+- a working-tree review does not stand for the commit made from it, and a
+  commit review does not stand for the pull request.
+
+A record is kept for 30 days. The `PostToolUse` hook reads a result only for
+those tools, and only when the stop gate, `trigger = "auto"` or the inbox
+hook is on.
 
 The commit and pull request triggers read Claude Code's `PreToolUse` and
 `PostToolUseFailure` (both for `Bash` only) and `PostToolUse` events. A call

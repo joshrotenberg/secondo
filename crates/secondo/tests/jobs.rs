@@ -3759,6 +3759,319 @@ async fn stop_gate_ignores_changes_made_before_the_session() {
     server.close().await;
 }
 
+/// The `PostToolUse` event of a secondo tool call that returned `envelope`.
+fn review_result_event(session: &str, work: &Path, envelope: &Value) -> Value {
+    json!({"session_id": session, "cwd": work, "hook_event_name": "PostToolUse",
+        "tool_name": "mcp__plugin_secondo_secondo__secondo_review",
+        "tool_response": [{"type": "text", "text": envelope.to_string()}]})
+}
+
+const GATE_ON: &str = "[review]\nauto_min_lines = 0\n[hooks]\nstop_review = true\n\
+                       stop_review_interval_seconds = 0\n";
+
+/// The stop gate does not ask for a review of a tree whose completed
+/// review this session already got. Another session, and any later edit,
+/// are still asked (#592).
+#[tokio::test]
+async fn stop_gate_skips_a_tree_this_session_had_reviewed() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n{CODEX_REVIEW}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    std::fs::write(dir.path().join("config.toml"), GATE_ON).unwrap();
+    let stop = |session: &str| {
+        json!({"session_id": session, "cwd": work, "hook_event_name": "Stop",
+            "stop_hook_active": false})
+    };
+
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_review",
+            json!({"workspace": work, "target": "working_tree", "backend": "codex"}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["state"], "completed", "{envelope}");
+    assert!(
+        envelope["result"]["covers"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("tree:")),
+        "{envelope}"
+    );
+
+    // A hook inside a secondo job does nothing, this included.
+    let nested = review_result_event("s-nested", &work, &envelope);
+    let (out, ok) = hook(dir.path(), "claude", &nested, &[("SECONDO_DEPTH", "1")]);
+    assert!(ok && out.is_empty(), "{out}");
+    let (out, _) = hook(dir.path(), "claude", &stop("s-nested"), &[]);
+    assert!(
+        out.contains("block"),
+        "nothing was recorded at depth 1: {out}"
+    );
+
+    let (_, ok) = hook(
+        dir.path(),
+        "claude",
+        &review_result_event("s-1", &work, &envelope),
+        &[],
+    );
+    assert!(ok);
+    let (out, ok) = hook(dir.path(), "claude", &stop("s-1"), &[]);
+    assert!(ok && out.is_empty(), "this tree was just reviewed: {out}");
+    let (out, _) = hook(dir.path(), "claude", &stop("s-1"), &[]);
+    assert!(out.is_empty(), "and stays reviewed: {out}");
+
+    // The review belongs to the session that got its result.
+    let (out, _) = hook(dir.path(), "claude", &stop("s-2"), &[]);
+    assert!(out.contains("block"), "another session: {out}");
+
+    // The same result from `secondo_job_result` counts too.
+    let mut collected = review_result_event("s-3", &work, &envelope);
+    collected["tool_name"] = json!("mcp__plugin_secondo_secondo__secondo_job_result");
+    hook(dir.path(), "claude", &collected, &[]);
+    let (out, _) = hook(dir.path(), "claude", &stop("s-3"), &[]);
+    assert!(out.is_empty(), "collected later: {out}");
+
+    // An edit after the review is not reviewed.
+    std::fs::write(work.join("notes.txt"), "edited after the review\n").unwrap();
+    let (out, _) = hook(dir.path(), "claude", &stop("s-1"), &[]);
+    assert!(out.contains("block"), "new edits: {out}");
+    // Back to the reviewed content: reviewed again.
+    std::fs::write(work.join("notes.txt"), "The answer is 42.\n").unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        GATE_ON.replace("stop_review = true", "stop_review = \"note\""),
+    )
+    .unwrap();
+    let (out, _) = hook(dir.path(), "claude", &stop("s-1"), &[]);
+    assert!(out.is_empty(), "{out}");
+    let prompt = json!({"session_id": "s-1", "cwd": work,
+        "hook_event_name": "UserPromptSubmit", "prompt": "next"});
+    let (out, _) = hook(dir.path(), "claude", &prompt, &[]);
+    assert!(
+        !out.contains("secondo_review"),
+        "note mode leaves no note for a reviewed tree: {out}"
+    );
+    server.close().await;
+}
+
+/// A review counts for the stop gate only when it completed and covered
+/// the tree as it is now: not one that failed, one of another target, or
+/// one the tree was edited under (#592).
+#[tokio::test]
+async fn stop_gate_still_asks_when_the_review_did_not_cover_the_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    // This reviewer edits the caller's file while it runs.
+    let codex = format!(
+        "#version codex-cli 0.177.4\n#write {}=changed while the review ran\n{CODEX_REVIEW}",
+        work.join("notes.txt").display()
+    );
+    let mut server = Server::start(dir.path(), "#exit 3\n", &codex, &[]).await;
+    std::fs::write(dir.path().join("config.toml"), GATE_ON).unwrap();
+    let stop = |session: &str| {
+        json!({"session_id": session, "cwd": work, "hook_event_name": "Stop",
+            "stop_hook_active": false})
+    };
+
+    // Failed.
+    let (failed, is_error, _) = server
+        .call(
+            "secondo_review",
+            json!({"workspace": work, "target": "working_tree", "backend": "claude"}),
+        )
+        .await;
+    assert!(is_error, "{failed}");
+    assert_eq!(failed["job"]["state"], "failed", "{failed}");
+    hook(
+        dir.path(),
+        "claude",
+        &review_result_event("s-failed", &work, &failed),
+        &[],
+    );
+    let (out, _) = hook(dir.path(), "claude", &stop("s-failed"), &[]);
+    assert!(out.contains("block"), "a failed review: {out}");
+
+    // Completed, but the tree changed under it.
+    let (edited, is_error, _) = server
+        .call(
+            "secondo_review",
+            json!({"workspace": work, "target": "working_tree", "backend": "codex"}),
+        )
+        .await;
+    assert!(!is_error, "{edited}");
+    assert_eq!(
+        std::fs::read_to_string(work.join("notes.txt")).unwrap(),
+        "changed while the review ran\n"
+    );
+    hook(
+        dir.path(),
+        "claude",
+        &review_result_event("s-edited", &work, &edited),
+        &[],
+    );
+    let (out, _) = hook(dir.path(), "claude", &stop("s-edited"), &[]);
+    assert!(out.contains("block"), "edited while the review ran: {out}");
+
+    // Completed, of another target.
+    let (commit, is_error, _) = server
+        .call(
+            "secondo_review",
+            json!({"workspace": work, "target": "commit", "commit": "HEAD", "backend": "codex"}),
+        )
+        .await;
+    assert!(!is_error, "{commit}");
+    assert!(
+        commit["result"]["covers"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("commit:")),
+        "{commit}"
+    );
+    hook(
+        dir.path(),
+        "claude",
+        &review_result_event("s-commit", &work, &commit),
+        &[],
+    );
+    let (out, _) = hook(dir.path(), "claude", &stop("s-commit"), &[]);
+    assert!(out.contains("block"), "a review of a commit: {out}");
+
+    // A response that claims to cover the tree: what was covered is read
+    // from secondo's record of the job, which says the commit.
+    let (now, is_error, _) = server
+        .call(
+            "secondo_review",
+            json!({"workspace": work, "target": "working_tree", "backend": "codex"}),
+        )
+        .await;
+    assert!(!is_error, "{now}");
+    let mut forged = commit.clone();
+    forged["result"]["covers"] = now["result"]["covers"].clone();
+    hook(
+        dir.path(),
+        "claude",
+        &review_result_event("s-forged", &work, &forged),
+        &[],
+    );
+    let (out, _) = hook(dir.path(), "claude", &stop("s-forged"), &[]);
+    assert!(out.contains("block"), "a forged response: {out}");
+    // The real one, for the tree as it now is, does count.
+    hook(
+        dir.path(),
+        "claude",
+        &review_result_event("s-real", &work, &now),
+        &[],
+    );
+    let (out, _) = hook(dir.path(), "claude", &stop("s-real"), &[]);
+    assert!(out.is_empty(), "{out}");
+
+    // Staged changes alone and a cut diff cover no hook's target.
+    git(&work, &["add", "-A"]);
+    for extra in [json!({"target": "staged"}), json!({"max_diff_bytes": 1})] {
+        let mut args = json!({"workspace": work, "backend": "codex"});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (partial, is_error, _) = server.call("secondo_review", args).await;
+        assert!(!is_error, "{partial}");
+        assert!(partial["result"]["covers"].is_null(), "{partial}");
+    }
+    server.close().await;
+}
+
+/// The commit and PR triggers do not ask for a review of a commit, or of a
+/// branch from the same merge base, that this session had reviewed (#592).
+#[tokio::test]
+async fn the_commit_and_pr_triggers_skip_a_reviewed_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n{CODEX_REVIEW}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[review]\ntrigger = \"auto\"\nauto_min_lines = 1\n\
+         [hooks]\nstop_review_interval_seconds = 0\n",
+    )
+    .unwrap();
+    git(&work, &["commit", "-q", "-am", "second"]);
+    git(&work, &["update-ref", "refs/remotes/origin/main", "HEAD~1"]);
+    let short = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"])
+            .current_dir(&work)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let bash = |session: &str, command: &str, stdout: &str| {
+        json!({"session_id": session, "cwd": work, "hook_event_name": "PostToolUse",
+            "tool_name": "Bash", "tool_input": {"command": command},
+            "tool_response": {"stdout": stdout, "stderr": ""}})
+    };
+    let committed = |session: &str| {
+        bash(
+            session,
+            "git commit -am second",
+            &format!("[main {}] second\n 1 file changed", short.trim()),
+        )
+    };
+    let opened = |session: &str| {
+        bash(
+            session,
+            "gh pr create --base main -t x",
+            "https://github.com/o/r/pull/1\n",
+        )
+    };
+
+    for (review, event, asks) in [
+        (
+            json!({"target": "commit", "commit": "HEAD"}),
+            &committed as &dyn Fn(&str) -> Value,
+            "target commit",
+        ),
+        (
+            json!({"target": "branch", "base": "origin/main"}),
+            &opened,
+            "target branch",
+        ),
+    ] {
+        let mut args = json!({"workspace": work, "backend": "codex"});
+        args.as_object_mut()
+            .unwrap()
+            .extend(review.as_object().unwrap().clone());
+        let (envelope, is_error, _) = server.call("secondo_review", args).await;
+        assert!(!is_error, "{envelope}");
+        hook(
+            dir.path(),
+            "claude",
+            &review_result_event("s-1", &work, &envelope),
+            &[],
+        );
+        let (out, ok) = hook(dir.path(), "claude", &event("s-1"), &[]);
+        assert!(ok && out.is_empty(), "{asks} was just reviewed: {out}");
+        // Another session is asked, so the event alone would ask.
+        let (out, _) = hook(dir.path(), "claude", &event("s-2"), &[]);
+        assert!(out.contains(asks), "another session: {out}");
+    }
+    // A commit review does not stand for the branch, nor the reverse.
+    let (envelope, _, _) = server
+        .call(
+            "secondo_review",
+            json!({"workspace": work, "backend": "codex", "target": "commit", "commit": "HEAD"}),
+        )
+        .await;
+    hook(
+        dir.path(),
+        "claude",
+        &review_result_event("s-3", &work, &envelope),
+        &[],
+    );
+    let (out, _) = hook(dir.path(), "claude", &opened("s-3"), &[]);
+    assert!(out.contains("target branch"), "{out}");
+    server.close().await;
+}
+
 #[tokio::test]
 async fn stop_gate_asks_for_a_review_once_and_only_when_on() {
     let dir = tempfile::tempdir().unwrap();

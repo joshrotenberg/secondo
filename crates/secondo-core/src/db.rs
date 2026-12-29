@@ -53,6 +53,13 @@ CREATE TABLE IF NOT EXISTS stop_gates (
     note_pending INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (host, session_id)
 );
+CREATE TABLE IF NOT EXISTS reviewed_targets (
+    host TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    target TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (host, session_id, target)
+);
 CREATE TABLE IF NOT EXISTS dismissals (
     repo TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
@@ -99,6 +106,9 @@ pub struct Dismissal {
     /// When it was dismissed, in Unix milliseconds.
     pub at: i64,
 }
+
+/// How long a reviewed target is kept: 30 days.
+const REVIEWED_KEPT_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 /// Columns added after the first release, as (table, column, type).
 const ADDED_COLUMNS: [(&str, &str, &str); 9] = [
@@ -664,6 +674,48 @@ impl Db {
                 )
                 .map_err(err)?;
             Ok(changed == 1)
+        })
+    }
+
+    /// Record that a host session got the result of a completed review of
+    /// `target`, so its hooks do not ask for that review again (#592).
+    /// Records older than `REVIEWED_KEPT_MS` are removed.
+    pub fn record_reviewed(
+        &self,
+        host: &str,
+        session_id: &str,
+        target: &str,
+        now: i64,
+    ) -> DbResult<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO reviewed_targets (host, session_id, target, at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (host, session_id, target) DO UPDATE SET at = excluded.at",
+                params![host, session_id, target, now],
+            )
+            .map_err(err)?;
+            c.execute(
+                "DELETE FROM reviewed_targets WHERE at < ?1",
+                params![now - REVIEWED_KEPT_MS],
+            )
+            .map_err(err)?;
+            Ok(())
+        })
+    }
+
+    /// Whether this host session got the result of a completed review of
+    /// `target`.
+    pub fn reviewed(&self, host: &str, session_id: &str, target: &str) -> DbResult<bool> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM reviewed_targets
+                 WHERE host = ?1 AND session_id = ?2 AND target = ?3",
+                params![host, session_id, target],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .map_err(err)
         })
     }
 
@@ -1864,5 +1916,44 @@ mod tests {
         db.mark_announced("j-1", 10).unwrap();
         // Opening again leaves the columns alone.
         Db::open(&path).unwrap();
+    }
+
+    /// A database from before the table existed gets it on open, and a
+    /// reviewed target belongs to one host session (#592).
+    #[test]
+    fn reviewed_targets_are_kept_by_session_in_an_older_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE servers (id TEXT PRIMARY KEY, pid INTEGER NOT NULL, started_at INTEGER NOT NULL, heartbeat_at INTEGER NOT NULL);
+                 CREATE TABLE jobs (id TEXT PRIMARY KEY, server_id TEXT NOT NULL, state TEXT NOT NULL, pid INTEGER, created_at INTEGER NOT NULL, finished_at INTEGER, info TEXT NOT NULL, envelope TEXT);
+                 CREATE TABLE stop_gates (host TEXT NOT NULL, session_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (host, session_id));
+                 INSERT INTO stop_gates VALUES ('claude', 's-1', 5);",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert!(!db.reviewed("claude", "s-1", "tree:a").unwrap());
+        db.record_reviewed("claude", "s-1", "tree:a", 100).unwrap();
+        db.record_reviewed("claude", "s-1", "tree:a", 200).unwrap();
+        db.record_reviewed("claude", "s-1", "commit:b", 200)
+            .unwrap();
+        assert!(db.reviewed("claude", "s-1", "tree:a").unwrap());
+        assert!(db.reviewed("claude", "s-1", "commit:b").unwrap());
+        assert!(!db.reviewed("claude", "s-1", "tree:b").unwrap());
+        assert!(!db.reviewed("claude", "s-2", "tree:a").unwrap());
+        assert!(!db.reviewed("codex", "s-1", "tree:a").unwrap());
+        // The gate's own record is untouched.
+        assert!(!db.take_stop_gate("claude", "s-1", 6, 1000, "t").unwrap());
+        // Old records go when a new one is written.
+        db.record_reviewed("claude", "s-9", "tree:z", 200 + REVIEWED_KEPT_MS + 1)
+            .unwrap();
+        assert!(!db.reviewed("claude", "s-1", "tree:a").unwrap());
+        assert!(db.reviewed("claude", "s-9", "tree:z").unwrap());
+        // Opening again keeps them.
+        let db = Db::open(&path).unwrap();
+        assert!(db.reviewed("claude", "s-9", "tree:z").unwrap());
     }
 }

@@ -85,12 +85,15 @@ fn handle(host: Host) -> Option<String> {
         }
         Kind::SessionEnd => session_on,
         // The commit and PR trigger also reads PostToolUse.
+        // A review result is also read for the stop gate, which then
+        // does not ask for that review again (#592).
         Kind::Inbox => {
             inbox_on
                 || noting
                 || (host == Host::Claude
                     && after_tool(&event)
                     && config.trigger() != crate::config::Trigger::Manual)
+                || (host == Host::Claude && stop_mode != StopReview::Off && result_tool(&event))
         }
         // Codex's block-stop output is unverified, and its plugin registers
         // no Stop hook, so the gate is Claude only.
@@ -242,6 +245,19 @@ fn handle(host: Host) -> Option<String> {
                     else {
                         continue;
                     };
+                    // A review of this commit, or of this branch from the
+                    // same merge base, whose result this session already
+                    // got (#592). Before the slot below, which it leaves
+                    // as it was.
+                    let target = match what {
+                        secondo_hooks::Shipped::Commit => commit_target(&change.head),
+                        secondo_hooks::Shipped::PullRequest { .. } => {
+                            branch_target(&change.head, &change.merge_base)
+                        }
+                    };
+                    if db.reviewed(host.as_str(), id, &target).unwrap_or(false) {
+                        continue;
+                    }
                     let interval_ms =
                         i64::try_from(config.stop_review_interval_seconds().saturating_mul(1000))
                             .unwrap_or(i64::MAX);
@@ -299,13 +315,7 @@ fn handle(host: Host) -> Option<String> {
             }
             // A review or challenge the agent just got from a tool call:
             // tell the user too.
-            if inbox_on
-                && event.hook_event_name == "PostToolUse"
-                && event.tool_name.as_deref().is_some_and(|t| {
-                    ["secondo_review", "secondo_challenge", "secondo_job_result"]
-                        .iter()
-                        .any(|n| t.ends_with(n))
-                })
+            if result_tool(&event)
                 && let Some(envelope) = event.tool_response.as_ref().and_then(envelope_in)
                 && let Some(claimed) = &envelope.job
                 // Only a job secondo recorded, told from its own record: a
@@ -323,7 +333,18 @@ fn handle(host: Host) -> Option<String> {
                 && (record.info.kind == "review" || record.info.kind == "challenge")
                 && record.info.state.is_terminal()
             {
-                user.push(user_line(&record.info, record.envelope.as_ref()));
+                if inbox_on {
+                    user.push(user_line(&record.info, record.envelope.as_ref()));
+                }
+                // The session now has a completed review's result: its
+                // hooks do not ask for a review of the same target again
+                // (#592). What the review covered is read from secondo's
+                // own record of the job, never from the tool's response.
+                if let Some(id) = &event.session_id
+                    && let Some(target) = reviewed_target(&record)
+                {
+                    let _ = db.record_reviewed(host.as_str(), id, target, now);
+                }
             }
         }
         Kind::Stop => {
@@ -351,6 +372,14 @@ fn handle(host: Host) -> Option<String> {
                 return None;
             }
             let tree = fingerprint_status(&top, &status)?;
+            // A review of exactly this tree whose result this session
+            // already got (#592). The gate's own record is left as it was.
+            if db
+                .reviewed(host.as_str(), session_id, &tree_target(&top, &tree))
+                .unwrap_or(false)
+            {
+                return None;
+            }
             let changed = changed.unwrap_or_else(|| changed_lines(&top).unwrap_or(0));
             let interval_ms =
                 i64::try_from(config.stop_review_interval_seconds().saturating_mul(1000))
@@ -421,6 +450,58 @@ fn finish(
     output_with(&event.hook_event_name, &lines, &user)
 }
 
+/// A `PostToolUse` of a secondo tool that returns a review or challenge.
+fn result_tool(event: &Event) -> bool {
+    event.hook_event_name == "PostToolUse"
+        && event.tool_name.as_deref().is_some_and(|t| {
+            ["secondo_review", "secondo_challenge", "secondo_job_result"]
+                .iter()
+                .any(|n| t.ends_with(n))
+        })
+}
+
+/// The result field that names what a review covered.
+pub(crate) const COVERS: &str = "covers";
+
+/// What a recorded job reviewed, when it is a review that completed with
+/// findings. A failed, cancelled or timed out review covered nothing, and
+/// neither did one whose output could not be read as findings.
+fn reviewed_target(record: &secondo_core::db::JobRecord) -> Option<&str> {
+    if record.info.kind != "review" || record.info.state != secondo_core::JobState::Completed {
+        return None;
+    }
+    let envelope = record.envelope.as_ref().filter(|e| e.ok)?;
+    let result = envelope.result.as_ref()?;
+    result.get("findings")?.as_array()?;
+    result.get(COVERS)?.as_str()
+}
+
+/// The working tree with fingerprint `tree` in the repository at `top`, as
+/// a review target.
+fn tree_target(top: &Path, tree: &str) -> String {
+    format!("tree:{tree}:{}", top.display())
+}
+
+/// The working tree at `cwd` as a review target, or `None` when it is
+/// clean or git fails. The Stop hook computes its own with the same
+/// functions, so a review's target equals the hook's exactly when the tree
+/// has not changed.
+pub(crate) fn working_tree_target(cwd: &Path) -> Option<String> {
+    let (top, status) = working_tree_status(cwd)?;
+    let tree = fingerprint_status(&top, &status)?;
+    Some(tree_target(&top, &tree))
+}
+
+/// A commit, by its full ID, as a review target.
+pub(crate) fn commit_target(commit: &str) -> String {
+    format!("commit:{commit}")
+}
+
+/// The commits from `merge_base` to `head`, by full ID, as a review target.
+pub(crate) fn branch_target(head: &str, merge_base: &str) -> String {
+    format!("branch:{head}:{merge_base}")
+}
+
 /// After a tool call: `PostToolUse`, or `PostToolUseFailure` when the call
 /// failed, as `git commit -q && git push` does when the push fails after
 /// the commit is made (#402).
@@ -459,6 +540,8 @@ struct Change {
     head: String,
     /// For a pull request, the base it is measured against.
     base: String,
+    /// For a pull request, the merge base of HEAD and `base`.
+    merge_base: String,
     /// Lines added and removed.
     lines: u64,
 }
@@ -518,6 +601,7 @@ fn shipped_change(
             Some(Change {
                 head,
                 base: String::new(),
+                merge_base: String::new(),
                 lines: numstat_lines(&numstat),
             })
         }
@@ -540,6 +624,7 @@ fn shipped_change(
             Some(Change {
                 head,
                 base,
+                merge_base,
                 lines: numstat_lines(&numstat),
             })
         }

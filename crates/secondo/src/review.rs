@@ -668,6 +668,18 @@ async fn start_review(
     let (backend, program) = (chosen.kind, chosen.path.clone());
     input.common.apply(&config, Verb::Review, backend)?;
     let target = target_from(input.target, input.base, input.commit)?;
+    // What a hook would ask a review of, taken before the snapshot: an
+    // edit made from here on changes the tree but not this, so the tree
+    // the hook sees later is never taken for the one reviewed (#592).
+    let tree_target = if target == Target::WorkingTree {
+        let ws = workspace.clone();
+        tokio::task::spawn_blocking(move || crate::hook::working_tree_target(&ws))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     let slot = slot(&sup)?;
     let prepared = prepare(
         &workspace,
@@ -725,6 +737,21 @@ async fn start_review(
             _ => NativeTarget::Commit(prepared.snapshot.clone()),
         }),
     };
+    // A diff cut at `max_diff_bytes` did not cover the target, and no
+    // hook asks for a review of staged changes alone.
+    let covers = match &target {
+        _ if prepared.coverage.truncated => None,
+        Target::WorkingTree => tree_target,
+        Target::Staged => None,
+        Target::Branch { .. } => Some(crate::hook::branch_target(
+            &prepared.snapshot,
+            &prepared.base,
+        )),
+        Target::Commit { .. } => Some(crate::hook::commit_target(&prepared.snapshot)),
+    };
+    if let Some(covers) = covers {
+        run.extra.insert(crate::hook::COVERS.into(), json!(covers));
+    }
     if native {
         run.extra
             .insert("reviewer".into(), json!("codex exec review"));
