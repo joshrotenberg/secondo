@@ -820,15 +820,17 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
             if let Some(job_dir) = diff_path.parent() {
                 record_commands(backend, job_dir, &job_id, envelope);
             }
-            let collected = collect(
-                &plan,
-                &branch,
-                &job_id,
-                &diff_path,
-                envelope,
-                CollectMode::Completed,
-            );
-            uncollected.store(collected.is_err(), Ordering::SeqCst);
+            let collected = collect_or_keep(&plan.start.worktree, envelope, |envelope| {
+                collect(
+                    &plan,
+                    &branch,
+                    &job_id,
+                    &diff_path,
+                    envelope,
+                    CollectMode::Completed,
+                )
+            });
+            uncollected.store(!collected, Ordering::SeqCst);
         }) as secondo_core::AfterRun
     };
     let (root, wt) = (start.repo_root.clone(), start.worktree.clone());
@@ -1072,11 +1074,18 @@ pub(crate) fn collect_orphan(
         );
     }
     let branch = format!("secondo/{id}");
-    // Its server made the branch, then went away before storing the
-    // result: the patch and result are made from the branch as it is,
-    // which may have moved since (#318).
-    let branch_made =
-        git::resolve_commit(&plan.start.repo_root, &format!("refs/heads/{branch}")).is_some();
+    // Its server made the branch, under the usual name or the fallback
+    // one, then went away before storing the result: the patch and result
+    // are made from the branch as it is, which may have moved since
+    // (#318). Only a branch that holds what the worktree holds: one of
+    // that name that was there before, or that blocked the collection,
+    // says nothing about this job, and taking it for the result would
+    // remove the worktree with the only copy of the work (#583).
+    let made = [branch.clone(), git::fallback_branch(&branch)]
+        .into_iter()
+        .find(|name| git::branch_holds_result(&plan.start, name));
+    let branch_made = made.is_some();
+    let branch = made.unwrap_or(branch);
     let mut collected = envelope.clone();
     if retry {
         // The earlier failure no longer describes the result.
@@ -1181,6 +1190,50 @@ const RETRY_FAILED: &str = "what the run left at";
 /// The result field that names the worktree kept because collecting failed.
 const KEPT_WORKTREE: &str = "kept_worktree";
 
+/// Say in the result that collecting failed and where the work is kept.
+fn note_kept(envelope: &mut Envelope, worktree: &Path, why: &str) {
+    let kept = worktree.display().to_string();
+    envelope.warnings.push(format!(
+        "{COLLECT_FAILED}: {why}; what the run left is kept in the worktree {kept}, and \
+         collecting is tried again at a later cleanup"
+    ));
+    let result = envelope.result.get_or_insert_with(|| json!({}));
+    if !result.is_object() {
+        *result = json!({ "answer": result.clone() });
+    }
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert(KEPT_WORKTREE.to_string(), json!(kept));
+    }
+}
+
+/// Run a job's own collection, and return whether it collected. A
+/// collector that panics counts as one that failed: the result says so and
+/// names the kept worktree like any other failure, instead of becoming an
+/// error with no path in it (#583).
+fn collect_or_keep(
+    worktree: &Path,
+    envelope: &mut Envelope,
+    collector: impl FnOnce(&mut Envelope) -> Result<(), String>,
+) -> bool {
+    let run = std::panic::AssertUnwindSafe(|| collector(&mut *envelope));
+    match std::panic::catch_unwind(run) {
+        Ok(collected) => collected.is_ok(),
+        Err(panic) => {
+            let why = panic
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "no message".to_string());
+            note_kept(
+                envelope,
+                worktree,
+                &format!("the collector panicked: {why}"),
+            );
+            false
+        }
+    }
+}
+
 enum CollectMode {
     Completed,
     OrphanedWorktree,
@@ -1226,10 +1279,10 @@ fn collect(
                     error.message
                 ));
             }
-            if let (Some(made), Some(why)) = (&changes.branch, &changes.branch_refused) {
+            if let Some(made) = changes.branch.as_deref().filter(|made| *made != branch) {
                 envelope.warnings.push(format!(
-                    "could not create the branch {branch} ({why}), so the result is on the \
-                     branch {made}"
+                    "could not create the branch {branch} (a branch is in the way of that \
+                     name), so the result is on the branch {made}"
                 ));
             }
             if !changes.removed_git_entries.is_empty() {
@@ -1389,19 +1442,7 @@ fn collect(
             // The caller keeps the worktree: when the job has just ended,
             // the result says where it is (#583).
             if matches!(mode, CollectMode::Completed) {
-                let kept = start.worktree.display().to_string();
-                envelope.warnings.push(format!(
-                    "{COLLECT_FAILED}: {}; what the run left is kept in the worktree {kept}, \
-                     and collecting is tried again at a later cleanup",
-                    e.message
-                ));
-                let result = envelope.result.get_or_insert_with(|| json!({}));
-                if !result.is_object() {
-                    *result = json!({ "answer": result.clone() });
-                }
-                if let Some(obj) = result.as_object_mut() {
-                    obj.insert(KEPT_WORKTREE.to_string(), json!(kept));
-                }
+                note_kept(envelope, &start.worktree, &e.message);
             }
             return Err(e.message);
         }
@@ -1447,6 +1488,29 @@ fn take_steps(start: &DelegateStart, commit: &str) -> Vec<String> {
 mod tests {
 
     #[cfg(unix)]
+    /// A collector that panics leaves the kept worktree's path in the
+    /// result, as a failed collection does (#583).
+    #[test]
+    fn a_collector_panic_names_the_kept_worktree() {
+        let worktree = Path::new("state").join("worktrees").join("j-1");
+        let mut envelope = Envelope::error(ErrorInfo::new(ErrorCode::Internal, "fixture"));
+        envelope.result = Some(json!("the answer"));
+        let collected = collect_or_keep(&worktree, &mut envelope, |_| panic!("fixture panic"));
+        assert!(!collected);
+        let result = envelope.result.as_ref().unwrap();
+        assert_eq!(result["answer"], "the answer");
+        assert_eq!(result[KEPT_WORKTREE], worktree.display().to_string());
+        let warning = envelope.warnings.last().unwrap();
+        assert!(
+            warning.starts_with(COLLECT_FAILED) && warning.contains("fixture panic"),
+            "{warning}"
+        );
+        assert!(collect_or_keep(&worktree, &mut envelope, |_| Ok(())));
+        assert!(!collect_or_keep(&worktree, &mut envelope, |_| Err(
+            "no".to_string()
+        )));
+    }
+
     #[test]
     fn a_continuation_prompt_names_the_worktree_as_resolved() {
         let dir = tempfile::tempdir().unwrap();

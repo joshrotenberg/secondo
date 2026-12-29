@@ -115,7 +115,8 @@ from a job that failed or timed out is collected the same way.
 
 If the branch `secondo/<job-id>` cannot be made, for example because a branch
 named `secondo` exists, the result goes on `secondo-<job-id>` instead. The
-`branch` field names the branch that was made, and a warning gives the reason.
+`branch` field names the branch that was made, and a warning says so. A
+branch that already exists under either name is never moved.
 If the changes cannot be collected at all, the worktree is not removed. The
 `kept_worktree` field holds its path, a warning gives the reason, and a later
 cleanup tries to collect it again.

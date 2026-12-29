@@ -1040,9 +1040,6 @@ pub fn prepare_delegate(
 pub struct DelegateChanges {
     /// The branch holding the result, `None` when nothing changed.
     pub branch: Option<String>,
-    /// Why the branch asked for could not be made, when `branch` is the
-    /// fallback name instead (see [`fallback_branch`]).
-    pub branch_refused: Option<String>,
     /// The last commit on it.
     pub head: Option<String>,
     /// Changed paths, relative to the repository root.
@@ -2149,22 +2146,8 @@ pub fn collect_delegate_with_patch_status(
             None,
         ));
     }
-    // A ref in the way (a branch named `secondo` blocks every
-    // `secondo/<id>`) must not cost the commit: it goes on the fallback
-    // name instead (#583).
-    let (branch, branch_refused) = match git(root, &["branch", "-f", branch, &head], &[]) {
-        Ok(_) => (branch.to_string(), None),
-        Err(refused) => {
-            let fallback = fallback_branch(branch);
-            git(root, &["branch", "-f", &fallback, &head], &[]).map_err(|e| {
-                fail(
-                    "could not create the branch",
-                    format!("{}; nor {fallback}: {}", refused.trim(), e.trim()),
-                )
-            })?;
-            (fallback, Some(refused.trim().to_string()))
-        }
-    };
+    let (branch, head) =
+        place_result(root, branch, &head).map_err(|e| fail("could not create the branch", e))?;
     let stat = git_line(root, &["diff", "--shortstat", &start.base, &head], &[])
         .map_err(|e| fail("git diff --shortstat failed", e))?;
     let patch = write_diff(root, &start.base, &head, diff_path, true);
@@ -2172,7 +2155,6 @@ pub fn collect_delegate_with_patch_status(
     Ok((
         DelegateChanges {
             branch: Some(branch),
-            branch_refused,
             head: Some(head),
             changed_files,
             stat,
@@ -2193,6 +2175,108 @@ pub fn collect_delegate_with_patch_status(
 /// `secondo-<id>`, which a branch named `secondo` does not block.
 pub fn fallback_branch(branch: &str) -> String {
     branch.replace('/', "-")
+}
+
+/// Put a delegate result on `branch`, or on its [`fallback_branch`] when
+/// that name cannot be used: a ref in the way (a branch named `secondo`
+/// blocks every `secondo/<id>`) must not cost the commit (#583). Returns
+/// the branch and its tip.
+///
+/// A branch that exists is never moved: it may be the user's, or one made
+/// by an earlier collection that they have built on since. One whose tip
+/// already has the result's tree is used as it is.
+fn place_result(root: &Path, branch: &str, head: &str) -> Result<(String, String), String> {
+    let tree = |commit: &str| {
+        git_line(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{commit}^{{tree}}"),
+            ],
+            &[],
+        )
+        .ok()
+        .filter(|tree| !tree.is_empty())
+    };
+    let mut refused = Vec::new();
+    for name in [branch.to_string(), fallback_branch(branch)] {
+        match resolve_commit(root, &format!("refs/heads/{name}")) {
+            Some(tip) if tip == head || tree(&tip).is_some_and(|t| Some(t) == tree(head)) => {
+                return Ok((name, tip));
+            }
+            Some(_) => refused.push(format!(
+                "{name} exists and does not hold this result, so it was left as it is"
+            )),
+            // Without `-f`: a branch made in the meantime is not moved.
+            None => match git(root, &["branch", &name, head], &[]) {
+                Ok(_) => return Ok((name, head.to_string())),
+                Err(e) => refused.push(e.trim().to_string()),
+            },
+        }
+    }
+    Err(refused.join("; "))
+}
+
+/// Whether `branch` holds what collecting `start`'s worktree gives: the
+/// worktree has nothing staged beyond its last commit, that commit changed
+/// something, and its tree is the tree of a commit on the branch since the
+/// base. So the branch was made by a collection of this worktree, and may
+/// have been built on since. A branch of that name with other content (one
+/// that was there before, say) does not count.
+pub fn branch_holds_result(start: &DelegateStart, branch: &str) -> bool {
+    let root = &start.repo_root;
+    let (git_dir, work_tree) = (
+        start.git_dir.to_string_lossy().into_owned(),
+        start.worktree.to_string_lossy().into_owned(),
+    );
+    // The git directory recorded at the start, never the worktree's own
+    // `.git` file, which the backend could have rewritten.
+    let envs = [
+        ("GIT_DIR", git_dir.as_str()),
+        ("GIT_WORK_TREE", work_tree.as_str()),
+    ];
+    let Some(tip) = resolve_commit(root, &format!("refs/heads/{branch}")) else {
+        return false;
+    };
+    let tree_of = |dir: &Path, rev: &str, envs: &[(&str, &str)]| {
+        git_line(
+            dir,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{rev}^{{tree}}"),
+            ],
+            envs,
+        )
+        .ok()
+        .filter(|tree| !tree.is_empty())
+    };
+    let Some(left) = tree_of(&start.worktree, "HEAD", &envs) else {
+        return false;
+    };
+    if tree_of(root, &start.base, &[]).is_none_or(|base| base == left) {
+        return false;
+    }
+    // Staged and not committed: a collection that stopped part way.
+    if git(
+        &start.worktree,
+        &["diff", "--cached", "--name-only", "HEAD"],
+        &envs,
+    )
+    .is_ok_and(|staged| staged.trim().is_empty())
+    {
+        git(
+            root,
+            &["log", "--format=%T", &format!("{}..{tip}", start.base)],
+            &[],
+        )
+        .is_ok_and(|trees| trees.lines().any(|tree| tree.trim() == left))
+    } else {
+        false
+    }
 }
 
 /// The changes on a branch collection made before, for a server that
@@ -5031,6 +5115,82 @@ mod tests {
         );
         remove_worktree(&start.repo_root, &wt);
         assert!(git(repo.path(), &["rev-parse", "secondo/j-test"], &[]).is_ok());
+    }
+
+    /// Collection never moves a branch that exists and is not the result,
+    /// under either name, and uses one that already is (#583).
+    #[test]
+    fn collection_never_moves_a_branch_that_is_not_the_result() {
+        let repo = repo();
+        let (_s, job, wt) = scratch();
+        let start = prepare_delegate(repo.path(), None, true, &job, &wt).unwrap();
+        std::fs::write(wt.join("made.txt"), "work\n").unwrap();
+        // Both names are taken by branches with other content.
+        let main = git_line(repo.path(), &["rev-parse", "main"], &[]).unwrap();
+        for taken in ["secondo/j-taken", "secondo-j-taken"] {
+            run(repo.path(), &["branch", taken, "main"]);
+            assert!(!branch_holds_result(&start, taken));
+        }
+        let diff = job.join("diff.patch");
+        let refused = collect_delegate(&start, "secondo/j-taken", "m", &diff).unwrap_err();
+        assert!(
+            refused.message.contains("was left as it is"),
+            "{}",
+            refused.message
+        );
+        for taken in ["secondo/j-taken", "secondo-j-taken"] {
+            assert_eq!(
+                git_line(repo.path(), &["rev-parse", taken], &[]).unwrap(),
+                main
+            );
+            // The result is committed in the worktree now, and still on
+            // neither branch.
+            assert!(!branch_holds_result(&start, taken));
+        }
+        // With the fallback name free, the result goes there, and the
+        // branch in the way of the usual name stays where it was.
+        run(repo.path(), &["branch", "-D", "secondo-j-taken"]);
+        let changes = collect_delegate(&start, "secondo/j-taken", "m", &diff).unwrap();
+        assert_eq!(changes.branch.as_deref(), Some("secondo-j-taken"));
+        assert_eq!(
+            git_line(repo.path(), &["rev-parse", "secondo/j-taken"], &[]).unwrap(),
+            main
+        );
+        assert_eq!(
+            git(repo.path(), &["show", "secondo-j-taken:made.txt"], &[]).unwrap(),
+            "work\n"
+        );
+        assert!(branch_holds_result(&start, "secondo-j-taken"));
+        // Collecting again finds the branch it made and leaves it; so it
+        // does once the user has built on it.
+        let again = collect_delegate(&start, "secondo/j-taken", "m", &diff).unwrap();
+        assert_eq!(again, changes);
+        let advanced = git_line(
+            repo.path(),
+            &[
+                "commit-tree",
+                "main^{tree}",
+                "-p",
+                "secondo-j-taken",
+                "-m",
+                "more",
+            ],
+            &SNAPSHOT_IDENTITY,
+        )
+        .unwrap();
+        run(repo.path(), &["branch", "-f", "secondo-j-taken", &advanced]);
+        assert!(branch_holds_result(&start, "secondo-j-taken"));
+        let refused = collect_delegate(&start, "secondo/j-taken", "m", &diff).unwrap_err();
+        assert!(
+            refused.message.contains("was left as it is"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(
+            git_line(repo.path(), &["rev-parse", "secondo-j-taken"], &[]).unwrap(),
+            advanced
+        );
+        remove_worktree(&start.repo_root, &wt);
     }
 
     #[test]

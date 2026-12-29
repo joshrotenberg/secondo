@@ -4929,6 +4929,88 @@ async fn delegate_keeps_its_worktree_when_collection_fails() {
     second.close().await;
 }
 
+/// A branch with the job's usual name that does not hold its work is not
+/// taken for the result: cleanup leaves it alone and collects the kept
+/// worktree onto the fallback name (#583).
+#[tokio::test]
+async fn cleanup_does_not_take_an_unrelated_branch_for_a_kept_worktrees_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex =
+        format!("#version codex-cli 0.177.4\n#write added.txt=new\n#sleep 2000\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (started, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "add a file", "wait_seconds": 0}),
+        )
+        .await;
+    assert!(!is_error, "{started}");
+    let id = started["job"]["id"].as_str().unwrap().to_string();
+    let blockers = [format!("secondo/{id}/x"), format!("secondo-{id}/x")];
+    for blocker in &blockers {
+        git(&work, &["branch", blocker]);
+    }
+    let (finished, _, _) = server
+        .call(
+            "secondo_job_result",
+            json!({"job_id": id, "wait_seconds": 10}),
+        )
+        .await;
+    assert!(
+        finished["warnings"]
+            .to_string()
+            .contains("could not collect the changes"),
+        "{finished}"
+    );
+    server.close().await;
+    let worktree = dir.path().join("state/worktrees").join(&id);
+    assert!(worktree.join("added.txt").exists(), "{finished}");
+
+    // The usual name now belongs to a branch without the job's work.
+    for blocker in &blockers {
+        git(&work, &["branch", "-D", blocker]);
+    }
+    let primary = format!("secondo/{id}");
+    git(&work, &["branch", &primary, "main"]);
+    let unrelated = git(&work, &["rev-parse", &primary]);
+    let state = dir.path().join("state");
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET finished_at = finished_at - 7200000 WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    let other = dir.path().join("second");
+    std::fs::create_dir_all(&other).unwrap();
+    let env = [("SECONDO_STATE_DIR", state.to_str().unwrap())];
+    let mut second = Server::start(&other, &claude_script(), &codex_script(), &env).await;
+    for _ in 0..100 {
+        if !worktree.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!worktree.exists(), "cleanup left the worktree");
+    assert_eq!(git(&work, &["rev-parse", &primary]), unrelated);
+    let fallback = format!("secondo-{id}");
+    assert_eq!(
+        git(&work, &["show", &format!("{fallback}:added.txt")]),
+        "new\n"
+    );
+    let (envelope, _, _) = second
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert_eq!(envelope["result"]["branch"], fallback, "{envelope}");
+    assert_eq!(
+        envelope["result"]["changed_files"],
+        json!(["added.txt"]),
+        "{envelope}"
+    );
+    second.close().await;
+}
+
 #[tokio::test]
 async fn a_delegate_diff_is_unavailable_until_collection_is_recorded() {
     let dir = tempfile::tempdir().unwrap();
