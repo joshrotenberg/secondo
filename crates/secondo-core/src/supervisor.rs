@@ -501,7 +501,12 @@ impl Supervisor {
                             continue;
                         }
                         let keep = |envelope: &Envelope| {
-                            let _ = self.db.replace_envelope(&id, envelope, now_ms());
+                            // An unchanged result is not stored again:
+                            // storing moves `finished_at`, which orders
+                            // the results hooks announce (#583).
+                            if record.envelope.as_ref() != Some(envelope) {
+                                let _ = self.db.replace_envelope(&id, envelope, now_ms());
+                            }
                             // The claim names the job again, for next time.
                             let _ = std::fs::write(&claim, &id);
                         };

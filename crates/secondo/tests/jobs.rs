@@ -5411,16 +5411,30 @@ async fn delegate_keeps_its_worktree_when_collection_fails() {
             [&id],
         )
         .unwrap();
+    let finished_at = || -> i64 {
+        rusqlite::Connection::open(state.join("state.db"))
+            .unwrap()
+            .query_row("SELECT finished_at FROM jobs WHERE id = ?1", [&id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let before = finished_at();
     let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
-    // Cleanup writes the claim again when it keeps a worktree.
+    // Cleanup holds the claim under its own name while it decides, and
+    // names the job in it again once it has kept the worktree.
     let claim = state.join("worktrees").join(format!("{id}.claim"));
+    let kept = || std::fs::read_to_string(&claim).is_ok_and(|c| c.trim() == id);
     for _ in 0..100 {
-        if claim.exists() || !worktree.exists() {
+        if kept() || !worktree.exists() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(claim.exists(), "cleanup did not look at the worktree");
+    assert!(kept(), "cleanup did not keep the worktree");
+    // The stored result is not rewritten: `finished_at` orders the
+    // results hooks announce.
+    assert_eq!(finished_at(), before);
     assert_eq!(
         std::fs::read_to_string(worktree.join("made.txt"))
             .ok()

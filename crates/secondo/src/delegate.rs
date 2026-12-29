@@ -625,7 +625,10 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                         Collected::Stored(envelope)
                             if sup.store_envelope(&owner.info.id, &envelope).is_ok() => {}
                         Collected::Stored(envelope) | Collected::Failed(envelope) => {
-                            let _ = sup.store_envelope(&owner.info.id, &envelope);
+                            // An unchanged result keeps its `finished_at`.
+                            if owner.envelope.as_ref() != Some(&envelope) {
+                                let _ = sup.store_envelope(&owner.info.id, &envelope);
+                            }
                             let _ = std::fs::write(
                                 wt.with_file_name(format!("{}.claim", c.chain_root)),
                                 &owner.info.id,
