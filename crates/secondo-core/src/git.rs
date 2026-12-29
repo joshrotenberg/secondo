@@ -2121,10 +2121,20 @@ pub fn collect_delegate_with_patch_status(
     let mut head = head.trim().to_string();
     if squash {
         let tree = format!("{head}^{{tree}}");
+        // Dated like the commit it is made from, so collecting the same
+        // worktree again makes the same commit, and a branch an earlier
+        // attempt made is known by its tip (#583).
+        let date = git_line(root, &["log", "-1", "--format=%cI", &head], &[])
+            .map_err(|e| fail("git log failed", e))?;
+        let mut envs = SNAPSHOT_IDENTITY.to_vec();
+        envs.extend([
+            ("GIT_AUTHOR_DATE", date.as_str()),
+            ("GIT_COMMITTER_DATE", date.as_str()),
+        ]);
         head = git(
             root,
             &["commit-tree", &tree, "-p", &start.base, "-m", message],
-            &SNAPSHOT_IDENTITY,
+            &envs,
         )
         .map_err(|e| fail("git commit-tree failed", e))?
         .trim()
@@ -2146,7 +2156,7 @@ pub fn collect_delegate_with_patch_status(
             None,
         ));
     }
-    let (branch, head) =
+    let branch =
         place_result(root, branch, &head).map_err(|e| fail("could not create the branch", e))?;
     let stat = git_line(root, &["diff", "--shortstat", &start.base, &head], &[])
         .map_err(|e| fail("git diff --shortstat failed", e))?;
@@ -2180,38 +2190,24 @@ pub fn fallback_branch(branch: &str) -> String {
 /// Put a delegate result on `branch`, or on its [`fallback_branch`] when
 /// that name cannot be used: a ref in the way (a branch named `secondo`
 /// blocks every `secondo/<id>`) must not cost the commit (#583). Returns
-/// the branch and its tip.
+/// the branch.
 ///
 /// A branch that exists is never moved: it may be the user's, or one made
-/// by an earlier collection that they have built on since. One whose tip
-/// already has the result's tree is used as it is.
-fn place_result(root: &Path, branch: &str, head: &str) -> Result<(String, String), String> {
-    let tree = |commit: &str| {
-        git_line(
-            root,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("{commit}^{{tree}}"),
-            ],
-            &[],
-        )
-        .ok()
-        .filter(|tree| !tree.is_empty())
-    };
+/// by an earlier collection that they have built on since. Only one whose
+/// tip is this very commit is used: an earlier attempt at this collection
+/// made it. The same content in another commit is not enough, since the
+/// result names the branch for `take` and for pruning.
+fn place_result(root: &Path, branch: &str, head: &str) -> Result<String, String> {
     let mut refused = Vec::new();
     for name in [branch.to_string(), fallback_branch(branch)] {
         match resolve_commit(root, &format!("refs/heads/{name}")) {
-            Some(tip) if tip == head || tree(&tip).is_some_and(|t| Some(t) == tree(head)) => {
-                return Ok((name, tip));
-            }
+            Some(tip) if tip == head => return Ok(name),
             Some(_) => refused.push(format!(
-                "{name} exists and does not hold this result, so it was left as it is"
+                "{name} exists and is not this result, so it was left as it is"
             )),
             // Without `-f`: a branch made in the meantime is not moved.
             None => match git(root, &["branch", &name, head], &[]) {
-                Ok(_) => return Ok((name, head.to_string())),
+                Ok(_) => return Ok(name),
                 Err(e) => refused.push(e.trim().to_string()),
             },
         }
@@ -2219,12 +2215,14 @@ fn place_result(root: &Path, branch: &str, head: &str) -> Result<(String, String
     Err(refused.join("; "))
 }
 
-/// Whether `branch` holds what collecting `start`'s worktree gives: the
-/// worktree has nothing staged beyond its last commit, that commit changed
-/// something, and its tree is the tree of a commit on the branch since the
-/// base. So the branch was made by a collection of this worktree, and may
-/// have been built on since. A branch of that name with other content (one
-/// that was there before, say) does not count.
+/// Whether `branch` holds everything collecting `start`'s worktree would
+/// give: the worktree has no staged, unstaged or untracked change, its
+/// last commit changed something, and that commit's tree is the tree of a
+/// commit on the branch since the base. So the branch was made by a
+/// collection of this worktree, and may have been built on since. A branch
+/// of that name with other content (one that was there before, say) does
+/// not count, and neither does one made while the worktree still held work
+/// that was not committed.
 pub fn branch_holds_result(start: &DelegateStart, branch: &str) -> bool {
     let root = &start.repo_root;
     let (git_dir, work_tree) = (
@@ -2260,23 +2258,23 @@ pub fn branch_holds_result(start: &DelegateStart, branch: &str) -> bool {
     if tree_of(root, &start.base, &[]).is_none_or(|base| base == left) {
         return false;
     }
-    // Staged and not committed: a collection that stopped part way.
-    if git(
+    // Anything the last commit does not have is work no branch can hold
+    // yet. A status that cannot be read counts as such work. Files a
+    // collection leaves out on purpose (`worktree_copy` copies) show here
+    // too: collecting again then decides, and finds its own branch.
+    let clean = git(
         &start.worktree,
-        &["diff", "--cached", "--name-only", "HEAD"],
+        &["status", "--porcelain", "--untracked-files=all"],
         &envs,
     )
-    .is_ok_and(|staged| staged.trim().is_empty())
-    {
-        git(
+    .is_ok_and(|status| status.trim().is_empty());
+    clean
+        && git(
             root,
             &["log", "--format=%T", &format!("{}..{tip}", start.base)],
             &[],
         )
         .is_ok_and(|trees| trees.lines().any(|tree| tree.trim() == left))
-    } else {
-        false
-    }
 }
 
 /// The changes on a branch collection made before, for a server that
@@ -5161,10 +5159,24 @@ mod tests {
             "work\n"
         );
         assert!(branch_holds_result(&start, "secondo-j-taken"));
-        // Collecting again finds the branch it made and leaves it; so it
-        // does once the user has built on it.
+        // Collecting again finds the branch it made, by its tip.
         let again = collect_delegate(&start, "secondo/j-taken", "m", &diff).unwrap();
         assert_eq!(again, changes);
+        let result = changes.head.clone().unwrap();
+
+        // Work the branch never captured: it no longer holds the result,
+        // whether the work is untracked or an unstaged edit (#583).
+        std::fs::write(wt.join("later.txt"), "more\n").unwrap();
+        assert!(!branch_holds_result(&start, "secondo-j-taken"));
+        std::fs::remove_file(wt.join("later.txt")).unwrap();
+        assert!(branch_holds_result(&start, "secondo-j-taken"));
+        std::fs::write(wt.join("made.txt"), "work, edited\n").unwrap();
+        assert!(!branch_holds_result(&start, "secondo-j-taken"));
+        std::fs::write(wt.join("made.txt"), "work\n").unwrap();
+        assert!(branch_holds_result(&start, "secondo-j-taken"));
+
+        // A branch the user built on still holds the result, and is not
+        // moved back.
         let advanced = git_line(
             repo.path(),
             &[
@@ -5189,6 +5201,69 @@ mod tests {
         assert_eq!(
             git_line(repo.path(), &["rev-parse", "secondo-j-taken"], &[]).unwrap(),
             advanced
+        );
+
+        // A branch with the result's tree in another commit is not the
+        // result: it is not adopted, so its commits are never named for
+        // `take` or pruned.
+        run(repo.path(), &["branch", "-D", "secondo-j-taken"]);
+        let lookalike = git_line(
+            repo.path(),
+            &[
+                "commit-tree",
+                &format!("{result}^{{tree}}"),
+                "-p",
+                &start.base,
+                "-m",
+                "someone else's",
+            ],
+            &SNAPSHOT_IDENTITY,
+        )
+        .unwrap();
+        run(
+            repo.path(),
+            &["branch", "-f", "secondo/j-taken", &lookalike],
+        );
+        let placed = collect_delegate(&start, "secondo/j-taken", "m", &diff).unwrap();
+        assert_eq!(placed.branch.as_deref(), Some("secondo-j-taken"));
+        assert_eq!(placed.head.as_deref(), Some(result.as_str()));
+        assert_eq!(
+            git_line(repo.path(), &["rev-parse", "secondo/j-taken"], &[]).unwrap(),
+            lookalike
+        );
+        remove_worktree(&start.repo_root, &wt);
+    }
+
+    /// A result made as one commit on the base is the same commit each
+    /// time the worktree is collected, so a second attempt finds the
+    /// branch the first one made (#583).
+    #[test]
+    fn collecting_again_makes_the_same_squashed_commit() {
+        let repo = repo();
+        let (_s, job, wt) = scratch();
+        let mut start = prepare_delegate(repo.path(), None, true, &job, &wt).unwrap();
+        // A copied path makes the result one commit on the base.
+        start.copied = vec![PathBuf::from("copied.env")];
+        std::fs::write(wt.join("made.txt"), "work\n").unwrap();
+        let diff = job.join("diff.patch");
+        let first = collect_delegate(&start, "secondo/j-squash", "m", &diff).unwrap();
+        assert_eq!(first.branch.as_deref(), Some("secondo/j-squash"));
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let second = collect_delegate(&start, "secondo/j-squash", "m", &diff).unwrap();
+        assert_eq!(second.head, first.head);
+        assert_eq!(second.branch, first.branch);
+        assert_eq!(
+            git_line(repo.path(), &["rev-parse", "secondo/j-squash"], &[]).ok(),
+            first.head
+        );
+        assert!(
+            git(
+                repo.path(),
+                &["rev-parse", "--verify", "secondo-j-squash"],
+                &[]
+            )
+            .is_err(),
+            "a second branch was made"
         );
         remove_worktree(&start.repo_root, &wt);
     }

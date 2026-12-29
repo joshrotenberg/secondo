@@ -2499,6 +2499,82 @@ async fn orphaned_work_from_a_removed_linked_checkout_is_kept() {
     third.close().await;
 }
 
+/// A branch at the worktree's last commit does not hold work that was
+/// never committed: cleanup collects that work too, onto the fallback name,
+/// before it removes the worktree, and leaves the branch alone (#583).
+#[cfg(unix)]
+#[tokio::test]
+async fn cleanup_collects_work_a_branch_made_earlier_never_captured() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let slow = "#version codex-cli 0.177.4\n#write made.txt=partial work\n#sleep 60000\n";
+    let mut first = Server::start(dir.path(), &claude_script(), slow, &[]).await;
+    let (envelope, _, _) = first
+        .call(
+            "secondo_delegate",
+            json!({"task": "t", "workspace": work, "wait_seconds": 0}),
+        )
+        .await;
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    let worktree = dir.path().join("state/worktrees").join(&id);
+    for _ in 0..100 {
+        if worktree.join("made.txt").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(worktree.join("made.txt").exists());
+    signal(first.child.id().unwrap(), "-KILL");
+    first.child.wait().await.unwrap();
+    // A branch with the job's name at a commit of the worktree, and then
+    // work in the worktree that no commit has: an untracked file and an
+    // edit that is not staged.
+    let branch = format!("secondo/{id}");
+    git(&worktree, &["add", "-A"]);
+    git(&worktree, &["commit", "-q", "-m", "an earlier commit"]);
+    git(&worktree, &["branch", &branch, "HEAD"]);
+    let earlier = git(&work, &["rev-parse", &branch]);
+    std::fs::write(worktree.join("late.txt"), "not committed\n").unwrap();
+    std::fs::write(worktree.join("made.txt"), "edited later\n").unwrap();
+
+    let other = dir.path().join("second");
+    std::fs::create_dir_all(&other).unwrap();
+    let state = dir.path().join("state");
+    let env = [("SECONDO_STATE_DIR", state.to_str().unwrap())];
+    let second = Server::start(&other, &claude_script(), &codex_script(), &env).await;
+    second.close().await;
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET finished_at = finished_at - 7200000 WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    let mut third = Server::start(&other, &claude_script(), &codex_script(), &env).await;
+    for _ in 0..100 {
+        if !worktree.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!worktree.exists(), "cleanup left the worktree");
+    assert_eq!(git(&work, &["rev-parse", &branch]), earlier);
+    let fallback = format!("secondo-{id}");
+    assert_eq!(
+        git(&work, &["show", &format!("{fallback}:late.txt")]),
+        "not committed\n"
+    );
+    assert_eq!(
+        git(&work, &["show", &format!("{fallback}:made.txt")]),
+        "edited later\n"
+    );
+    let (envelope, _, _) = third
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert_eq!(envelope["result"]["branch"], fallback, "{envelope}");
+    third.close().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_branch_made_before_the_server_died_gets_its_patch_and_result() {

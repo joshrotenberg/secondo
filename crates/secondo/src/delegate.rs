@@ -600,7 +600,13 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
             }
             // Read after claiming: the claim names, after this job, the
             // owner found under the claim lock (#318).
-            let earlier = sup.worktree_owner(&wt);
+            // With no recorded job in the claim, the worktree is the
+            // chain's first job's, whose name it has, as cleanup takes it:
+            // a first job claims nothing, and may have kept its worktree
+            // because its work could not be collected (#583).
+            let earlier = sup
+                .worktree_owner(&wt)
+                .or_else(|| Some(c.chain_root.clone()));
             if wt.exists() {
                 // A leftover of a job that ended without removing it: its
                 // work is collected first, as cleanup would.
@@ -1207,9 +1213,9 @@ fn note_kept(envelope: &mut Envelope, worktree: &Path, why: &str) {
 }
 
 /// Run a job's own collection, and return whether it collected. A
-/// collector that panics counts as one that failed: the result says so and
-/// names the kept worktree like any other failure, instead of becoming an
-/// error with no path in it (#583).
+/// collector that panics fails the job, as it did when the supervisor
+/// caught the panic, but the result keeps what the backend returned and
+/// names the kept worktree like any other failed collection (#583).
 fn collect_or_keep(
     worktree: &Path,
     envelope: &mut Envelope,
@@ -1224,11 +1230,17 @@ fn collect_or_keep(
                 .map(|s| (*s).to_string())
                 .or_else(|| panic.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "no message".to_string());
-            note_kept(
-                envelope,
-                worktree,
-                &format!("the collector panicked: {why}"),
-            );
+            let why = format!("the collector panicked: {why}");
+            note_kept(envelope, worktree, &why);
+            envelope.ok = false;
+            if let Some(job) = &mut envelope.job {
+                job.state = secondo_core::JobState::Failed;
+            }
+            envelope.error = Some(ErrorInfo::new(
+                ErrorCode::Internal,
+                format!("collecting the result failed: {why}"),
+            ));
+            envelope.next_step = None;
             false
         }
     }
@@ -1487,16 +1499,32 @@ fn take_steps(start: &DelegateStart, commit: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
 
-    #[cfg(unix)]
-    /// A collector that panics leaves the kept worktree's path in the
-    /// result, as a failed collection does (#583).
+    /// A collector that panics fails the job and leaves the kept
+    /// worktree's path in the result, as a failed collection does (#583).
     #[test]
     fn a_collector_panic_names_the_kept_worktree() {
         let worktree = Path::new("state").join("worktrees").join("j-1");
-        let mut envelope = Envelope::error(ErrorInfo::new(ErrorCode::Internal, "fixture"));
-        envelope.result = Some(json!("the answer"));
+        // A backend run that succeeded.
+        let mut envelope: Envelope = serde_json::from_value(json!({
+            "ok": true,
+            "job": {
+                "id": "j-1", "kind": "delegate", "state": "completed", "backend": "codex",
+                "workspace": "/work", "resolved": {"sandbox": "workspace_write"}, "created_at": "2026-01-01T00:00:00Z"
+            },
+            "result": "the answer"
+        }))
+        .unwrap();
         let collected = collect_or_keep(&worktree, &mut envelope, |_| panic!("fixture panic"));
         assert!(!collected);
+        // The job did not complete: its work was not collected.
+        assert!(!envelope.ok);
+        assert_eq!(
+            envelope.job.as_ref().map(|job| job.state),
+            Some(secondo_core::JobState::Failed)
+        );
+        let error = envelope.error.as_ref().unwrap();
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(error.message.contains("fixture panic"), "{}", error.message);
         let result = envelope.result.as_ref().unwrap();
         assert_eq!(result["answer"], "the answer");
         assert_eq!(result[KEPT_WORKTREE], worktree.display().to_string());
@@ -1505,12 +1533,17 @@ mod tests {
             warning.starts_with(COLLECT_FAILED) && warning.contains("fixture panic"),
             "{warning}"
         );
+        // A collection that only fails leaves the job as the backend
+        // left it; the collector itself adds the warning.
+        let mut envelope = Envelope::running(envelope.job.clone().unwrap());
         assert!(collect_or_keep(&worktree, &mut envelope, |_| Ok(())));
         assert!(!collect_or_keep(&worktree, &mut envelope, |_| Err(
             "no".to_string()
         )));
+        assert!(envelope.ok && envelope.error.is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_continuation_prompt_names_the_worktree_as_resolved() {
         let dir = tempfile::tempdir().unwrap();
