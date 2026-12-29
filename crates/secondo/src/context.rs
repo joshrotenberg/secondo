@@ -339,20 +339,22 @@ pub(crate) fn resolve_continue(
     // A raw session ID goes into the backend CLI's arguments. One that
     // starts with `-` would be read there as an option, which only
     // `extra_args` may pass, and only when the user config allows them
-    // (#588).
-    if !secondo_backends::ask::valid_session_id(id) {
+    // (#588). The value as given is checked, not the trimmed one: a
+    // session ID with whitespace around it is not one a CLI emitted, and
+    // is refused like any other that is not.
+    if !secondo_backends::ask::valid_session_id(continue_from) {
         return Err(ErrorInfo::new(
             ErrorCode::InvalidArgument,
             "`continue_from` is not a secondo job ID (j-...) or a backend session ID: a session \
              ID holds only ASCII letters, digits, `-` and `_`, starts with a letter or digit, \
-             and is at most 128 characters long",
+             is at most 128 characters long, and has no whitespace around it",
         )
         .next_step(fresh()));
     }
     match requested {
         Some(backend) => Ok(Resume {
             backend,
-            session: id.to_string(),
+            session: continue_from.to_string(),
             workspace: None,
         }),
         _ => Err(ErrorInfo::new(

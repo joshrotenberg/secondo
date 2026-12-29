@@ -1640,6 +1640,13 @@ async fn continue_from_refuses_a_session_id_that_could_be_a_flag() {
             "--resume=abc",
             "abc --x",
             "abc\n--x",
+            // Whitespace around an ID that would pass without it: the
+            // value is checked as given, not trimmed first.
+            "abc\n",
+            " abc",
+            "abc ",
+            "\tabc\r\n",
+            "abc\u{a0}",
             "a=b",
             // Dashes that are not ASCII.
             "\u{2212}\u{2212}x",
