@@ -374,9 +374,15 @@ fn handle(host: Host) -> Option<String> {
             let tree = fingerprint_status(&top, &status)?;
             // A review of exactly this tree whose result this session
             // already got (#592). The gate's own record is left as it was.
+            // The target takes one more git call, made only for a session
+            // that has such a review.
             if db
-                .reviewed(host.as_str(), session_id, &tree_target(&top, &tree))
+                .reviewed_any(host.as_str(), session_id, TREE_PREFIX)
                 .unwrap_or(false)
+                && let Some(state) = tree_state(top.clone(), status.clone(), tree.clone())
+                && db
+                    .reviewed(host.as_str(), session_id, &state.target)
+                    .unwrap_or(false)
             {
                 return None;
             }
@@ -473,23 +479,199 @@ fn reviewed_target(record: &secondo_core::db::JobRecord) -> Option<&str> {
     let envelope = record.envelope.as_ref().filter(|e| e.ok)?;
     let result = envelope.result.as_ref()?;
     result.get("findings")?.as_array()?;
+    // The reviewer said it left files out, in part or whole.
+    match result.get("coverage_gaps") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Array(gaps)) if gaps.is_empty() => {}
+        Some(_) => return None,
+    }
+    // Secondo left files out, or cut the diff. The review does not name a
+    // target then; checked here too, from the same record.
+    let coverage = result.get("coverage")?;
+    if coverage.get("truncated")?.as_bool()?
+        || !coverage.get("files_skipped")?.as_array()?.is_empty()
+    {
+        return None;
+    }
     result.get(COVERS)?.as_str()
 }
 
-/// The working tree with fingerprint `tree` in the repository at `top`, as
-/// a review target.
-fn tree_target(top: &Path, tree: &str) -> String {
-    format!("tree:{tree}:{}", top.display())
+/// How a working-tree review target starts.
+const TREE_PREFIX: &str = "tree:";
+
+/// The working tree of one repository at one moment, as a review target.
+pub(crate) struct TreeState {
+    top: PathBuf,
+    /// `git status --porcelain=v1 -z --untracked-files=all`.
+    status: Vec<u8>,
+    /// [`fingerprint_status`] of `status`.
+    tree: String,
+    /// HEAD's commit, or `None` before the first commit.
+    head: Option<String>,
+    /// The target: equal for two moments only when the repository, HEAD,
+    /// the index, and the paths, types, modes and bytes of the changed
+    /// files are all equal.
+    pub(crate) target: String,
 }
 
-/// The working tree at `cwd` as a review target, or `None` when it is
-/// clean or git fails. The Stop hook computes its own with the same
-/// functions, so a review's target equals the hook's exactly when the tree
-/// has not changed.
-pub(crate) fn working_tree_target(cwd: &Path) -> Option<String> {
+/// The state of the working tree at `cwd`, or `None` when it is clean or
+/// git fails. The Stop hook builds its own from the same status and
+/// fingerprint it gates on, through [`tree_state`].
+pub(crate) fn working_tree_state(cwd: &Path) -> Option<TreeState> {
     let (top, status) = working_tree_status(cwd)?;
     let tree = fingerprint_status(&top, &status)?;
-    Some(tree_target(&top, &tree))
+    tree_state(top, status, tree)
+}
+
+/// [`TreeState`] for a status and its fingerprint. The fingerprint has the
+/// status letters and the bytes of the changed files. This adds what it
+/// leaves out and a review's diff depends on: HEAD, what is staged, and
+/// file modes, from `git status --porcelain=v2`, and the type and
+/// executable bit of each changed path, which that leaves out for an
+/// untracked file.
+fn tree_state(top: PathBuf, status: Vec<u8>, tree: String) -> Option<TreeState> {
+    let v2 = fingerprint_git(
+        &top,
+        &[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--untracked-files=all",
+        ],
+    )?;
+    let mut hasher = DefaultHasher::new();
+    let mut head = None;
+    let mut seen_head = false;
+    let mut records = v2.split(|b| *b == 0);
+    while let Some(record) = records.next() {
+        if let Some(oid) = record.strip_prefix(b"# branch.oid ") {
+            seen_head = true;
+            if oid != b"(initial)" {
+                head = Some(String::from_utf8_lossy(oid).into_owned());
+            }
+            record.hash(&mut hasher);
+        } else if record.starts_with(b"# ") {
+            // The branch name and its upstream: a fetch changes them, and
+            // no review depends on them.
+        } else {
+            record.hash(&mut hasher);
+            // A rename or copy is followed by the path it came from.
+            if record.starts_with(b"2 ")
+                && let Some(from) = records.next()
+            {
+                from.hash(&mut hasher);
+            }
+        }
+    }
+    if !seen_head {
+        return None;
+    }
+    path_kinds(&status, &top).hash(&mut hasher);
+    let target = format!(
+        "{TREE_PREFIX}{tree}:{:016x}:{}",
+        hasher.finish(),
+        top.display()
+    );
+    Some(TreeState {
+        top,
+        status,
+        tree,
+        head,
+        target,
+    })
+}
+
+impl TreeState {
+    /// Whether the review snapshot `snapshot`, checked out at `worktree`
+    /// and diffed against `base`, holds exactly this state: the same base,
+    /// the same set of changed paths, and for each the same type, mode and
+    /// bytes. A review covers the working tree only then. The snapshot is
+    /// compared itself, since the tree can change and change back around
+    /// the moment it is taken.
+    pub(crate) fn is_snapshot(&self, worktree: &Path, base: &str, snapshot: &str) -> bool {
+        // Before the first commit the base is the empty tree.
+        if self.head.as_deref().is_some_and(|head| head != base) {
+            return false;
+        }
+        if fingerprint_at(&self.top, &self.status, worktree).as_deref() != Some(&self.tree)
+            || path_kinds(&self.status, worktree) != path_kinds(&self.status, &self.top)
+        {
+            return false;
+        }
+        let Some(changed) = fingerprint_git(
+            &self.top,
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                base,
+                snapshot,
+                "--",
+            ],
+        ) else {
+            return false;
+        };
+        let mut in_snapshot: Vec<&[u8]> = changed
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .collect();
+        let mut in_status: Vec<&[u8]> = status_paths(&self.status)
+            .into_iter()
+            .flat_map(|(path, from)| std::iter::once(path).chain(from))
+            .collect();
+        in_snapshot.sort_unstable();
+        in_snapshot.dedup();
+        in_status.sort_unstable();
+        in_status.dedup();
+        in_snapshot == in_status
+    }
+}
+
+/// The paths a `git status --porcelain=v1 -z` listing names: each entry's
+/// path and, for a rename or copy, the path it came from.
+fn status_paths(status: &[u8]) -> Vec<(&[u8], Option<&[u8]>)> {
+    let mut paths = Vec::new();
+    let mut entries = status.split(|b| *b == 0).filter(|e| !e.is_empty());
+    while let Some(entry) = entries.next() {
+        let from = if entry.len() > 1 && (entry[0] == b'R' || entry[0] == b'C') {
+            entries.next()
+        } else {
+            None
+        };
+        if entry.len() > 3 {
+            paths.push((&entry[3..], from));
+        }
+    }
+    paths
+}
+
+/// The type and executable bit of each path `status` names, under `root`.
+/// No link is followed and nothing is opened.
+fn path_kinds(status: &[u8], root: &Path) -> Vec<u8> {
+    status_paths(status)
+        .into_iter()
+        .map(|(path, _)| {
+            let path = root.join(String::from_utf8_lossy(path).as_ref());
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                return 0;
+            };
+            let kind = metadata.file_type();
+            #[cfg(unix)]
+            let executable = kind.is_file()
+                && std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o100 != 0;
+            #[cfg(not(unix))]
+            let executable = false;
+            match (kind.is_file(), kind.is_symlink(), kind.is_dir()) {
+                (true, _, _) if executable => 1,
+                (true, _, _) => 2,
+                (_, true, _) => 3,
+                (_, _, true) => 4,
+                _ => 5,
+            }
+        })
+        .collect()
 }
 
 /// A commit, by its full ID, as a review target.
@@ -752,9 +934,14 @@ fn changed_lines(top: &Path) -> Option<u64> {
         };
         for name in untracked.split(|b| *b == 0).filter(|p| !p.is_empty()) {
             let path = top.join(String::from_utf8_lossy(name).as_ref());
-            let Ok(metadata) = std::fs::metadata(&path) else {
+            // Only a regular file is read: a link is not followed, and a
+            // link to a FIFO would block the read.
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
+            if !metadata.is_file() {
+                continue;
+            }
             let binary = attributes
                 .get(name)
                 .map(Vec::as_slice)
@@ -821,6 +1008,12 @@ fn tree_fingerprint(cwd: &Path) -> Option<String> {
 /// Combine status with the content of changed files so that another edit
 /// to an already changed file produces a new fingerprint.
 fn fingerprint_status(top: &Path, status: &[u8]) -> Option<String> {
+    fingerprint_at(top, status, top)
+}
+
+/// [`fingerprint_status`], reading the changed files under `root`: the
+/// repository itself, or a checkout of a snapshot of it.
+fn fingerprint_at(top: &Path, status: &[u8], root: &Path) -> Option<String> {
     let enabled = |name: &str| {
         fingerprint_git(top, &["config", "--bool", name])
             .is_some_and(|value| value.trim_ascii() == b"true")
@@ -857,16 +1050,41 @@ fn fingerprint_status(top: &Path, status: &[u8]) -> Option<String> {
         if entry.len() <= 3 {
             continue;
         }
-        let path = top.join(String::from_utf8_lossy(&entry[3..]).as_ref());
-        let contents = std::fs::File::open(&path).and_then(|file| {
-            let len = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
-            hash_file_contents(file, len, &mut buffer, &mut hasher)
-        });
+        let path = root.join(String::from_utf8_lossy(&entry[3..]).as_ref());
+        let contents = hash_path(&path, &mut buffer, &mut hasher);
         if contents.is_err() {
             0u8.hash(&mut hasher);
         }
     }
     Some(format!("{:016x}", hasher.finish()))
+}
+
+/// Hash what git would record for `path`: a regular file's bytes, or a
+/// symbolic link's target. A link is not followed and nothing else is
+/// opened: a link to a FIFO, or a FIFO, would block the open for good,
+/// in a hook until its time cap and in the server with no cap at all.
+fn hash_path(
+    path: &Path,
+    buffer: &mut [u8; FINGERPRINT_BUFFER_BYTES],
+    hasher: &mut DefaultHasher,
+) -> io::Result<()> {
+    let kind = std::fs::symlink_metadata(path)?.file_type();
+    if kind.is_symlink() {
+        let target = std::fs::read_link(path)?;
+        1u8.hash(hasher);
+        target.as_os_str().as_encoded_bytes().hash(hasher);
+        return Ok(());
+    }
+    if !kind.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    let len = usize::try_from(metadata.len()).map_err(io::Error::other)?;
+    hash_file_contents(file, len, buffer, hasher)
 }
 
 fn hash_file_contents(
@@ -949,6 +1167,150 @@ mod tests {
             hash_file_contents(bytes, len, &mut buffer, &mut new).unwrap();
             assert_eq!(new.finish(), old.finish(), "file length {len}");
         }
+    }
+
+    fn test_git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_WORK_TREE")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// A review covers the working tree only when its snapshot holds
+    /// exactly the tree: also when the tree changed and changed back around
+    /// the moment the snapshot was taken (#592).
+    #[test]
+    fn a_tree_is_a_snapshot_only_when_the_snapshot_holds_exactly_it() {
+        use secondo_core::git::{Target, prepare};
+
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        test_git(&work, &["init", "-q", "-b", "main"]);
+        test_git(&work, &["config", "core.autocrlf", "false"]);
+        std::fs::write(work.join("notes.txt"), "one\n").unwrap();
+        std::fs::write(work.join("old.txt"), "old\n").unwrap();
+        test_git(&work, &["add", "-A"]);
+        test_git(&work, &["commit", "-q", "-m", "first"]);
+        std::fs::write(work.join("notes.txt"), "two\n").unwrap();
+        std::fs::write(work.join("new.txt"), "new\n").unwrap();
+        std::fs::remove_file(work.join("old.txt")).unwrap();
+
+        let mut count = 0;
+        let mut snapshot = || {
+            count += 1;
+            let scratch = dir.path().join(format!("scratch-{count}"));
+            std::fs::create_dir_all(&scratch).unwrap();
+            let worktree = dir.path().join(format!("snapshot-{count}"));
+            prepare(&work, &Target::WorkingTree, &scratch, &worktree, u64::MAX).unwrap()
+        };
+        let state = || working_tree_state(&work).unwrap();
+        let holds = |p: &secondo_core::git::Prepared| {
+            state().is_snapshot(&p.worktree, &p.base, &p.snapshot)
+        };
+
+        let first = snapshot();
+        let target = state().target;
+        assert!(holds(&first));
+
+        // Bytes changed after the snapshot, then back.
+        std::fs::write(work.join("notes.txt"), "three\n").unwrap();
+        assert_ne!(state().target, target);
+        assert!(!holds(&first));
+        std::fs::write(work.join("notes.txt"), "two\n").unwrap();
+        assert_eq!(state().target, target);
+        assert!(holds(&first));
+
+        // The tree was something else at the snapshot and is back now: the
+        // targets before and after are equal, and the snapshot is not it.
+        std::fs::write(work.join("notes.txt"), "other\n").unwrap();
+        let other = snapshot();
+        std::fs::write(work.join("notes.txt"), "two\n").unwrap();
+        assert_eq!(state().target, target);
+        assert!(!holds(&other), "other bytes in the snapshot");
+
+        std::fs::write(work.join("extra.txt"), "extra\n").unwrap();
+        let more = snapshot();
+        std::fs::remove_file(work.join("extra.txt")).unwrap();
+        assert_eq!(state().target, target);
+        assert!(!holds(&more), "a path only the snapshot has");
+
+        std::fs::remove_file(work.join("new.txt")).unwrap();
+        let fewer = snapshot();
+        std::fs::write(work.join("new.txt"), "new\n").unwrap();
+        assert_eq!(state().target, target);
+        assert!(!holds(&fewer), "a path the snapshot lacks");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |m| {
+                std::fs::set_permissions(work.join("new.txt"), std::fs::Permissions::from_mode(m))
+                    .unwrap();
+            };
+            // An untracked file's mode is in no `git status` output.
+            mode(0o755);
+            assert_ne!(state().target, target);
+            assert!(!holds(&first), "an executable bit the snapshot lacks");
+            let executable = snapshot();
+            assert!(holds(&executable));
+            mode(0o644);
+            assert!(!holds(&executable));
+            assert_eq!(state().target, target);
+        }
+
+        // HEAD moved under the same changes: the snapshot's base is the
+        // old HEAD.
+        test_git(
+            &work,
+            &["commit", "-q", "--allow-empty", "--only", "-m", "x"],
+        );
+        assert_ne!(state().target, target);
+        assert!(!holds(&first));
+        assert!(holds(&snapshot()));
+    }
+
+    /// A link is hashed by its target and never followed, and nothing but
+    /// a regular file is opened, so a FIFO cannot block the fingerprint.
+    #[cfg(unix)]
+    #[test]
+    fn the_fingerprint_opens_only_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&pipe, &link).unwrap();
+        let mut buffer = [0; FINGERPRINT_BUFFER_BYTES];
+        let hash = |path: &Path, buffer: &mut [u8; FINGERPRINT_BUFFER_BYTES]| {
+            let mut hasher = DefaultHasher::new();
+            hash_path(path, buffer, &mut hasher).map(|()| hasher.finish())
+        };
+        assert!(hash(&pipe, &mut buffer).is_err());
+        let to_pipe = hash(&link, &mut buffer).unwrap();
+        // A link's hash is its target, not what the target holds.
+        let file = dir.path().join("file");
+        std::fs::write(&file, "text").unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let to_file = hash(&link, &mut buffer).unwrap();
+        assert_ne!(to_pipe, to_file);
+        std::fs::write(&file, "other text").unwrap();
+        assert_eq!(hash(&link, &mut buffer).unwrap(), to_file);
+        assert_ne!(hash(&file, &mut buffer).unwrap(), to_file);
+        assert_eq!(
+            path_kinds(b"?? link\0?? pipe\0?? file\0?? gone\0", dir.path()),
+            [3, 5, 2, 0]
+        );
     }
 
     #[test]

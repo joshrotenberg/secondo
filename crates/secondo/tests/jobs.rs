@@ -3965,9 +3965,23 @@ async fn stop_gate_still_asks_when_the_review_did_not_cover_the_tree() {
     let (out, _) = hook(dir.path(), "claude", &stop("s-real"), &[]);
     assert!(out.is_empty(), "{out}");
 
-    // Staged changes alone and a cut diff cover no hook's target.
+    // Staged changes alone, a cut diff, a review told what to look at and
+    // one with a file left out cover no hook's target.
     git(&work, &["add", "-A"]);
-    for extra in [json!({"target": "staged"}), json!({"max_diff_bytes": 1})] {
+    for extra in [
+        json!({"target": "staged"}),
+        json!({"max_diff_bytes": 1}),
+        json!({"focus": "only the first line"}),
+        json!({"target": "commit", "commit": "HEAD", "focus": "only the first line"}),
+        json!({"binary": true}),
+    ] {
+        if extra["binary"] == true {
+            std::fs::write(work.join("image.bin"), [0u8, 1, 2, 0]).unwrap();
+        }
+        let extra = match extra["binary"] == true {
+            true => json!({"target": "working_tree"}),
+            false => extra,
+        };
         let mut args = json!({"workspace": work, "backend": "codex"});
         args.as_object_mut()
             .unwrap()
@@ -3976,6 +3990,170 @@ async fn stop_gate_still_asks_when_the_review_did_not_cover_the_tree() {
         assert!(!is_error, "{partial}");
         assert!(partial["result"]["covers"].is_null(), "{partial}");
     }
+    server.close().await;
+}
+
+/// A reviewed tree is the same tree only with the same HEAD and file
+/// modes: a review's diff depends on both, and neither is in the status
+/// letters or the bytes of the changed files (#592).
+#[tokio::test]
+async fn stop_gate_asks_again_when_head_or_a_mode_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n{CODEX_REVIEW}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    std::fs::write(dir.path().join("config.toml"), GATE_ON).unwrap();
+    let stop = |session: &str| {
+        json!({"session_id": session, "cwd": work, "hook_event_name": "Stop",
+            "stop_hook_active": false})
+    };
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_review",
+            json!({"workspace": work, "target": "working_tree", "backend": "codex"}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    for session in ["s-same", "s-mode", "s-staged", "s-head"] {
+        hook(
+            dir.path(),
+            "claude",
+            &review_result_event(session, &work, &envelope),
+            &[],
+        );
+    }
+    let (out, _) = hook(dir.path(), "claude", &stop("s-same"), &[]);
+    assert!(out.is_empty(), "nothing changed: {out}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let notes = work.join("notes.txt");
+        std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (out, _) = hook(dir.path(), "claude", &stop("s-mode"), &[]);
+        assert!(out.contains("block"), "the file became executable: {out}");
+        std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    // A mode staged in the index, with the status letters left as they
+    // are: a new file staged, then marked executable there.
+    std::fs::write(work.join("tool.sh"), "echo\n").unwrap();
+    git(&work, &["add", "tool.sh"]);
+    let (staged, is_error, _) = server
+        .call(
+            "secondo_review",
+            json!({"workspace": work, "target": "working_tree", "backend": "codex"}),
+        )
+        .await;
+    assert!(!is_error, "{staged}");
+    hook(
+        dir.path(),
+        "claude",
+        &review_result_event("s-staged", &work, &staged),
+        &[],
+    );
+    hook(
+        dir.path(),
+        "claude",
+        &review_result_event("s-head", &work, &staged),
+        &[],
+    );
+    git(&work, &["update-index", "--chmod=+x", "tool.sh"]);
+    let (out, _) = hook(dir.path(), "claude", &stop("s-staged"), &[]);
+    assert!(out.contains("block"), "a mode staged in the index: {out}");
+    git(&work, &["update-index", "--chmod=-x", "tool.sh"]);
+
+    // HEAD moves under the same uncommitted changes.
+    git(
+        &work,
+        &["commit", "-q", "--allow-empty", "--only", "-m", "empty"],
+    );
+    let (out, _) = hook(dir.path(), "claude", &stop("s-head"), &[]);
+    assert!(out.contains("block"), "HEAD moved: {out}");
+    server.close().await;
+}
+
+/// A review whose reviewer says it left files out covered part of the
+/// tree, so the stop gate still asks (#592).
+#[tokio::test]
+async fn stop_gate_still_asks_after_a_review_with_coverage_gaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let findings = json!({
+        "verdict": "approve",
+        "summary": "The part I inspected looks consistent.",
+        "findings": [],
+        "coverage_gaps": [
+            {"path": "notes.txt", "status": "unexamined", "reason": "Time limit"},
+        ],
+    });
+    let codex = format!(
+        "#version codex-cli 0.177.4\n{}\n{}\n",
+        json!({"type": "item.completed", "item": {"type": "agent_message",
+            "phase": "final_answer", "text": findings.to_string()}}),
+        json!({"type": "turn.completed"})
+    );
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    std::fs::write(dir.path().join("config.toml"), GATE_ON).unwrap();
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_review",
+            json!({"workspace": work, "target": "working_tree", "backend": "codex"}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["state"], "completed", "{envelope}");
+    assert!(envelope["result"]["covers"].is_string(), "{envelope}");
+    assert_eq!(
+        envelope["result"]["coverage_gaps"][0]["path"], "notes.txt",
+        "{envelope}"
+    );
+    hook(
+        dir.path(),
+        "claude",
+        &review_result_event("s-1", &work, &envelope),
+        &[],
+    );
+    let stop = json!({"session_id": "s-1", "cwd": work, "hook_event_name": "Stop",
+        "stop_hook_active": false});
+    let (out, _) = hook(dir.path(), "claude", &stop, &[]);
+    assert!(out.contains("block"), "a partial review: {out}");
+    server.close().await;
+}
+
+/// An untracked link to a FIFO blocks neither a review nor the stop gate:
+/// no link is followed and only regular files are opened (#592).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_to_a_fifo_blocks_neither_a_review_nor_the_stop_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let made = std::process::Command::new("mkfifo")
+        .arg(dir.path().join("pipe"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    std::os::unix::fs::symlink(dir.path().join("pipe"), work.join("link")).unwrap();
+    let codex = format!("#version codex-cli 0.177.4\n{CODEX_REVIEW}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    std::fs::write(dir.path().join("config.toml"), GATE_ON).unwrap();
+    let review = server.call(
+        "secondo_review",
+        json!({"workspace": work, "target": "working_tree", "backend": "codex"}),
+    );
+    let (envelope, is_error, _) = tokio::time::timeout(Duration::from_secs(60), review)
+        .await
+        .expect("the review waited on the FIFO");
+    assert!(!is_error, "{envelope}");
+    // The link is left out of the diff, so the review names no target.
+    assert!(envelope["result"]["covers"].is_null(), "{envelope}");
+    let stop = json!({"session_id": "s-1", "cwd": work, "hook_event_name": "Stop",
+        "stop_hook_active": false});
+    let (out, ok) = hook(dir.path(), "claude", &stop, &[]);
+    assert!(
+        ok && out.contains("block"),
+        "the hook ran out of time: {out}"
+    );
     server.close().await;
 }
 

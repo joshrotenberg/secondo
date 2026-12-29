@@ -719,6 +719,22 @@ impl Db {
         })
     }
 
+    /// Whether this host session has any reviewed target that starts with
+    /// `prefix`, so a hook can skip the work of naming its own target.
+    pub fn reviewed_any(&self, host: &str, session_id: &str, prefix: &str) -> DbResult<bool> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM reviewed_targets
+                 WHERE host = ?1 AND session_id = ?2
+                   AND substr(target, 1, length(?3)) = ?3",
+                params![host, session_id, prefix],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .map_err(err)
+        })
+    }
+
     /// Leave a review suggestion for the session's next prompt (note mode).
     pub fn set_stop_note(&self, host: &str, session_id: &str) -> DbResult<()> {
         self.with(|c| {
@@ -1945,6 +1961,10 @@ mod tests {
         assert!(!db.reviewed("claude", "s-1", "tree:b").unwrap());
         assert!(!db.reviewed("claude", "s-2", "tree:a").unwrap());
         assert!(!db.reviewed("codex", "s-1", "tree:a").unwrap());
+        assert!(db.reviewed_any("claude", "s-1", "tree:").unwrap());
+        assert!(db.reviewed_any("claude", "s-1", "commit:").unwrap());
+        assert!(!db.reviewed_any("claude", "s-1", "branch:").unwrap());
+        assert!(!db.reviewed_any("claude", "s-2", "tree:").unwrap());
         // The gate's own record is untouched.
         assert!(!db.take_stop_gate("claude", "s-1", 6, 1000, "t").unwrap());
         // Old records go when a new one is written.

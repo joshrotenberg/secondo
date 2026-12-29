@@ -99,19 +99,28 @@ No hook asks for a review whose result the session already has. When a
 the `PostToolUse` hook records for that session what the review covered,
 read from secondo's own record of the job:
 
-- for `working_tree`, the repository and a fingerprint of the uncommitted
-  changes, taken when the review starts, by the code the stop gate uses;
+- for `working_tree`, the repository, HEAD, what is staged, and the paths,
+  types, modes and bytes of the changed files, by the code the stop gate
+  uses. It is recorded only when the tree is the same before and after the
+  review's snapshot is taken and the snapshot holds exactly that tree: the
+  same base, the same changed paths, and for each the same type, mode and
+  bytes;
 - for `commit`, the commit;
 - for `branch`, HEAD and its merge base with the base.
 
-The stop gate then skips a tree with that fingerprint, the commit trigger
-skips that commit, and the pull request trigger skips that head and merge
-base. Nothing else is skipped:
+The stop gate then skips a tree in that state, the commit trigger skips that
+commit, and the pull request trigger skips that head and merge base. When
+in doubt nothing is recorded, which costs one more request. Nothing else is
+skipped:
 
 - a review that failed, was cancelled, timed out or returned no findings
-  list covers nothing, and neither does one whose diff was cut at
-  `max_diff_bytes`, or a review of staged changes alone;
-- an edit made while the review ran, or after it, changes the fingerprint;
+  list covers nothing;
+- neither does a partial one: a diff cut at `max_diff_bytes`, a file left
+  out of the diff (binary, symlink, submodule), a reviewer that reports
+  `coverage_gaps`, a review given a `focus`, or one of staged changes alone;
+- an edit made while the review ran, or after it, is another tree, and so
+  is the same tree after HEAD moved, a file mode changed or the index
+  changed;
 - another session, and the same session after `/clear`, is asked as before;
 - a working-tree review does not stand for the commit made from it, and a
   commit review does not stand for the pull request.
