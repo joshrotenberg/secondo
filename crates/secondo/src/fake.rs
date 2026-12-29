@@ -16,8 +16,12 @@
 //!   (write `<text>` and a newline to `<path>`, relative to the working
 //!   directory, as a backend editing files would), and `#copy <from>=<to>`
 //!   (copy a file, so a test can see what the run could read),
-//!   `#rename <from>=<to>` (rename a file relative to the working directory), and
-//!   `#stdout-file <name>` (copy a sibling fixture file to stdout as bytes).
+//!   `#rename <from>=<to>` (rename a file relative to the working directory),
+//!   `#stdout-file <name>` (copy a sibling fixture file to stdout as bytes),
+//!   `#hold` (like `#child`, but the grandchild inherits stdout and stderr
+//!   and so holds them open after this process exits), `#hold-detached`
+//!   (the same, in a process group of its own on Unix), and `#signal <n>`
+//!   (on Unix, send this process signal `n`).
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -110,6 +114,35 @@ pub fn run(script: &Path) -> ExitCode {
         } else if line == "#hang" {
             let _ = out.flush();
             std::thread::sleep(Duration::from_secs(600));
+        } else if line == "#hold" || line == "#hold-detached" {
+            let _ = out.flush();
+            if let Ok(exe) = std::env::current_exe() {
+                let mut command = std::process::Command::new(exe);
+                command
+                    .arg("--fake-sleep")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::inherit())
+                    .stderr(std::process::Stdio::inherit());
+                #[cfg(unix)]
+                if line == "#hold-detached" {
+                    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+                }
+                if let Ok(child) = command.spawn() {
+                    let _ = std::fs::write(script.with_extension("child"), child.id().to_string());
+                }
+            }
+        } else if let Some(signal) = line.strip_prefix("#signal ") {
+            let _ = out.flush();
+            #[cfg(unix)]
+            {
+                let _ = std::process::Command::new("kill")
+                    .arg(format!("-{}", signal.trim()))
+                    .arg(std::process::id().to_string())
+                    .status();
+                std::thread::sleep(Duration::from_secs(600));
+            }
+            #[cfg(not(unix))]
+            let _ = signal;
         } else if line == "#child" {
             if let Ok(exe) = std::env::current_exe()
                 && let Ok(child) = std::process::Command::new(exe)

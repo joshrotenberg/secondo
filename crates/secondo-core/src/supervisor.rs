@@ -27,6 +27,11 @@ const STDERR_TAIL_BYTES: usize = 4096;
 const KILL_GRACE: Duration = Duration::from_secs(5);
 /// How long to wait for the process to exit after it closes stdout.
 const EXIT_GRACE: Duration = Duration::from_secs(10);
+/// How long stdout is read after the backend has exited. What the backend
+/// wrote is already in the pipe and is read at once; the wait is for a
+/// process it left holding the pipe open, which is killed with the
+/// backend's group but may be in a group of its own (#590).
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// Turns a backend's output into a result. One per job.
 pub trait OutputParser: Send + 'static {
@@ -36,6 +41,13 @@ pub trait OutputParser: Send + 'static {
 
     /// The backend session, once the output has named it.
     fn session(&self) -> Option<SessionInfo>;
+
+    /// Whether the output has reached the event that ends a run, so the
+    /// result is whole. A backend stopped for a timeout after that point
+    /// has still produced its result (#590).
+    fn complete(&self) -> bool {
+        false
+    }
 
     /// Called once, after the process has exited or been stopped.
     fn finish(self: Box<Self>, exit: &Exit) -> Parsed;
@@ -1368,21 +1380,26 @@ impl Supervisor {
                 let _ = stdin.shutdown().await;
             });
         }
+        // Shared, so the tail is still there when a process the backend
+        // left behind keeps stderr open and the reader is given up on.
+        let stderr_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
         let stderr_task = tree.child.stderr.take().map(|mut stderr| {
+            let tail = Arc::clone(&stderr_bytes);
             tokio::spawn(async move {
-                let mut tail: Vec<u8> = Vec::new();
                 let mut buf = [0u8; 4096];
                 while let Ok(n) = stderr.read(&mut buf).await {
                     if n == 0 {
                         break;
                     }
+                    let mut tail = tail
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     tail.extend_from_slice(&buf[..n]);
                     if tail.len() > STDERR_TAIL_BYTES * 2 {
-                        tail.drain(..tail.len() - STDERR_TAIL_BYTES);
+                        let cut = tail.len() - STDERR_TAIL_BYTES;
+                        tail.drain(..cut);
                     }
                 }
-                let start = tail.len().saturating_sub(STDERR_TAIL_BYTES);
-                String::from_utf8_lossy(&tail[start..]).into_owned()
             })
         });
 
@@ -1393,30 +1410,91 @@ impl Supervisor {
         let mut stopped = None;
         let mut parser_panicked = false;
         let mut invalid_stdout_lines = 0;
+        // The backend's exit status, once it has exited by itself.
+        let mut exited: Option<std::process::ExitStatus> = None;
+        // Set when the backend exits before its stdout closes: stdout is
+        // read until then, and no longer.
+        let mut drain_until: Option<tokio::time::Instant> = None;
+        let mut drain_cut = false;
+        let mut wait_failed = false;
         if let Some(stdout) = tree.child.stdout.take() {
             let mut stdout = BufReader::new(stdout);
+            // Cleared only after a line is used: a read that another arm
+            // of the select interrupts leaves its bytes here, and the next
+            // read goes on from them.
             let mut line = Vec::new();
             loop {
-                line.clear();
-                let next = tokio::select! {
-                    biased;
-                    _ = cancel.notified() => {
-                        stopped = Some(StopReason::Cancelled);
-                        break;
+                let mut last = false;
+                if let Some(until) = drain_until {
+                    // The backend has exited: neither the job timeout nor
+                    // the idle timeout applies to it any more.
+                    tokio::select! {
+                        biased;
+                        _ = cancel.notified() => {
+                            stopped = Some(StopReason::Cancelled);
+                            last = true;
+                        }
+                        next = tokio::time::timeout_at(until, stdout.read_until(b'\n', &mut line)) => match next {
+                            Err(_) => {
+                                drain_cut = true;
+                                last = true;
+                            }
+                            Ok(Ok(0) | Err(_)) => last = true,
+                            Ok(Ok(_)) => {}
+                        },
                     }
-                    _ = tokio::time::sleep_until(deadline) => {
-                        stopped = Some(StopReason::Timeout);
-                        break;
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.notified() => {
+                            stopped = Some(StopReason::Cancelled);
+                            last = true;
+                        }
+                        // The job ends when the backend exits, not when
+                        // its stdout closes: a process it started can hold
+                        // the pipe open long after (#590). Before the read,
+                        // which a process that keeps writing would always
+                        // win; the lines not yet read are read below.
+                        // Before the timeout too: a backend that has
+                        // exited by itself was not stopped for one, even
+                        // when both are seen at once, as after the machine
+                        // slept.
+                        status = tree.child.wait(), if !wait_failed => {
+                            match status {
+                                Ok(status) => {
+                                    exited = Some(status);
+                                    // Kills what the backend left in its
+                                    // group, a holder of stdout included.
+                                    // Once, and now: the group's ID is free
+                                    // for another process afterwards.
+                                    tree.reap();
+                                    // Waited on, so the PID may go to
+                                    // another process (#397).
+                                    let _ = self.db.clear_pid(&info.id);
+                                    drain_until = Some(tokio::time::Instant::now() + DRAIN_GRACE);
+                                }
+                                Err(_) => wait_failed = true,
+                            }
+                            continue;
+                        }
+                        _ = tokio::time::sleep_until(deadline) => {
+                            stopped = Some(StopReason::Timeout);
+                            last = true;
+                        }
+                        next = tokio::time::timeout(self.idle_timeout(), stdout.read_until(b'\n', &mut line)) => match next {
+                            Err(_) => {
+                                stopped = Some(StopReason::Idle);
+                                last = true;
+                            }
+                            Ok(Ok(0) | Err(_)) => last = true,
+                            Ok(Ok(_)) => {}
+                        },
                     }
-                    next = tokio::time::timeout(self.idle_timeout(), stdout.read_until(b'\n', &mut line)) => next,
-                };
-                match next {
-                    Err(_) => {
-                        stopped = Some(StopReason::Idle);
-                        break;
-                    }
-                    Ok(Ok(0) | Err(_)) => break,
-                    Ok(Ok(_)) => {}
+                }
+                // On the way out, bytes with no newline yet are a line too:
+                // output is never dropped.
+                if last && line.is_empty() {
+                    break;
                 }
                 // Keep the old CRLF and trailing newline handling, but save
                 // the bytes even when the line cannot be parsed.
@@ -1428,46 +1506,75 @@ impl Supervisor {
                     let _ = file.write_all(bytes).await;
                     let _ = file.write_all(b"\n").await;
                 }
-                let Ok(line) = std::str::from_utf8(bytes) else {
-                    invalid_stdout_lines += 1;
-                    continue;
-                };
-                let parsed = catch_unwind(AssertUnwindSafe(|| {
-                    if let Some(message) = parser.line(line) {
-                        let _ = progress.send(Some(message));
+                match std::str::from_utf8(bytes) {
+                    Err(_) => invalid_stdout_lines += 1,
+                    Ok(text) => {
+                        let parsed = catch_unwind(AssertUnwindSafe(|| {
+                            if let Some(message) = parser.line(text) {
+                                let _ = progress.send(Some(message));
+                            }
+                            if let Ok(mut s) = session.lock()
+                                && s.is_none()
+                            {
+                                *s = parser.session();
+                            }
+                        }));
+                        if parsed.is_err() {
+                            parser_panicked = true;
+                            break;
+                        }
                     }
-                    if let Ok(mut s) = session.lock()
-                        && s.is_none()
-                    {
-                        *s = parser.session();
-                    }
-                }));
-                if parsed.is_err() {
-                    parser_panicked = true;
+                }
+                line.clear();
+                if last {
                     break;
                 }
             }
         }
 
-        let mut code = None;
-        if stopped.is_none() && !parser_panicked {
-            let remaining = deadline
-                .saturating_duration_since(tokio::time::Instant::now())
-                .min(EXIT_GRACE);
+        // Set when the backend closed its stdout and then did not exit in
+        // `EXIT_GRACE`, with the job timeout still ahead.
+        let mut closed_without_exit = false;
+        if exited.is_none() && stopped.is_none() && !parser_panicked {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = left.min(EXIT_GRACE);
             tokio::select! {
                 biased;
                 _ = cancel.notified() => stopped = Some(StopReason::Cancelled),
                 status = tokio::time::timeout(remaining, tree.child.wait()) => match status {
-                    Ok(Ok(status)) => code = status.code(),
+                    Ok(Ok(status)) => exited = Some(status),
                     Ok(Err(_)) => {}
-                    Err(_) => stopped = Some(StopReason::Timeout),
+                    Err(_) => {
+                        stopped = Some(StopReason::Timeout);
+                        closed_without_exit = left > EXIT_GRACE;
+                    }
                 }
             }
         }
-        if stopped.is_some() || parser_panicked {
-            tree.kill(KILL_GRACE).await;
+        // A backend stopped for a timeout after it wrote the event that
+        // ends its run has produced its result: the job is that result,
+        // not a timeout (#590). A cancelled job stays cancelled.
+        let mut stopped_after_result = None;
+        if !parser_panicked && let Some(reason @ (StopReason::Idle | StopReason::Timeout)) = stopped
+        {
+            match catch_unwind(AssertUnwindSafe(|| parser.complete())) {
+                Ok(true) => {
+                    stopped_after_result = Some(reason);
+                    stopped = None;
+                }
+                Ok(false) => {}
+                Err(_) => parser_panicked = true,
+            }
         }
-        tree.reap();
+        // Where the backend exited in the loop above, its group is already
+        // killed, and is not signalled again: by now its ID may belong to
+        // another process.
+        if drain_until.is_none() {
+            if stopped.is_some() || stopped_after_result.is_some() || parser_panicked {
+                tree.kill(KILL_GRACE).await;
+            }
+            tree.reap();
+        }
         // Waited on: the PID may now go to another process, which cleanup
         // would take for this backend still running (#397).
         if matches!(tree.child.try_wait(), Ok(Some(_))) {
@@ -1476,14 +1583,37 @@ impl Supervisor {
         if let Some(file) = log.as_mut() {
             let _ = file.flush().await;
         }
+        // The exit code of a backend that exited by itself. One that
+        // secondo stopped has none to report.
+        let code = if stopped.is_none() && stopped_after_result.is_none() {
+            exited.and_then(|status| status.code())
+        } else {
+            None
+        };
+        #[cfg(unix)]
+        let signal = if stopped.is_none() && stopped_after_result.is_none() {
+            exited.and_then(|status| std::os::unix::process::ExitStatusExt::signal(&status))
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        let signal: Option<i32> = None;
 
-        let stderr_tail = match stderr_task {
-            Some(task) => tokio::time::timeout(Duration::from_secs(2), task)
+        if let Some(task) = stderr_task {
+            let mut task = task;
+            if tokio::time::timeout(Duration::from_secs(2), &mut task)
                 .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default(),
-            None => String::new(),
+                .is_err()
+            {
+                task.abort();
+            }
+        }
+        let stderr_tail = {
+            let tail = stderr_bytes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let start = tail.len().saturating_sub(STDERR_TAIL_BYTES);
+            String::from_utf8_lossy(&tail[start..]).into_owned()
         };
         let exit = Exit {
             code,
@@ -1531,6 +1661,37 @@ impl Supervisor {
                 "skipped {invalid_stdout_lines} {unit} of backend stdout with invalid UTF-8"
             ));
         }
+        if let Some(signal) = signal {
+            parsed
+                .warnings
+                .push(format!("the backend process was ended by signal {signal}"));
+        }
+        if drain_cut {
+            parsed.warnings.push(format!(
+                "a process the backend started still held its output open {} seconds after the \
+                 backend exited; output after that was not read, and that process may still be \
+                 running",
+                DRAIN_GRACE.as_secs()
+            ));
+        }
+        match stopped_after_result {
+            Some(StopReason::Idle) => parsed.warnings.push(format!(
+                "the backend wrote its final result but did not exit; it was stopped after {} \
+                 seconds without output",
+                self.idle_timeout().as_secs()
+            )),
+            Some(_) if closed_without_exit => parsed.warnings.push(format!(
+                "the backend wrote its final result and closed its output but did not exit; it \
+                 was stopped after {} seconds",
+                EXIT_GRACE.as_secs()
+            )),
+            Some(_) => parsed.warnings.push(format!(
+                "the backend wrote its final result but did not exit; it was stopped at the \
+                 job's {} second timeout",
+                req.timeout.as_secs()
+            )),
+            None => {}
+        }
         let state = match stopped {
             Some(StopReason::Cancelled) => {
                 // A server shutting down cancels its jobs: say so, so a host
@@ -1550,13 +1711,19 @@ impl Supervisor {
                 JobState::Cancelled
             }
             Some(StopReason::Timeout) => {
-                parsed.error = Some(ErrorInfo::new(
-                    ErrorCode::JobTimeout,
+                let message = if closed_without_exit {
+                    format!(
+                        "the backend closed its output but did not exit within {} seconds, and \
+                         was stopped; any partial output is included",
+                        EXIT_GRACE.as_secs()
+                    )
+                } else {
                     format!(
                         "the job hit its {} second timeout; any partial output is included",
                         req.timeout.as_secs()
-                    ),
-                ));
+                    )
+                };
+                parsed.error = Some(ErrorInfo::new(ErrorCode::JobTimeout, message));
                 JobState::TimedOut
             }
             Some(StopReason::Idle) => {

@@ -998,6 +998,10 @@ impl OutputParser for NoSession {
         None
     }
 
+    fn complete(&self) -> bool {
+        self.0.complete()
+    }
+
     fn finish(self: Box<Self>, exit: &Exit) -> Parsed {
         let mut parsed = self.0.finish(exit);
         parsed.session = None;
@@ -1727,6 +1731,10 @@ impl OutputParser for ClaudeParser {
             })
     }
 
+    fn complete(&self) -> bool {
+        self.result.is_some()
+    }
+
     fn finish(self: Box<Self>, exit: &Exit) -> Parsed {
         let session = self.session();
         let kept = self.session_id.clone().filter(|_| self.resumed);
@@ -1958,6 +1966,10 @@ impl OutputParser for CodexParser {
         })
     }
 
+    fn complete(&self) -> bool {
+        self.finished
+    }
+
     fn finish(self: Box<Self>, exit: &Exit) -> Parsed {
         let session = self.session();
         let mut parsed = Parsed {
@@ -2032,6 +2044,37 @@ mod tests {
 
     fn feed(parser: &mut dyn OutputParser, text: &str) -> Vec<String> {
         text.lines().filter_map(|l| parser.line(l)).collect()
+    }
+
+    /// A parser says its output is complete only from the event that ends
+    /// a run, so a backend stopped later still has its result (#590).
+    #[test]
+    fn a_parser_is_complete_from_the_event_that_ends_the_run() {
+        let cut = |text: &str, event: &str| {
+            let at = text
+                .lines()
+                .position(|l| serde_json::from_str::<Value>(l).is_ok_and(|v| v["type"] == event))
+                .unwrap();
+            let before: Vec<&str> = text.lines().take(at).collect();
+            before.join("\n")
+        };
+        let mut claude = ClaudeParser::new(None, vec![], Shape::Answer);
+        assert!(!claude.complete());
+        feed(&mut claude, &cut(CLAUDE, "result"));
+        assert!(!claude.complete(), "before the result event");
+        feed(&mut claude, CLAUDE);
+        assert!(claude.complete());
+
+        let mut codex = CodexParser::new(vec![], Shape::Answer);
+        assert!(!codex.complete());
+        feed(&mut codex, &cut(CODEX, "turn.completed"));
+        feed(&mut codex, CODEX);
+        assert!(codex.complete());
+        // The wrapper that drops the session passes it through.
+        let mut wrapped = NoSession(Box::new(CodexParser::new(vec![], Shape::Answer)));
+        assert!(!wrapped.complete());
+        feed(&mut wrapped, CODEX);
+        assert!(wrapped.complete());
     }
 
     #[test]

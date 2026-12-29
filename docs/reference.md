@@ -170,6 +170,16 @@ sweep first waits 5 s, so it does
 not cut short a guard already stopping the group, and a continuation cannot
 take a failed job's worktree while its backend is still running.
 
+A job ends when its backend process exits, not when its output closes. A
+process the backend started that still holds the output open is killed with
+the backend's process group (the Job Object on Windows). Output is read for
+up to 2 s after the exit; a process in a group of its own on Unix can keep
+the output open past that, and the result then carries a warning. The job
+reports the backend's exit code, and a warning names the signal when one
+ended it. A backend stopped by the job timeout or the inactivity watchdog
+after it wrote its final result is `completed` with that result and a
+warning, not `job_timeout`.
+
 Every server sweeps for the running jobs of servers that are gone and marks
 them `failed`. A server is gone when its process has exited, or when it has
 sent no heartbeat for 90 s. On Unix a server with no heartbeat for 90 s is
