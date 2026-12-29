@@ -45,6 +45,23 @@ CREATE TABLE IF NOT EXISTS sessions (
     ended_at INTEGER,
     PRIMARY KEY (host, session_id)
 );
+CREATE TABLE IF NOT EXISTS delegate_collections (
+    job_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    nonce TEXT NOT NULL UNIQUE,
+    server_id TEXT NOT NULL,
+    worktree TEXT NOT NULL,
+    git_dir TEXT NOT NULL,
+    head TEXT NOT NULL,
+    index_id TEXT NOT NULL,
+    files TEXT NOT NULL,
+    ref TEXT,
+    commit_id TEXT,
+    source TEXT,
+    done INTEGER NOT NULL DEFAULT 0,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (job_id, generation)
+);
 CREATE TABLE IF NOT EXISTS stop_gates (
     host TEXT NOT NULL,
     session_id TEXT NOT NULL,
@@ -569,13 +586,18 @@ impl Db {
         };
         let info_json = serde_json::to_string(job).map_err(|e| e.to_string())?;
         let env_json = serde_json::to_string(envelope).map_err(|e| e.to_string())?;
+        let generation = collection_generation(envelope);
         self.with(|c| {
-            c.execute(
+            let tx = c
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(err)?;
+            fence_collection(&tx, &job.id, generation)?;
+            tx.execute(
                 "UPDATE jobs SET state = ?2, finished_at = ?3, info = ?4, envelope = ?5 WHERE id = ?1",
                 params![job.id, job.state.as_str(), now, info_json, env_json],
             )
             .map_err(err)?;
-            Ok(())
+            tx.commit().map_err(err)
         })
     }
 
@@ -1030,17 +1052,185 @@ impl Db {
     /// branch it made gets the full branch TTL.
     pub fn replace_envelope(&self, id: &str, envelope: &Envelope, now: i64) -> DbResult<()> {
         let env_json = serde_json::to_string(envelope).map_err(|e| e.to_string())?;
+        let generation = collection_generation(envelope);
         self.with(|c| {
-            // A branch collected late is pruned like any other.
-            c.execute(
+            let tx = c
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(err)?;
+            fence_collection(&tx, id, generation)?;
+            tx.execute(
                 "UPDATE jobs SET envelope = ?2, branch_pruned = 0, finished_at = ?3 WHERE id = ?1",
                 params![id, env_json, now],
             )
-            .map(|_| ())
-            .map_err(err)
+            .map_err(err)?;
+            tx.commit().map_err(err)
         })
     }
 
+    /// Record a delegate collection before its ref is created: the
+    /// worktree and what it held, and the ref and commits this attempt is
+    /// about to publish. Returns the generation, one more than the job's
+    /// last. A nonce is never recorded twice.
+    pub fn begin_collection(&self, intent: &CollectionIntent, now: i64) -> DbResult<i64> {
+        self.with(|c| {
+            let tx = c
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(err)?;
+            let generation: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(generation), 0) + 1 FROM delegate_collections
+                     WHERE job_id = ?1",
+                    params![intent.job_id],
+                    |row| row.get(0),
+                )
+                .map_err(err)?;
+            tx.execute(
+                "INSERT INTO delegate_collections
+                 (job_id, generation, nonce, server_id, worktree, git_dir, head, index_id,
+                  files, ref, commit_id, source, done, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, ?13)",
+                params![
+                    intent.job_id,
+                    generation,
+                    intent.nonce,
+                    intent.server_id,
+                    intent.worktree,
+                    intent.git_dir,
+                    intent.head,
+                    intent.index_id,
+                    intent.files,
+                    intent.reference,
+                    intent.commit,
+                    intent.source,
+                    now
+                ],
+            )
+            .map_err(err)?;
+            tx.commit().map_err(err)?;
+            Ok(generation)
+        })
+    }
+
+    /// A job's delegate collections, oldest first.
+    pub fn collections(&self, job_id: &str) -> DbResult<Vec<CollectionRecord>> {
+        self.with(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT job_id, nonce, server_id, worktree, git_dir, head, index_id, files,
+                            ref, commit_id, source, generation, done
+                     FROM delegate_collections WHERE job_id = ?1 ORDER BY generation",
+                )
+                .map_err(err)?;
+            let rows = stmt
+                .query_map(params![job_id], |row| {
+                    Ok(CollectionRecord {
+                        intent: CollectionIntent {
+                            job_id: row.get(0)?,
+                            nonce: row.get(1)?,
+                            server_id: row.get(2)?,
+                            worktree: row.get(3)?,
+                            git_dir: row.get(4)?,
+                            head: row.get(5)?,
+                            index_id: row.get(6)?,
+                            files: row.get(7)?,
+                            reference: row.get(8)?,
+                            commit: row.get(9)?,
+                            source: row.get(10)?,
+                        },
+                        generation: row.get(11)?,
+                        done: row.get::<_, i64>(12)? != 0,
+                    })
+                })
+                .map_err(err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(err)
+        })
+    }
+
+    /// A job's last delegate collection.
+    pub fn latest_collection(&self, job_id: &str) -> DbResult<Option<CollectionRecord>> {
+        Ok(self.collections(job_id)?.pop())
+    }
+}
+
+/// What a delegate collection is about to publish, recorded first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionIntent {
+    /// The job.
+    pub job_id: String,
+    /// Chosen by this attempt, and part of its ref's name.
+    pub nonce: String,
+    /// The server that made the attempt.
+    pub server_id: String,
+    /// The worktree collected.
+    pub worktree: String,
+    /// Its git directory.
+    pub git_dir: String,
+    /// The worktree's `HEAD` commit when it was captured.
+    pub head: String,
+    /// What its index held then.
+    pub index_id: String,
+    /// The tree of its files then.
+    pub files: String,
+    /// The ref to create, if the run changed anything.
+    pub reference: Option<String>,
+    /// The result commit the ref is to point at.
+    pub commit: Option<String>,
+    /// The commit that holds what the result leaves out.
+    pub source: Option<String>,
+}
+
+/// A recorded delegate collection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionRecord {
+    /// What was recorded before the ref was created.
+    pub intent: CollectionIntent,
+    /// Its number among the job's collections, from 1.
+    pub generation: i64,
+    /// Whether its verified result was stored.
+    pub done: bool,
+}
+
+/// The generation of the delegate collection an envelope's result names.
+fn collection_generation(envelope: &Envelope) -> Option<i64> {
+    envelope.result.as_ref()?["collection"]["generation"].as_i64()
+}
+
+/// Refuse to store a result made by a collection that is no longer the
+/// job's last: another server has collected since, and a stale one must
+/// not publish over it. The collection is marked done in the transaction
+/// that stores its result.
+fn fence_collection(
+    tx: &rusqlite::Transaction<'_>,
+    job_id: &str,
+    generation: Option<i64>,
+) -> DbResult<()> {
+    let latest: Option<i64> = tx
+        .query_row(
+            "SELECT MAX(generation) FROM delegate_collections WHERE job_id = ?1",
+            params![job_id],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
+    match (generation, latest) {
+        (Some(generation), Some(latest)) if generation == latest => tx
+            .execute(
+                "UPDATE delegate_collections SET done = 1 WHERE job_id = ?1 AND generation = ?2",
+                params![job_id, generation],
+            )
+            .map(|_| ())
+            .map_err(err),
+        (Some(generation), _) => Err(format!(
+            "collection {generation} of job {job_id} is not its last, so its result was not stored"
+        )),
+        // A result that names no collection: from before a collection was
+        // made, or one that keeps the worktree. It never replaces a
+        // collected result's claim on the worktree, since removal asks for
+        // a stored result that names the last collection.
+        (None, _) => Ok(()),
+    }
+}
+
+impl Db {
     pub fn mark_branch_pruned(&self, id: &str, envelope: Option<&Envelope>) -> DbResult<()> {
         let envelope = envelope
             .map(serde_json::to_string)

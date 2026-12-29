@@ -23,7 +23,7 @@ Codex's, or either reviews itself in a fresh context.
 - **One result shape.** Every review returns the same findings schema, with a
   list of what was read and what was skipped.
 - **No changes to your tree.** Write-enabled work runs in a temporary git
-  worktree and comes back as a branch and a diff.
+  worktree and comes back as a commit and a diff.
 - **No leftover processes.** Every agent process belongs to a job and is
   killed with it.
 - **One binary.** macOS, Linux and Windows. No Node or Python.
@@ -116,7 +116,7 @@ independent read. See
 | `secondo_ask` | Read-only question or second opinion. |
 | `secondo_review` | Reviews the working tree, staged changes, a branch or a commit. Returns findings, input coverage and any reviewer-reported gaps. |
 | `secondo_challenge` | Argues against a plan, a decision, files or a diff. |
-| `secondo_delegate` | Experimental. Does a task in a temporary worktree and returns a branch and a diff. |
+| `secondo_delegate` | Experimental. Does a task in a temporary worktree and returns a commit and a diff. |
 | `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free. |
 | `secondo_dismiss` | Marks review or challenge findings as known or not relevant, so later reviews of the same repository move a matching finding to `dismissed`. `undo` removes it. Free. |
 
@@ -176,8 +176,8 @@ environment variables are in [docs/configuration.md](docs/configuration.md).
   Code with edits scoped to the worktree and Bash in its sandbox (which can
   also write in the shared `/tmp/claude-<uid>`). `sandbox: "inherit"` leaves
   sandboxing to the CLI's own config; `sandbox: "full"` needs
-  `allow_full_access = true` in the user file. The result is a branch;
-  nothing is applied to your tree. Details: [docs/delegate.md](docs/delegate.md).
+  `allow_full_access = true` in the user file. The result is a commit
+  on a ref of the job's own, and no branch; nothing is applied to your tree. Details: [docs/delegate.md](docs/delegate.md).
 - A repository's `.secondo.toml` cannot set `max_jobs`,
   `idle_timeout_seconds`, `allow_extra_args`, `allow_full_access`,
   `branch_ttl_days`, the stop review gate or the review trigger. Those keys

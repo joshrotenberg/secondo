@@ -181,7 +181,8 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
                         Serve::Diff => {
                             let result = record.envelope.and_then(|envelope| envelope.result);
                             if record.info.kind == "delegate" {
-                                // Collection records the branch field even when nothing changed.
+                                // Collection records the branch field (null in
+                                // a result on a ref) even when nothing changed.
                                 let Some(collected) = result
                                     .as_ref()
                                     .filter(|result| result.get("branch").is_some())
@@ -190,7 +191,7 @@ pub fn templates(app: &Arc<App>) -> Vec<ResourceTemplate> {
                                         "job {id} has no collected delegate diff"
                                     )));
                                 };
-                                if collected["branch"].is_string()
+                                if (collected["branch"].is_string() || collected["ref"].is_string())
                                     && collected["diff"].is_null()
                                     && collected["diff_bytes"].as_u64() == Some(0)
                                 {

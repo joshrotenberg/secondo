@@ -546,10 +546,10 @@ pub fn router(app: Arc<App>) -> McpRouter {
         .description(
             "Paid: runs a model. Has Claude Code or Codex do a task in a temporary git \
              worktree that starts from HEAD plus your uncommitted changes (or from `base`). \
-             Writes are limited to that worktree. The result is committed to the branch \
-             secondo/<job-id> and returned with the changed files, the diff stat, the diff \
-             as a resource and the commands to take it. Nothing is applied to your working \
-             tree. Holds up to wait_seconds like secondo_ask.",
+             Writes are limited to that worktree. The result is a commit, kept by the ref \
+             refs/secondo/jobs/<job-id>/<nonce> (no branch is made), and returned with the \
+             changed files, the diff stat, the diff as a resource and the commands to take \
+             it. Nothing is applied to your working tree. Holds up to wait_seconds like secondo_ask.",
         )
         .output_schema_for::<Envelope>()
         .extractor_handler(
@@ -810,7 +810,9 @@ pub async fn run() -> Result<(), tower_mcp::BoxError> {
             sup.cleanup_collecting(
                 ttl,
                 secondo_core::supervisor::FINISHED_WORKTREE_GRACE,
-                &crate::delegate::collect_orphan,
+                &|record, job_dir, worktree| {
+                    crate::delegate::collect_orphan(&sup, record, job_dir, worktree)
+                },
             )
         });
     }
@@ -1828,7 +1830,7 @@ pub(crate) fn render_markdown(envelope: &Envelope, supervisor: Option<&Superviso
                     answer,
                     &worktree,
                     result["worktree_subdir"].as_str(),
-                    result["branch"].as_str(),
+                    result["branch"].as_str().or(current_ref(result)),
                 )
             }
             _ => Cow::Borrowed(answer),
@@ -1867,10 +1869,26 @@ pub(crate) fn render_markdown(envelope: &Envelope, supervisor: Option<&Superviso
     out
 }
 
+/// The ref of a delegate result whose commit is still offered: none once
+/// the commit is gone and the result falls back to its saved patch.
+fn current_ref(result: &serde_json::Value) -> Option<&str> {
+    let gone = result["take_uses_saved_patch"].as_bool() == Some(true)
+        || (result["take"].is_null() && result["diff"].is_null());
+    result["ref"].as_str().filter(|_| !gone)
+}
+
 fn render_delegate_handoff(out: &mut String, result: &serde_json::Value) {
     let earlier = result["continued_from"].as_str();
     if let Some(branch) = result["branch"].as_str() {
         let _ = writeln!(out, "\nBranch: {}", code_span(branch));
+    }
+    if let (Some(reference), Some(commit)) = (current_ref(result), result["commit"].as_str()) {
+        let _ = writeln!(
+            out,
+            "\nCommit: {} (ref {})",
+            code_span(commit),
+            code_span(reference)
+        );
     }
     if let Some(diff) = result["diff"].as_str() {
         if let Some(job) = earlier {
@@ -1891,8 +1909,8 @@ fn render_delegate_handoff(out: &mut String, result: &serde_json::Value) {
         .as_array()
         .filter(|commands| !commands.is_empty())
     {
-        let saved_patch =
-            result["take_uses_saved_patch"].as_bool() == Some(true) || result["branch"].is_null();
+        let saved_patch = result["take_uses_saved_patch"].as_bool() == Some(true)
+            || (result["branch"].is_null() && result["ref"].is_null());
         let instruction = match (earlier, saved_patch) {
             (Some(_), true) => {
                 "To apply this continuation's saved patch, choose one of these commands."

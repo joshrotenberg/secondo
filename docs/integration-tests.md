@@ -46,8 +46,10 @@ unless the row says otherwise) and the fixtures below. Plugin rows also set
 
 The delegate rows in `wi` use the task "run `find . -path ./.git -prune -o
 \( -type f -o -type l \) -print | sort > manifest.txt`" and read
-`manifest.txt` from the job's branch, so the check does not depend on the
-model describing what it saw.
+`manifest.txt` from the job's result commit, so the check does not depend on
+the model describing what it saw. In the delegate rows, "branch" means the
+result commit, which the result names in `commit` and keeps on the ref in
+`ref` (`refs/secondo/jobs/<job>/<nonce>`); since #583 no branch is made.
 
 ## Rows
 
@@ -87,7 +89,7 @@ model describing what it saw.
 | K2 | delegate | calc | K1 with SIGTERM instead of SIGKILL | both | job `cancelled`, branch holds `made.txt` right away, backend stopped | (direct only) |
 | K3 | delegate | calc | delegate, then `continue_from` it with a write-then-sleep task; SIGKILL the server; from a new server, `continue_from` the first job again | both | the retry completes; the orphaned continuation's work is on `secondo/<orphan>` and its result has the "collected later" warning (#306) | (direct only) |
 | K4 | delegate | calc | K3 up to the SIGKILL, then start two servers and call `continue_from` the first job on both at once | both | one call starts, the other is refused with "already being continued"; the claim names the winner on its first line and the orphaned continuation on its second; the winner completes; the orphan's work is on `secondo/<orphan>` (#336) | (direct only) |
-| K5 | delegate | calc | K1 up to the SIGKILL; in the job worktree `git add -A && git commit -m collected && git branch secondo/<job> HEAD`; second server; backdate; third server | both | worktree removed; result `branch` = `secondo/<job>`, `changed_files` = `["made.txt"]`, `take` is one `git diff --binary` command that applies in a clone, `commit` null, warning "the result was made from the branch as it is"; `jobs/<job>/diff.patch` holds the change (#337) | (direct only) |
+| K5 | delegate | calc | K1 up to the SIGKILL; in the job worktree `git add -A && git commit -m collected && git branch secondo/<job> HEAD`; second server; backdate; third server | both | worktree removed; result `branch` null, `ref` under `refs/secondo/jobs/<job>/`, `commit` = the commit made in the worktree, `changed_files` = `["made.txt"]`; the branch `secondo/<job>` is still at that commit and is not named in the result; `jobs/<job>/diff.patch` holds the change (#337, #583) | (direct only) |
 | K6 | delegate | calc, run from a linked checkout (`git worktree add`) with `workspace` set to it | K1 up to the SIGKILL; remove the linked checkout (`git worktree remove --force`), or remove it and clone the repository to the same path; second server; backdate; third server | both | warning "is no longer a checkout of the repository the job was made from"; worktree and `made.txt` kept; no `secondo/<job>` in the main repository or the clone. With the checkout left in place, K1's result (#340) | (direct only) |
 | K7 | delegate | calc, `SECONDO_MAX_JOBS=1`, a finished delegate J, a delegate in another repository holding the slot | from server A, `continue_from: J` with `wait_for_slot_seconds: 90`; from server B, `continue_from: J`; then overwrite `worktrees/J.claim` with another job ID on its first line; then A again with `wait_for_slot_seconds: 3`; cancel the holder; B again | both | A writes and refreshes the claim while it waits; B is refused with "already being continued"; after the overwrite A returns within a second and leaves the other claim in place with `invalid_argument` "the worktree of job J was taken over by job X while this call waited for a slot" (#346); the 3 s wait ends in `concurrency_limit` and removes A's claim; B's last call completes (#341) | (direct only) |
 | S1 | jobs | calc, `SECONDO_MAX_JOBS=1`, a delegate holding the slot from another server | `secondo_ask` without `wait_for_slot_seconds` | both | `concurrency_limit` at once; the message names `wait_for_slot_seconds` | (direct only) |

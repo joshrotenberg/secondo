@@ -110,7 +110,7 @@ and how many are paid. Then run them without waiting for an answer.
    do not start a review for it.
 8. **Delegate.** Call `secondo_delegate` with the task "Add a function
    sub(a, b) to calc.py that returns a - b. Change nothing else." and
-   `wait_seconds: 300`. Passes when the result names a branch that exists in
+   `wait_seconds: 300`. Passes when the result names a commit that exists in
    the test repository, its diff adds `sub`, and `calc.py` in the working tree
    has no `sub`.
 9. **Clean state.** Passes when `git status --short` in the test repository
