@@ -118,6 +118,11 @@ skipped:
 - neither does a partial one: a diff cut at `max_diff_bytes`, a file left
   out of the diff (binary, symlink, submodule), a reviewer that reports
   `coverage_gaps`, a review given a `focus`, or one of staged changes alone;
+- a working tree read in part or out of the ordinary is never recorded: a
+  repository with no commit yet, a merge conflict, a submodule, a changed
+  path that is a symbolic link or anything but a regular file, a file that
+  cannot be read, an unstaged case-only rename, or a path that is not
+  valid UTF-8;
 - an edit made while the review ran, or after it, is another tree, and so
   is the same tree after HEAD moved, a file mode changed or the index
   changed;

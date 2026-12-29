@@ -379,7 +379,8 @@ fn handle(host: Host) -> Option<String> {
             if db
                 .reviewed_any(host.as_str(), session_id, TREE_PREFIX)
                 .unwrap_or(false)
-                && let Some(state) = tree_state(top.clone(), status.clone(), tree.clone())
+                && let Some(state) = tree_state(top.clone(), status.clone())
+                && state.tree == tree
                 && db
                     .reviewed(host.as_str(), session_id, &state.target)
                     .unwrap_or(false)
@@ -500,36 +501,81 @@ fn reviewed_target(record: &secondo_core::db::JobRecord) -> Option<&str> {
 const TREE_PREFIX: &str = "tree:";
 
 /// The working tree of one repository at one moment, as a review target.
+/// Built only from input that was read whole and is of the usual kind;
+/// anything else names no target, so a review of it is asked for again.
 pub(crate) struct TreeState {
     top: PathBuf,
     /// `git status --porcelain=v1 -z --untracked-files=all`.
     status: Vec<u8>,
     /// [`fingerprint_status`] of `status`.
     tree: String,
-    /// HEAD's commit, or `None` before the first commit.
-    head: Option<String>,
+    /// HEAD's commit.
+    head: String,
+    /// [`path_kinds`] of `status`, as read once for `target`.
+    kinds: Vec<u8>,
     /// The target: equal for two moments only when the repository, HEAD,
     /// the index, and the paths, types, modes and bytes of the changed
     /// files are all equal.
     pub(crate) target: String,
 }
 
-/// The state of the working tree at `cwd`, or `None` when it is clean or
-/// git fails. The Stop hook builds its own from the same status and
-/// fingerprint it gates on, through [`tree_state`].
+/// A changed path that is missing, as a deleted file is.
+const KIND_MISSING: u8 = 0;
+/// A changed path that is an executable regular file.
+const KIND_EXECUTABLE: u8 = 1;
+/// A changed path that is a regular file.
+const KIND_FILE: u8 = 2;
+
+/// The state of the working tree at `cwd`, or `None` when it is clean, git
+/// fails, or anything in it is not of the usual kind. The Stop hook
+/// builds its own from the status it gates on, through [`tree_state`].
 pub(crate) fn working_tree_state(cwd: &Path) -> Option<TreeState> {
     let (top, status) = working_tree_status(cwd)?;
-    let tree = fingerprint_status(&top, &status)?;
-    tree_state(top, status, tree)
+    tree_state(top, status)
 }
 
-/// [`TreeState`] for a status and its fingerprint. The fingerprint has the
-/// status letters and the bytes of the changed files. This adds what it
-/// leaves out and a review's diff depends on: HEAD, what is staged, and
-/// file modes, from `git status --porcelain=v2`, and the type and
-/// executable bit of each changed path, which that leaves out for an
-/// untracked file.
-fn tree_state(top: PathBuf, status: Vec<u8>, tree: String) -> Option<TreeState> {
+/// [`TreeState`] for a status. The stop gate's fingerprint has the status
+/// letters and the bytes of the changed files. This adds what it leaves
+/// out and a review's diff depends on: HEAD, what is staged, and file
+/// modes, from `git status --porcelain=v2`, and the type and executable
+/// bit of each changed path, which that leaves out for an untracked file.
+///
+/// `None`, so that nothing is recorded or skipped, for anything read in
+/// part or out of the ordinary:
+/// - no commit yet, a merge conflict, a submodule, or an unstaged
+///   case-only rename;
+/// - a path, or the repository's own, that is not valid UTF-8, since it
+///   could not be told from another after conversion;
+/// - a changed path that is not a regular file, unless it is missing and
+///   the status says deleted;
+/// - a changed file that could not be read to its end.
+fn tree_state(top: PathBuf, status: Vec<u8>) -> Option<TreeState> {
+    let top_text = top.to_str()?.to_string();
+    let paths = status_paths(&status);
+    if paths.iter().any(|(_, path, from)| {
+        std::str::from_utf8(path).is_err()
+            || from.is_some_and(|from| std::str::from_utf8(from).is_err())
+    }) {
+        return None;
+    }
+    let detail = fingerprint_at(&top, &status, &top)?;
+    if detail.case_renames {
+        return None;
+    }
+    let kinds = path_kinds(&status, &top);
+    for ((letters, path, _), kind) in paths.iter().zip(&kinds) {
+        let unread = detail.unread.iter().any(|p| p == path);
+        let usual = match *kind {
+            KIND_FILE | KIND_EXECUTABLE => !unread,
+            // Deleted in the index or the working tree.
+            KIND_MISSING => letters.contains(&b'D'),
+            _ => false,
+        };
+        if !usual {
+            return None;
+        }
+    }
+
     let v2 = fingerprint_git(
         &top,
         &[
@@ -542,42 +588,49 @@ fn tree_state(top: PathBuf, status: Vec<u8>, tree: String) -> Option<TreeState> 
     )?;
     let mut hasher = DefaultHasher::new();
     let mut head = None;
-    let mut seen_head = false;
-    let mut records = v2.split(|b| *b == 0);
+    let mut records = v2.split(|b| *b == 0).filter(|r| !r.is_empty());
     while let Some(record) = records.next() {
         if let Some(oid) = record.strip_prefix(b"# branch.oid ") {
-            seen_head = true;
-            if oid != b"(initial)" {
-                head = Some(String::from_utf8_lossy(oid).into_owned());
+            // `(initial)` before the first commit: a snapshot then has no
+            // commit to be checked against.
+            if head.is_some() || oid == b"(initial)" {
+                return None;
             }
+            head = Some(std::str::from_utf8(oid).ok()?.to_string());
             record.hash(&mut hasher);
         } else if record.starts_with(b"# ") {
             // The branch name and its upstream: a fetch changes them, and
             // no review depends on them.
-        } else {
+        } else if record.starts_with(b"? ") {
+            record.hash(&mut hasher);
+        } else if record.starts_with(b"1 ") || record.starts_with(b"2 ") {
+            // `<type> <XY> <sub> ...`: `N...` is not a submodule.
+            if record.get(5..10) != Some(b"N... ") {
+                return None;
+            }
             record.hash(&mut hasher);
             // A rename or copy is followed by the path it came from.
-            if record.starts_with(b"2 ")
-                && let Some(from) = records.next()
-            {
-                from.hash(&mut hasher);
+            if record.starts_with(b"2 ") {
+                records.next()?.hash(&mut hasher);
             }
+        } else {
+            // Unmerged (`u`), or a kind this does not know.
+            return None;
         }
     }
-    if !seen_head {
-        return None;
-    }
-    path_kinds(&status, &top).hash(&mut hasher);
+    let head = head?;
+    kinds.hash(&mut hasher);
     let target = format!(
-        "{TREE_PREFIX}{tree}:{:016x}:{}",
+        "{TREE_PREFIX}{}:{:016x}:{top_text}",
+        detail.tree,
         hasher.finish(),
-        top.display()
     );
     Some(TreeState {
         top,
         status,
-        tree,
+        tree: detail.tree,
         head,
+        kinds,
         target,
     })
 }
@@ -588,15 +641,18 @@ impl TreeState {
     /// the same set of changed paths, and for each the same type, mode and
     /// bytes. A review covers the working tree only then. The snapshot is
     /// compared itself, since the tree can change and change back around
-    /// the moment it is taken.
+    /// the moment it is taken, and with the values `target` was made
+    /// from, never with the tree read again.
     pub(crate) fn is_snapshot(&self, worktree: &Path, base: &str, snapshot: &str) -> bool {
-        // Before the first commit the base is the empty tree.
-        if self.head.as_deref().is_some_and(|head| head != base) {
+        if self.head != base {
             return false;
         }
-        if fingerprint_at(&self.top, &self.status, worktree).as_deref() != Some(&self.tree)
-            || path_kinds(&self.status, worktree) != path_kinds(&self.status, &self.top)
-        {
+        let Some(detail) = fingerprint_at(&self.top, &self.status, worktree) else {
+            return false;
+        };
+        // A file missing from the checkout is one the status says is
+        // deleted: its kind is the same as the one captured.
+        if detail.tree != self.tree || path_kinds(&self.status, worktree) != self.kinds {
             return false;
         }
         let Some(changed) = fingerprint_git(
@@ -619,7 +675,7 @@ impl TreeState {
             .collect();
         let mut in_status: Vec<&[u8]> = status_paths(&self.status)
             .into_iter()
-            .flat_map(|(path, from)| std::iter::once(path).chain(from))
+            .flat_map(|(_, path, from)| std::iter::once(path).chain(from))
             .collect();
         in_snapshot.sort_unstable();
         in_snapshot.dedup();
@@ -629,9 +685,14 @@ impl TreeState {
     }
 }
 
-/// The paths a `git status --porcelain=v1 -z` listing names: each entry's
-/// path and, for a rename or copy, the path it came from.
-fn status_paths(status: &[u8]) -> Vec<(&[u8], Option<&[u8]>)> {
+/// One entry of a status listing: its two status letters, its path and,
+/// for a rename or copy, the path it came from.
+type StatusPath<'a> = (&'a [u8], &'a [u8], Option<&'a [u8]>);
+
+/// What a `git status --porcelain=v1 -z` listing names: each entry's two
+/// status letters and path and, for a rename or copy, the path it came
+/// from.
+fn status_paths(status: &[u8]) -> Vec<StatusPath<'_>> {
     let mut paths = Vec::new();
     let mut entries = status.split(|b| *b == 0).filter(|e| !e.is_empty());
     while let Some(entry) = entries.next() {
@@ -641,7 +702,7 @@ fn status_paths(status: &[u8]) -> Vec<(&[u8], Option<&[u8]>)> {
             None
         };
         if entry.len() > 3 {
-            paths.push((&entry[3..], from));
+            paths.push((&entry[..2], &entry[3..], from));
         }
     }
     paths
@@ -652,10 +713,13 @@ fn status_paths(status: &[u8]) -> Vec<(&[u8], Option<&[u8]>)> {
 fn path_kinds(status: &[u8], root: &Path) -> Vec<u8> {
     status_paths(status)
         .into_iter()
-        .map(|(path, _)| {
+        .map(|(_, path, _)| {
             let path = root.join(String::from_utf8_lossy(path).as_ref());
-            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                return 0;
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return KIND_MISSING,
+                // There, and not to be looked at.
+                Err(_) => return 6,
             };
             let kind = metadata.file_type();
             #[cfg(unix)]
@@ -664,8 +728,8 @@ fn path_kinds(status: &[u8], root: &Path) -> Vec<u8> {
             #[cfg(not(unix))]
             let executable = false;
             match (kind.is_file(), kind.is_symlink(), kind.is_dir()) {
-                (true, _, _) if executable => 1,
-                (true, _, _) => 2,
+                (true, _, _) if executable => KIND_EXECUTABLE,
+                (true, _, _) => KIND_FILE,
                 (_, true, _) => 3,
                 (_, _, true) => 4,
                 _ => 5,
@@ -1008,12 +1072,22 @@ fn tree_fingerprint(cwd: &Path) -> Option<String> {
 /// Combine status with the content of changed files so that another edit
 /// to an already changed file produces a new fingerprint.
 fn fingerprint_status(top: &Path, status: &[u8]) -> Option<String> {
-    fingerprint_at(top, status, top)
+    fingerprint_at(top, status, top).map(|detail| detail.tree)
+}
+
+/// A fingerprint, with what went into it other than whole files.
+struct Fingerprint {
+    tree: String,
+    /// The paths that could not be read to their end, each hashed as a
+    /// marker only.
+    unread: Vec<Vec<u8>>,
+    /// Whether there are unstaged case-only renames.
+    case_renames: bool,
 }
 
 /// [`fingerprint_status`], reading the changed files under `root`: the
 /// repository itself, or a checkout of a snapshot of it.
-fn fingerprint_at(top: &Path, status: &[u8], root: &Path) -> Option<String> {
+fn fingerprint_at(top: &Path, status: &[u8], root: &Path) -> Option<Fingerprint> {
     let enabled = |name: &str| {
         fingerprint_git(top, &["config", "--bool", name])
             .is_some_and(|value| value.trim_ascii() == b"true")
@@ -1042,6 +1116,7 @@ fn fingerprint_at(top: &Path, status: &[u8], root: &Path) -> Option<String> {
     // Split without filtering first: a rename's old path follows it as its
     // own field and may be as short as one byte.
     let mut buffer = [0; FINGERPRINT_BUFFER_BYTES];
+    let mut unread = Vec::new();
     let mut entries = status.split(|b| *b == 0).filter(|e| !e.is_empty());
     while let Some(entry) = entries.next() {
         if entry.len() > 1 && (entry[0] == b'R' || entry[0] == b'C') {
@@ -1054,9 +1129,14 @@ fn fingerprint_at(top: &Path, status: &[u8], root: &Path) -> Option<String> {
         let contents = hash_path(&path, &mut buffer, &mut hasher);
         if contents.is_err() {
             0u8.hash(&mut hasher);
+            unread.push(entry[3..].to_vec());
         }
     }
-    Some(format!("{:016x}", hasher.finish()))
+    Some(Fingerprint {
+        tree: format!("{:016x}", hasher.finish()),
+        unread,
+        case_renames: !case_renames.is_empty(),
+    })
 }
 
 /// Hash what git would record for `path`: a regular file's bytes, or a
@@ -1218,6 +1298,8 @@ mod tests {
         let first = snapshot();
         let target = state().target;
         assert!(holds(&first));
+        // The deleted file is missing on both sides, and that is usual.
+        assert!(!work.join("old.txt").exists() && !first.worktree.join("old.txt").exists());
 
         // Bytes changed after the snapshot, then back.
         std::fs::write(work.join("notes.txt"), "three\n").unwrap();
@@ -1255,10 +1337,18 @@ mod tests {
                     .unwrap();
             };
             // An untracked file's mode is in no `git status` output.
+            // A mode that changes between the state and the snapshot: the
+            // snapshot is held against the modes the state was made from,
+            // not against the tree read again.
+            let plain = state();
             mode(0o755);
             assert_ne!(state().target, target);
             assert!(!holds(&first), "an executable bit the snapshot lacks");
             let executable = snapshot();
+            assert!(
+                !plain.is_snapshot(&executable.worktree, &executable.base, &executable.snapshot),
+                "the state was read before the file became executable"
+            );
             assert!(holds(&executable));
             mode(0o644);
             assert!(!holds(&executable));
@@ -1274,6 +1364,99 @@ mod tests {
         assert_ne!(state().target, target);
         assert!(!holds(&first));
         assert!(holds(&snapshot()));
+    }
+
+    /// Anything read in part or out of the ordinary names no target, so
+    /// nothing is recorded for it and no request is skipped (#592).
+    #[test]
+    fn an_unusual_tree_names_no_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = |name: &str| {
+            let work = dir.path().join(name);
+            std::fs::create_dir_all(&work).unwrap();
+            test_git(&work, &["init", "-q", "-b", "main"]);
+            test_git(&work, &["config", "core.autocrlf", "false"]);
+            work
+        };
+        let committed = |name: &str| {
+            let work = repo(name);
+            std::fs::write(work.join("notes.txt"), "one\n").unwrap();
+            test_git(&work, &["add", "-A"]);
+            test_git(&work, &["commit", "-q", "-m", "first"]);
+            std::fs::write(work.join("notes.txt"), "two\n").unwrap();
+            work
+        };
+
+        // The usual: a modified file.
+        let work = committed("usual");
+        assert!(working_tree_state(&work).is_some());
+
+        // No commit yet: there is no base to hold a snapshot against.
+        let unborn = repo("unborn");
+        std::fs::write(unborn.join("notes.txt"), "one\n").unwrap();
+        assert!(fingerprint_status(&unborn, b"?? notes.txt\0").is_some());
+        assert!(working_tree_state(&unborn).is_none(), "no commit yet");
+
+        // A merge conflict.
+        let conflict = committed("conflict");
+        test_git(&conflict, &["checkout", "-q", "-b", "side"]);
+        test_git(&conflict, &["commit", "-q", "-am", "side"]);
+        test_git(&conflict, &["checkout", "-q", "main"]);
+        std::fs::write(conflict.join("notes.txt"), "main\n").unwrap();
+        test_git(&conflict, &["commit", "-q", "-am", "main"]);
+        let merged = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["merge", "-q", "side"])
+            .current_dir(&conflict)
+            .output()
+            .unwrap();
+        assert!(!merged.status.success());
+        assert!(working_tree_state(&conflict).is_none(), "a conflict");
+
+        // A changed path that is a directory with its own repository.
+        let nested = committed("nested");
+        std::fs::create_dir_all(nested.join("inner")).unwrap();
+        test_git(&nested.join("inner"), &["init", "-q"]);
+        std::fs::write(nested.join("inner/a.txt"), "a\n").unwrap();
+        test_git(&nested.join("inner"), &["add", "-A"]);
+        test_git(&nested.join("inner"), &["commit", "-q", "-m", "inner"]);
+        assert!(working_tree_state(&nested).is_none(), "a nested repository");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let linked = committed("linked");
+            std::os::unix::fs::symlink("notes.txt", linked.join("link")).unwrap();
+            assert!(working_tree_state(&linked).is_none(), "a symbolic link");
+
+            // A file that cannot be read: its bytes are in no hash, so an
+            // edit to it would not change the target.
+            let locked = committed("locked");
+            let secret = locked.join("secret.txt");
+            std::fs::write(&secret, "x\n").unwrap();
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::File::open(&secret).is_err() {
+                assert!(working_tree_state(&locked).is_none(), "an unreadable file");
+            }
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(working_tree_state(&locked).is_some());
+        }
+
+        // A file name that is not UTF-8, where the file system takes one:
+        // converted, it names no file, and edits to it would go unseen.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+
+            let odd = committed("odd");
+            let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+            std::fs::write(odd.join(name), "x\n").unwrap();
+            assert!(working_tree_state(&odd).is_none(), "a non-UTF-8 name");
+            std::fs::remove_file(odd.join(name)).unwrap();
+            assert!(working_tree_state(&odd).is_some());
+        }
+        assert!(tree_state(work.clone(), b"?? caf\xe9.txt\0".to_vec()).is_none());
     }
 
     /// A link is hashed by its target and never followed, and nothing but
@@ -1309,7 +1492,7 @@ mod tests {
         assert_ne!(hash(&file, &mut buffer).unwrap(), to_file);
         assert_eq!(
             path_kinds(b"?? link\0?? pipe\0?? file\0?? gone\0", dir.path()),
-            [3, 5, 2, 0]
+            [3, 5, KIND_FILE, KIND_MISSING]
         );
     }
 
