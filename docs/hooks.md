@@ -81,9 +81,16 @@ config with `[hooks] session = false` or `inbox = false`.
 Each automatic request needs at least `[review] auto_min_lines` changed lines
 (default 20). For the stop gate that counts the uncommitted changes against
 HEAD. Untracked binary files add zero lines. Untracked text files up to 1 MiB
-count in full, and larger text files count as 1,000 lines. For a commit it
-counts the commit. For a pull request it counts the branch since its merge
-base with that base.
+count in full, and larger text files count as 1,000 lines. With a positive
+threshold, Stop deduplicates edits to skipped regular binaries using their
+paths, staging state and file mode. A zero threshold considers their contents
+as well. A file is a skipped binary when the file in the working tree is
+binary by Git's rules, including a renamed or copied one. A binary in HEAD
+that was rewritten as text is treated as text, and a symlink replaced by a
+binary file is a skipped binary. A tree whose contents and file modes have
+not changed asks for nothing, also after the threshold or Git's binary
+settings change. For a commit the threshold counts the commit. For a pull request it
+counts the branch since its merge base with that base.
 
 Commits and pull requests each keep their own record, apart from the stop
 gate's, so a commit review does not hold back the pull request's. Each has

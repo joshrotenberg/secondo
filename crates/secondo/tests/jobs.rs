@@ -3500,6 +3500,448 @@ async fn stop_gate_skips_fingerprinting_below_the_line_threshold() {
 }
 
 #[tokio::test]
+async fn stop_gate_ignores_binary_content_edits_only_with_a_positive_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let binary = work.join("sample image.bin");
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+
+    for (session, threshold, staged) in [
+        ("untracked", 2, false),
+        ("staged", 2, true),
+        ("zero-threshold", 0, false),
+    ] {
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!("[review]\nauto_min_lines = {threshold}\n[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\ninbox = false\n"),
+        )
+        .unwrap();
+        let event = |name: &str| {
+            json!({"session_id": session, "cwd": work, "hook_event_name": name,
+                "source": "startup", "stop_hook_active": false})
+        };
+        let change_binary = |contents: &[u8]| {
+            std::fs::write(&binary, contents).unwrap();
+            if staged {
+                git(&work, &["add", "--", "sample image.bin"]);
+            }
+        };
+        let stop = || {
+            let (out, ok) = hook(dir.path(), "claude", &event("Stop"), &[]);
+            assert!(ok, "{session}: {out}");
+            out
+        };
+        let note = work.join("notes.txt");
+        std::fs::write(&note, "edited before the session\n").unwrap();
+        change_binary(b"\0binary 1");
+        assert!(hook(dir.path(), "claude", &event("SessionStart"), &[]).1);
+        assert!(stop().is_empty(), "{session}: unchanged baseline");
+        std::fs::write(&note, "edited during the session\n").unwrap();
+        assert!(
+            stop().contains("2 changed lines"),
+            "{session}: first text edit"
+        );
+
+        change_binary(b"\0binary 2");
+        let repeated = stop();
+        assert_eq!(
+            repeated.contains("block"),
+            threshold == 0,
+            "{session}: {repeated:?}"
+        );
+        #[cfg(unix)]
+        if threshold > 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+            git(&work, &["config", "core.filemode", "true"]);
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if staged {
+                git(&work, &["add", "--", "sample image.bin"]);
+            }
+            assert!(
+                stop().contains("2 changed lines"),
+                "{session}: binary mode changed"
+            );
+        }
+        change_binary(b"now a text file\n");
+        assert!(
+            stop().contains("3 changed lines"),
+            "{session}: binary became text"
+        );
+        std::fs::write(&note, "another text edit\n").unwrap();
+        assert!(
+            stop().contains("3 changed lines"),
+            "{session}: second text edit"
+        );
+        if staged {
+            git(&work, &["restore", "--staged", "--", "sample image.bin"]);
+        }
+        std::fs::remove_file(&binary).unwrap();
+    }
+    server.close().await;
+}
+
+/// A tracked binary is skipped by what the file in the tree is now: a
+/// renamed binary stays skipped when edited and restaged, and a binary in
+/// HEAD rewritten as text is fingerprinted like any text file (#503).
+#[tokio::test]
+async fn stop_gate_classifies_renamed_and_converted_binaries_by_the_file_in_the_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    git(&work, &["restore", "--", "notes.txt"]);
+    // Large enough that an edit of a few bytes is still a rename.
+    let binary = |marker: u8| {
+        let mut bytes: Vec<u8> = (0..4096u32).map(|n| (n % 251) as u8).collect();
+        bytes[100] = marker;
+        bytes
+    };
+    std::fs::write(work.join("old.bin"), binary(1)).unwrap();
+    std::fs::write(work.join("head.bin"), binary(1)).unwrap();
+    git(&work, &["add", "old.bin", "head.bin"]);
+    git(&work, &["commit", "-q", "-m", "binaries"]);
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[review]\nauto_min_lines = 2\n[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\ninbox = false\n",
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let event = |name: &str, session: &str| {
+        json!({"session_id": session, "cwd": work, "hook_event_name": name,
+            "source": "startup", "stop_hook_active": false})
+    };
+    let stop = |session: &str| {
+        let (out, ok) = hook(dir.path(), "claude", &event("Stop", session), &[]);
+        assert!(ok, "{session}: {out}");
+        out
+    };
+
+    // A staged rename, then edits to the renamed binary, restaged.
+    git(&work, &["mv", "old.bin", "new.bin"]);
+    assert!(hook(dir.path(), "claude", &event("SessionStart", "renamed"), &[]).1);
+    std::fs::write(work.join("notes.txt"), "edited in the rename session\n").unwrap();
+    assert!(stop("renamed").contains("2 changed lines"), "text edit");
+    for marker in [2, 3] {
+        std::fs::write(work.join("new.bin"), binary(marker)).unwrap();
+        git(&work, &["add", "new.bin"]);
+        let status = git(&work, &["status", "--porcelain"]);
+        assert!(status.contains("old.bin -> new.bin"), "{status}");
+        let out = stop("renamed");
+        assert!(out.is_empty(), "renamed binary edit {marker}: {out:?}");
+    }
+
+    // A binary in HEAD rewritten as text: git still shows no line counts
+    // for it, but each edit to the text is a new tree.
+    std::fs::write(work.join("head.bin"), binary(2)).unwrap();
+    assert!(
+        hook(
+            dir.path(),
+            "claude",
+            &event("SessionStart", "converted"),
+            &[]
+        )
+        .1
+    );
+    std::fs::write(work.join("notes.txt"), "edited in the convert session\n").unwrap();
+    assert!(stop("converted").contains("2 changed lines"), "text edit");
+    std::fs::write(work.join("head.bin"), binary(3)).unwrap();
+    assert!(stop("converted").is_empty(), "binary edit");
+    for text in ["now a text file\n", "the text was edited\n"] {
+        std::fs::write(work.join("head.bin"), text).unwrap();
+        let out = stop("converted");
+        assert!(out.contains("block"), "{text:?}: {out:?}");
+    }
+    assert!(stop("converted").is_empty(), "unchanged");
+    server.close().await;
+}
+
+/// A tracked symlink replaced by a regular binary is a type change to git,
+/// and a skipped binary like any other: edits to it ask for nothing (#503).
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_gate_skips_a_binary_that_replaced_a_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    git(&work, &["restore", "--", "notes.txt"]);
+    std::os::unix::fs::symlink("notes.txt", work.join("link.bin")).unwrap();
+    git(&work, &["add", "link.bin"]);
+    git(&work, &["commit", "-q", "-m", "a link"]);
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[review]\nauto_min_lines = 2\n[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\ninbox = false\n",
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    for (session, staged) in [("type-unstaged", false), ("type-staged", true)] {
+        let event = |name: &str| {
+            json!({"session_id": session, "cwd": work, "hook_event_name": name,
+                "source": "startup", "stop_hook_active": false})
+        };
+        let stop = || {
+            let (out, ok) = hook(dir.path(), "claude", &event("Stop"), &[]);
+            assert!(ok, "{session}: {out}");
+            out
+        };
+        let change_binary = |contents: &[u8]| {
+            let _ = std::fs::remove_file(work.join("link.bin"));
+            std::fs::write(work.join("link.bin"), contents).unwrap();
+            if staged {
+                git(&work, &["add", "link.bin"]);
+            }
+        };
+        change_binary(b"\0binary 1");
+        let status = git(&work, &["status", "--porcelain"]);
+        assert!(status.contains("T"), "{status}");
+        assert!(hook(dir.path(), "claude", &event("SessionStart"), &[]).1);
+        std::fs::write(work.join("notes.txt"), format!("edited in {session}\n")).unwrap();
+        assert!(stop().contains("2 changed lines"), "{session}: text edit");
+        for contents in [&b"\0binary 2"[..], b"\0binary 3"] {
+            change_binary(contents);
+            let out = stop();
+            assert!(out.is_empty(), "{session}: binary edit: {out:?}");
+        }
+        std::fs::write(
+            work.join("notes.txt"),
+            format!("edited again in {session}\n"),
+        )
+        .unwrap();
+        assert!(
+            stop().contains("2 changed lines"),
+            "{session}: later text edit"
+        );
+        git(
+            &work,
+            &["checkout", "-q", "HEAD", "--", "link.bin", "notes.txt"],
+        );
+    }
+    server.close().await;
+}
+
+/// Changing the line threshold between zero and a positive number changes
+/// how a tree with a skipped binary is fingerprinted. An unchanged tree
+/// asks for no review either way (#503).
+#[tokio::test]
+async fn stop_gate_asks_nothing_for_an_unchanged_tree_when_the_threshold_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    std::fs::write(work.join("image.bin"), b"\0binary").unwrap();
+    let configure = |threshold: u64| {
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!("[review]\nauto_min_lines = {threshold}\n[hooks]\nstop_review = true\nstop_review_interval_seconds = 0\ninbox = false\n"),
+        )
+        .unwrap();
+    };
+    configure(2);
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    for (session, first, second) in [("from-positive", 2, 0), ("from-zero", 0, 2)] {
+        let event = |name: &str| {
+            json!({"session_id": session, "cwd": work, "hook_event_name": name,
+                "source": "startup", "stop_hook_active": false})
+        };
+        let stop = || {
+            let (out, ok) = hook(dir.path(), "claude", &event("Stop"), &[]);
+            assert!(ok, "{session}: {out}");
+            out
+        };
+        configure(first);
+        assert!(hook(dir.path(), "claude", &event("SessionStart"), &[]).1);
+        // The baseline taken under one threshold, read under the other.
+        configure(second);
+        assert!(stop().is_empty(), "{session}: baseline, other threshold");
+        configure(first);
+        std::fs::write(work.join("notes.txt"), format!("edited in {session}\n")).unwrap();
+        assert!(stop().contains("2 changed lines"), "{session}: text edit");
+        configure(second);
+        assert!(stop().is_empty(), "{session}: gated tree, other threshold");
+        configure(first);
+        assert!(stop().is_empty(), "{session}: gated tree, first threshold");
+        // A real edit still asks, whichever threshold is set.
+        configure(second);
+        std::fs::write(
+            work.join("notes.txt"),
+            format!("edited again in {session}\n"),
+        )
+        .unwrap();
+        assert!(stop().contains("2 changed lines"), "{session}: later edit");
+        // After the change, the new threshold's own rule holds, each time:
+        // zero asks for every edit to the binary's contents, a positive
+        // one for none.
+        for (threshold, edits) in [(0, [1, 2]), (2, [3, 4]), (0, [5, 6])] {
+            configure(threshold);
+            assert!(
+                stop().is_empty(),
+                "{session}: threshold {threshold}, no edit"
+            );
+            for edit in edits {
+                std::fs::write(work.join("image.bin"), format!("\0binary {session} {edit}"))
+                    .unwrap();
+                let out = stop();
+                assert_eq!(
+                    out.contains("block"),
+                    threshold == 0,
+                    "{session}: threshold {threshold}, binary edit {edit}: {out:?}"
+                );
+            }
+        }
+    }
+    server.close().await;
+}
+
+/// A session start writes its output before it takes the stop gate's
+/// baseline, so a git command slower than the hook's time limit does not
+/// cost the plugin notice (#503).
+#[cfg(unix)]
+#[tokio::test]
+async fn session_start_output_survives_a_slow_stop_baseline() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    std::fs::write(work.join("image.bin"), b"\0binary").unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[review]\nauto_min_lines = 2\n[hooks]\nsession = false\ninbox = false\nstop_review = true\nstop_review_interval_seconds = 0\n",
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let root = dir.path().join("plugin");
+    std::fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+    std::fs::write(
+        root.join(".claude-plugin/plugin.json"),
+        r#"{"name":"secondo","version":"0.0.1"}"#,
+    )
+    .unwrap();
+    // A git whose line count outlasts the hook's two seconds.
+    let real = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    let bin = dir.path().join("slow-git");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(
+        bin.join("git"),
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *--numstat*) sleep 4;; esac\nexec '{}' \"$@\"\n",
+            real.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let start = json!({"session_id": "s-slow", "cwd": work, "hook_event_name": "SessionStart",
+        "source": "startup"});
+    let (out, ok) = hook(
+        dir.path(),
+        "claude",
+        &start,
+        &[
+            ("CLAUDE_PLUGIN_ROOT", root.to_str().unwrap()),
+            ("PATH", &path),
+        ],
+    );
+    assert!(ok, "{out}");
+    assert!(out.contains("plugin version 0.0.1 differs"), "{out:?}");
+    // The baseline was saved all the same, without the part the slow
+    // command was to give.
+    let baseline: String = rusqlite::Connection::open(dir.path().join("state/state.db"))
+        .unwrap()
+        .query_row(
+            "SELECT tree FROM stop_gates WHERE session_id = 's-slow'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        !baseline.is_empty() && !baseline.contains('+'),
+        "{baseline:?}"
+    );
+    // So the changes made before the session, enough lines for a review,
+    // ask for none.
+    let stop = || {
+        let event = json!({"session_id": "s-slow", "cwd": work, "hook_event_name": "Stop",
+            "stop_hook_active": false});
+        let (out, ok) = hook(dir.path(), "claude", &event, &[]);
+        assert!(ok, "{out}");
+        out
+    };
+    assert!(stop().is_empty(), "changes from before the session");
+    // That Stop completed the record: an edit to the binary alone asks
+    // for nothing, and a text edit does.
+    std::fs::write(work.join("image.bin"), b"\0binary 2").unwrap();
+    assert!(stop().is_empty(), "binary edit");
+    std::fs::write(work.join("notes.txt"), "edited in the session\n").unwrap();
+    assert!(stop().contains("2 changed lines"), "text edit");
+    server.close().await;
+}
+
+/// The stop gate's baseline is saved before the changes are read for the
+/// part that tells binaries apart. A git that hangs there and ignores the
+/// signal that stops it takes longer to stop than the hook has, and the
+/// baseline is in the database all the same: the changes made before the
+/// session ask for no review (#503).
+#[cfg(unix)]
+#[tokio::test]
+async fn the_stop_baseline_is_saved_before_a_diff_that_hangs() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    std::fs::write(work.join("image.bin"), b"\0binary").unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[review]\nauto_min_lines = 2\n[hooks]\nsession = false\ninbox = false\nstop_review = true\nstop_review_interval_seconds = 0\n",
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    // A git whose line count hangs, and is not ended by SIGTERM.
+    let real = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    let bin = dir.path().join("hung-git");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(
+        bin.join("git"),
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *--numstat*) trap '' TERM; sleep 6;; esac\nexec '{}' \"$@\"\n",
+            real.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let start = json!({"session_id": "s-hung", "cwd": work, "hook_event_name": "SessionStart",
+        "source": "startup"});
+    let (out, ok) = hook(dir.path(), "claude", &start, &[("PATH", &path)]);
+    assert!(ok, "{out}");
+    let baseline: Option<String> = rusqlite::Connection::open(dir.path().join("state/state.db"))
+        .unwrap()
+        .query_row(
+            "SELECT tree FROM stop_gates WHERE session_id = 's-hung'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+    assert!(
+        baseline.as_deref().is_some_and(|tree| !tree.is_empty()),
+        "no baseline was saved: {baseline:?}"
+    );
+    let event = json!({"session_id": "s-hung", "cwd": work, "hook_event_name": "Stop",
+        "stop_hook_active": false});
+    let (out, ok) = hook(dir.path(), "claude", &event, &[]);
+    assert!(ok, "{out}");
+    assert!(out.is_empty(), "changes from before the session: {out}");
+    server.close().await;
+}
+
+#[tokio::test]
 async fn stop_gate_counts_root_untracked_files_from_subdirectories() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
@@ -3768,6 +4210,45 @@ fn review_result_event(session: &str, work: &Path, envelope: &Value) -> Value {
 
 const GATE_ON: &str = "[review]\nauto_min_lines = 0\n[hooks]\nstop_review = true\n\
                        stop_review_interval_seconds = 0\n";
+
+/// The Stop hook leaves a skipped binary's contents out of one part of
+/// its fingerprint (#503); a review leaves the binary out of its diff.
+/// Such a review is not of the whole tree, so it names no target and the
+/// hook finds nothing to skip: the tree is asked about as before (#592).
+#[tokio::test]
+async fn a_review_that_skipped_a_binary_records_nothing_for_the_stop_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    std::fs::write(work.join("image.bin"), b"\0binary").unwrap();
+    let codex = format!("#version codex-cli 0.177.4\n{CODEX_REVIEW}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    std::fs::write(
+        dir.path().join("config.toml"),
+        GATE_ON.replace("auto_min_lines = 0", "auto_min_lines = 1"),
+    )
+    .unwrap();
+    let stop = json!({"session_id": "s-bin", "cwd": work, "hook_event_name": "Stop",
+        "stop_hook_active": false});
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_review",
+            json!({"workspace": work, "target": "working_tree", "backend": "codex"}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    assert_eq!(envelope["job"]["state"], "completed", "{envelope}");
+    assert!(envelope["result"]["covers"].is_null(), "{envelope}");
+    let (_, ok) = hook(
+        dir.path(),
+        "claude",
+        &review_result_event("s-bin", &work, &envelope),
+        &[],
+    );
+    assert!(ok);
+    let (out, ok) = hook(dir.path(), "claude", &stop, &[]);
+    assert!(ok && out.contains("block"), "nothing was recorded: {out}");
+    server.close().await;
+}
 
 /// The stop gate does not ask for a review of a tree whose completed
 /// review this session already got. Another session, and any later edit,
