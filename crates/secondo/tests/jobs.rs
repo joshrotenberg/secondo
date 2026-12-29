@@ -2674,6 +2674,7 @@ async fn wait_until_gone(path: &Path) {
 }
 
 /// Every ref of `repo` that is not a delegate job's own, with its commit.
+#[cfg(unix)]
 fn other_refs(repo: &Path) -> String {
     git(repo, &["for-each-ref"])
         .lines()
@@ -3245,6 +3246,16 @@ async fn a_branch_made_before_the_server_died_gets_its_patch_and_result() {
         )
         .unwrap();
     git(&work, &["branch", "-f", &branch, "HEAD"]);
+    // The path goes first and git's record of the worktree, which names
+    // the commit as its HEAD, a moment later.
+    let record = work.join(".git/worktrees").join(&id);
+    for _ in 0..200 {
+        if !record.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!record.exists(), "the worktree's record is still there");
     git(
         &work,
         &[
