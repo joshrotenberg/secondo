@@ -614,44 +614,63 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                     .as_deref()
                     .and_then(|e| sup.record(e).ok())
                     .filter(|r| r.info.state.is_terminal());
+                // The claim lock is held here, so no other server is
+                // collecting or removing it. The collector removes the
+                // worktree itself, once nothing in it would be lost; one
+                // that is still there afterwards holds work that is not
+                // safe anywhere else, and the job is not continued over
+                // it.
                 if let Some(owner) = owner
                     && let Ok(job_dir) = sup.job_dir(&owner.info.id)
                 {
                     // git runs here, so off the async workers.
-                    let (record, at) = (owner.clone(), wt.clone());
-                    let collected =
-                        tokio::task::spawn_blocking(move || collect_orphan(&record, &job_dir, &at))
-                            .await
-                            .unwrap_or_else(|_| match owner.envelope.clone() {
-                                // Keep the worktree: nothing is known about it.
-                                Some(envelope) => Collected::Failed(envelope),
-                                None => Collected::Nothing,
-                            });
+                    let (record, at, collector) = (owner.clone(), wt.clone(), Arc::clone(&sup));
+                    let collected = tokio::task::spawn_blocking(move || {
+                        collect_orphan(&collector, &record, &job_dir, &at)
+                    })
+                    .await
+                    .unwrap_or(Collected::Kept);
                     match collected {
-                        Collected::Stored(envelope)
-                            if sup.store_envelope(&owner.info.id, &envelope).is_ok() => {}
+                        Collected::Removed => {}
+                        Collected::Nothing => git::remove_worktree(&workspace, &wt),
                         Collected::Stored(envelope) | Collected::Failed(envelope) => {
                             let _ = sup.store_envelope(&owner.info.id, &envelope);
-                            let _ = std::fs::write(
-                                wt.with_file_name(format!("{}.claim", c.chain_root)),
-                                &owner.info.id,
-                            );
-                            let _ = std::fs::remove_dir_all(&dir);
-                            return Err(ErrorInfo::new(
-                                ErrorCode::InvalidArgument,
-                                format!(
-                                    "job {} left work at {} that could not be collected, so \
-                                     it was not continued; see secondo_job_result for {}",
-                                    owner.info.id,
-                                    wt.display(),
-                                    owner.info.id
-                                ),
-                            ));
                         }
-                        Collected::Nothing => {}
+                        Collected::Kept => {}
                     }
+                    if wt.exists() {
+                        let _ = std::fs::write(
+                            wt.with_file_name(format!("{}.claim", c.chain_root)),
+                            &owner.info.id,
+                        );
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return Err(ErrorInfo::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "job {} left work at {} that could not be collected, so \
+                                 it was not continued; see secondo_job_result for {}",
+                                owner.info.id,
+                                wt.display(),
+                                owner.info.id
+                            ),
+                        ));
+                    }
+                } else if std::fs::remove_dir(&wt).is_ok() {
+                    // An empty directory, which holds nothing.
+                } else {
+                    // No finished job is known to have worked there, so
+                    // there is nothing to collect it as: it is kept.
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(ErrorInfo::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "{} holds work of a job that cannot be found, so job {} was not \
+                             continued",
+                            wt.display(),
+                            c.job_id
+                        ),
+                    ));
                 }
-                git::remove_worktree(&workspace, &wt);
             }
             wt
         }
@@ -772,7 +791,6 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
             .unwrap_or(DEFAULT_TIMEOUT_SECONDS)
             .max(1),
     );
-    let branch = format!("secondo/{id}");
     let origin = cont.as_ref().map(|c| Origin {
         job_id: c.job_id.clone(),
         chain_root: c.chain_root.clone(),
@@ -780,7 +798,6 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         includes_uncommitted: c.origin_includes_uncommitted,
         take_job: c.origin_take_job.clone(),
     });
-    let diff_path = dir.join("diff.patch");
     // What collecting needs, so the work can still be collected if this
     // server goes away before the job ends.
     let plan = CollectPlan {
@@ -814,29 +831,32 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         ));
     }
     let job_id = id.clone();
-    // Whether collection ran and did not succeed: `on_finish` then keeps
-    // the worktree, the only place the run's work may be (#583). Set before
-    // collecting, so a collector that panics keeps it too; never set when
-    // the job was not admitted and nothing ran.
-    let uncollected = Arc::new(AtomicBool::new(false));
+    // Set once the backend ran: from then on the worktree may hold its
+    // work, and is removed only through `remove_collected` (#583). Never
+    // set when the job was not admitted and nothing ran.
+    let ran = Arc::new(AtomicBool::new(false));
+    let collected: Arc<std::sync::Mutex<Option<Collection>>> = Arc::default();
+    let plan = Arc::new(plan);
     let after_run = {
-        let uncollected = Arc::clone(&uncollected);
+        let (ran, collected) = (Arc::clone(&ran), Arc::clone(&collected));
+        let (plan, sup, job_dir) = (Arc::clone(&plan), Arc::clone(&sup), dir.clone());
         Box::new(move |envelope: &mut Envelope| {
-            uncollected.store(true, Ordering::SeqCst);
-            if let Some(job_dir) = diff_path.parent() {
-                record_commands(backend, job_dir, &job_id, envelope);
-            }
-            let collected = collect_or_keep(&plan.start.worktree, envelope, |envelope| {
+            ran.store(true, Ordering::SeqCst);
+            record_commands(backend, &job_dir, &job_id, envelope);
+            // Under the worktree's lock: another server that took this
+            // job for an orphan may be collecting it.
+            let _lock = secondo_core::Supervisor::lock_worktree(&plan.start.worktree);
+            let made = collect_or_keep(&plan.start.worktree, envelope, |envelope| {
                 collect(
+                    &sup,
                     &plan,
-                    &branch,
                     &job_id,
-                    &diff_path,
+                    &job_dir,
                     envelope,
                     CollectMode::Completed,
                 )
             });
-            uncollected.store(!collected, Ordering::SeqCst);
+            *collected.lock().unwrap_or_else(|e| e.into_inner()) = made;
         }) as secondo_core::AfterRun
     };
     let (root, wt) = (start.repo_root.clone(), start.worktree.clone());
@@ -844,27 +864,52 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     let finish_tmp = dir.join("tmp");
     let finish_id = id.clone();
     let finish_lock = claim_lock.clone();
+    let (finish_plan, finish_sup, finish_dir) = (Arc::clone(&plan), Arc::clone(&sup), dir.clone());
     let on_finish = Box::new(move || {
         let _ = std::fs::remove_dir_all(&finish_tmp);
         // Run when admission fails, while this call still holds the lock.
         finish_lock.lock().unwrap_or_else(|e| e.into_inner()).take();
-        // Uncollected work stays where it is, and a continuation's claim
-        // keeps naming this job, so the next cleanup tries to collect it
-        // again instead of removing it.
-        if uncollected.load(Ordering::SeqCst) {
+        if !ran.load(Ordering::SeqCst) {
+            // Nothing ran there. A continuation whose claim another job
+            // took over (it expired while this server was suspended, say)
+            // leaves that job's worktree. The check and the removal hold
+            // the claim lock together (#318).
+            match &finish_claim {
+                Some(path) => {
+                    let (root, wt) = (root.clone(), wt.clone());
+                    secondo_core::Supervisor::remove_claimed(path, &finish_id, move || {
+                        git::remove_worktree(&root, &wt);
+                    });
+                }
+                None => git::remove_worktree(&root, &wt),
+            }
             return;
         }
-        // A continuation whose claim another job took over (it expired
-        // while this server was suspended, say) leaves that job's worktree.
-        // The check and the removal hold the claim lock together (#318).
-        match &finish_claim {
-            Some(path) => {
-                let (root, wt) = (root.clone(), wt.clone());
-                secondo_core::Supervisor::remove_claimed(path, &finish_id, move || {
-                    git::remove_worktree(&root, &wt);
-                });
-            }
-            None => git::remove_worktree(&root, &wt),
+        // The backend ran. Its work stays where it is unless the stored
+        // result is this job's last collection and the worktree still
+        // holds exactly what was collected. A worktree that is kept keeps
+        // its claim, so the next cleanup collects it under this job.
+        let Some(collection) = collected.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let removed = {
+            let Ok(_lock) = secondo_core::Supervisor::lock_worktree(&wt) else {
+                return;
+            };
+            let ours = finish_claim
+                .as_ref()
+                .is_none_or(|path| secondo_core::Supervisor::holds_claim(path, &finish_id));
+            ours && remove_collected(
+                &finish_sup,
+                &finish_plan,
+                &finish_id,
+                &finish_dir,
+                &collection,
+            )
+            .is_ok()
+        };
+        if removed && let Some(path) = &finish_claim {
+            secondo_core::Supervisor::release_worktree(path, &finish_id);
         }
     }) as secondo_core::OnFinish;
     // While waiting for a slot, a continuation keeps its claim fresh, so
@@ -964,11 +1009,17 @@ struct CollectPlan {
     worktree_subdir: Option<String>,
 }
 
-/// Collect the worktree of a delegate job whose server went away before it
-/// could, as cleanup or a continuation is about to remove it. Nothing to
-/// do when it is not a delegate job, was collected already, or its plan
-/// names another worktree.
+/// Collect the worktree a finished delegate job left, as cleanup or a
+/// continuation comes to it, and remove it once nothing in it would be
+/// lost. The caller holds the worktree's claim lock.
+///
+/// Whatever is there is collected from its actual state: the work of a
+/// job whose server went away before it could collect, of one whose own
+/// collection failed, or changes made in the worktree after its result
+/// was stored. A worktree that cannot be shown to be safe elsewhere is
+/// kept, and the job's result says where it is.
 pub(crate) fn collect_orphan(
+    sup: &secondo_core::Supervisor,
     record: &secondo_core::db::JobRecord,
     job_dir: &Path,
     worktree: &Path,
@@ -976,18 +1027,18 @@ pub(crate) fn collect_orphan(
     if record.info.kind != "delegate" {
         return Collected::Nothing;
     }
-    let Some(envelope) = record.envelope.clone() else {
-        return Collected::Nothing;
-    };
-    // Collected already: its result has `branch` (null when nothing
-    // changed).
-    if envelope
-        .result
-        .as_ref()
-        .is_some_and(|r| r.get("branch").is_some())
-    {
+    // An empty directory holds nothing: `remove_dir` removes no other.
+    if std::fs::remove_dir(worktree).is_ok() {
         return Collected::Nothing;
     }
+    let Some(envelope) = record.envelope.clone() else {
+        return Collected::Kept;
+    };
+    let result = envelope.result.as_ref();
+    // Collected before: by this version (it names a collection) or an
+    // earlier one (it has `branch`, null when nothing changed).
+    let collected_before =
+        result.is_some_and(|r| r.get(COLLECTION).is_some() || r.get("branch").is_some());
     // Its own server tried and could not, and kept the worktree (#583):
     // collecting is tried again.
     let retry = envelope
@@ -996,7 +1047,7 @@ pub(crate) fn collect_orphan(
         .any(|w| w.starts_with(COLLECT_FAILED));
     let id = &record.info.id;
     let failed = |mut envelope: Envelope, why: String| {
-        let warning = if retry {
+        let warning = if retry || collected_before {
             format!(
                 "{RETRY_FAILED} {} could still not be collected ({why}); the worktree is kept \
                  and collecting is tried again at the next cleanup",
@@ -1010,21 +1061,31 @@ pub(crate) fn collect_orphan(
                 worktree.display()
             )
         };
-        if retry {
-            // One line for the latest attempt, not one for each cleanup.
-            envelope.warnings.retain(|w| !w.starts_with(RETRY_FAILED));
-        }
+        // One line for the latest attempt, not one for each cleanup.
+        envelope.warnings.retain(|w| !w.starts_with(RETRY_FAILED));
         if !envelope.warnings.contains(&warning) {
             envelope.warnings.push(warning);
         }
+        if let Some(obj) = envelope.result.as_mut().and_then(Value::as_object_mut) {
+            obj.insert(
+                KEPT_WORKTREE.to_string(),
+                json!(worktree.display().to_string()),
+            );
+        }
+        // Nothing new to say: the stored result already says it.
+        if record.envelope.as_ref() == Some(&envelope) {
+            return Collected::Kept;
+        }
         Collected::Failed(envelope)
     };
-    // No plan: a job from before plans were written, with nothing to go
-    // on. A plan that cannot be read keeps the worktree.
+    // No plan: there is nothing to collect it with, and nothing shows
+    // that its work is anywhere else, so it is kept.
     let plan_path = job_dir.join(COLLECT_PLAN);
     match plan_path.try_exists() {
         Ok(true) => {}
-        Ok(false) => return Collected::Nothing,
+        Ok(false) => {
+            return failed(envelope, format!("the job has no {COLLECT_PLAN}"));
+        }
         Err(e) => {
             return failed(
                 envelope,
@@ -1058,7 +1119,7 @@ pub(crate) fn collect_orphan(
             ),
         );
     }
-    // Branches and objects go only to the repository the job was made
+    // Refs and objects go only to the repository the job was made
     // from, known by its common git directory. If the saved checkout is
     // not a checkout of it now (a linked checkout removed since, or a
     // clone in its place), nothing is collected and the worktree is kept
@@ -1079,65 +1140,53 @@ pub(crate) fn collect_orphan(
             ),
         );
     }
-    let branch = format!("secondo/{id}");
-    // Its server made the branch, under the usual name or the fallback
-    // one, then went away before storing the result: the patch and result
-    // are made from the branch as it is, which may have moved since
-    // (#318). Only a branch that holds what the worktree holds: one of
-    // that name that was there before, or that blocked the collection,
-    // says nothing about this job, and taking it for the result would
-    // remove the worktree with the only copy of the work (#583).
-    let made = [branch.clone(), git::fallback_branch(&branch)]
-        .into_iter()
-        // And only one a collection of this job made, by its own
-        // record: the result names the branch, and pruning deletes it.
-        .find(|name| {
-            git::collection_made_branch(&job_dir.join("diff.patch"), name)
-                && git::branch_holds_result(&plan.start, name)
-        });
-    let branch_made = made.is_some();
-    let branch = made.unwrap_or(branch);
     let mut collected = envelope.clone();
-    if retry {
-        // The earlier failure no longer describes the result.
-        collected
-            .warnings
-            .retain(|w| !w.starts_with(COLLECT_FAILED) && !w.starts_with(RETRY_FAILED));
-        if let Some(result) = collected.result.as_mut().and_then(Value::as_object_mut) {
-            result.remove(KEPT_WORKTREE);
+    // An earlier failure no longer describes the result.
+    collected
+        .warnings
+        .retain(|w| !w.starts_with(COLLECT_FAILED) && !w.starts_with(RETRY_FAILED));
+    if let Some(result) = collected.result.as_mut().and_then(Value::as_object_mut) {
+        result.remove(KEPT_WORKTREE);
+    }
+    let collection = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        collect(sup, &plan, id, job_dir, &mut collected, CollectMode::Later)
+    })) {
+        Ok(Ok(collection)) => collection,
+        Ok(Err(why)) => return failed(envelope, why),
+        Err(_) => return failed(envelope, "the collector panicked".to_string()),
+    };
+    // The stored result is this collection already: only the removal was
+    // left to do.
+    let stored = result
+        .is_some_and(|r| r[COLLECTION]["generation"] == json!(collection.generation))
+        && sup
+            .collections(id)
+            .ok()
+            .and_then(|mut all| all.pop())
+            .is_some_and(|last| last.generation == collection.generation && last.done);
+    if !stored {
+        collected.warnings.push(
+            if retry {
+                "the changes could not be collected when the job ended; what the run left in \
+                 the worktree was collected later"
+            } else if collected_before {
+                "the worktree was still there after the result was stored, and holds what \
+                 this result was made from"
+            } else {
+                "the server that ran this job exited before it finished; what the run left in \
+                 the worktree was collected later"
+            }
+            .to_string(),
+        );
+        if let Err(why) = sup.store_envelope(id, &collected) {
+            return failed(envelope, why);
         }
     }
-    if let Err(why) = collect(
-        &plan,
-        &branch,
-        id,
-        &job_dir.join("diff.patch"),
-        &mut collected,
-        if branch_made {
-            CollectMode::OrphanedBranch
-        } else {
-            CollectMode::OrphanedWorktree
-        },
-    ) {
-        return failed(envelope, why);
+    match remove_collected(sup, &plan, id, job_dir, &collection) {
+        Ok(()) => Collected::Removed,
+        // Stored, and safe where it is: the next cleanup looks again.
+        Err(_) => Collected::Kept,
     }
-    collected.warnings.push(if retry {
-        "the changes could not be collected when the job ended; what the run left in the \
-         worktree was collected later"
-            .to_string()
-    } else if branch_made {
-        format!(
-            "the server that ran this job exited after making {branch} but before recording it; \
-             the result was made from the branch as it is, without the collection's own \
-             warnings (left-out files, squashed history), and the branch is not pruned \
-             after branch_ttl_days"
-        )
-    } else {
-        "the server that ran this job exited before it finished; what the run left in the \
-         worktree was collected later"
-            .to_string()
-    });
-    Collected::Stored(collected)
 }
 
 /// Commit what the backend left, and put the branch, changed files and how
@@ -1217,18 +1266,18 @@ fn note_kept(envelope: &mut Envelope, worktree: &Path, why: &str) {
     }
 }
 
-/// Run a job's own collection, and return whether it collected. A
+/// Run a job's own collection, and return what it collected. A
 /// collector that panics fails the job, as it did when the supervisor
 /// caught the panic, but the result keeps what the backend returned and
 /// names the kept worktree like any other failed collection (#583).
-fn collect_or_keep(
+fn collect_or_keep<T>(
     worktree: &Path,
     envelope: &mut Envelope,
-    collector: impl FnOnce(&mut Envelope) -> Result<(), String>,
-) -> bool {
+    collector: impl FnOnce(&mut Envelope) -> Result<T, String>,
+) -> Option<T> {
     let run = std::panic::AssertUnwindSafe(|| collector(&mut *envelope));
     match std::panic::catch_unwind(run) {
-        Ok(collected) => collected.is_ok(),
+        Ok(collected) => collected.ok(),
         Err(panic) => {
             let why = panic
                 .downcast_ref::<&str>()
@@ -1246,47 +1295,128 @@ fn collect_or_keep(
                 format!("collecting the result failed: {why}"),
             ));
             envelope.next_step = None;
-            false
+            None
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum CollectMode {
+    /// The job has just ended, on its own server.
     Completed,
-    OrphanedWorktree,
-    OrphanedBranch,
+    /// A later collection, by cleanup or before a continuation.
+    Later,
 }
 
+/// The result field that names the collection a result was made by.
+const COLLECTION: &str = "collection";
+
+/// The directory, in a job's directory, for the private copies of the
+/// index a collection works on.
+const COLLECT_SCRATCH: &str = "collect";
+
+/// Where a worktree is moved, in its job's directory, while it is checked
+/// one last time before it is removed.
+const HOLDING: &str = "removing";
+
+/// A delegate collection that was made and recorded: its number among
+/// the job's collections, and what the worktree held.
+#[derive(Debug, Clone)]
+struct Collection {
+    generation: i64,
+    snapshot: git::DelegateSnapshot,
+}
+
+/// Where a collection can be stopped, to see what one that died there
+/// leaves and what the next attempt does with it. Only tests stop one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+enum StopAfter {
+    /// The worktree was captured as commits.
+    Capture,
+    /// The intent was recorded.
+    Intent,
+    /// The ref was created.
+    Ref,
+    /// The patch and the recovery pack were saved.
+    Saved,
+}
+
+/// Collect what the backend left in a delegate job's worktree, and put
+/// the ref, commit, changed files and how to take the change into the
+/// result. Runs whether or not the job succeeded, so partial work is kept.
+///
+/// Nothing is written to the worktree's `HEAD`, to its index, or to any
+/// ref that exists. In order: the worktree is captured as commits; the
+/// attempt is recorded, with a ref name no attempt has used; the ref is
+/// created, only if there is none of that name; the patch and a pack of
+/// the commits are saved in the job's directory. The caller then stores
+/// the result, which names the collection, and only after that may the
+/// worktree be removed ([`remove_collected`]).
+///
+/// An attempt that stopped anywhere is safe to repeat: one that was
+/// recorded and still describes the worktree exactly is gone on with, and
+/// anything else is left as it is and a new one is made.
 fn collect(
+    sup: &secondo_core::Supervisor,
     plan: &CollectPlan,
-    branch: &str,
     job_id: &str,
-    diff_path: &Path,
+    job_dir: &Path,
     envelope: &mut Envelope,
     mode: CollectMode,
-) -> Result<(), String> {
+) -> Result<Collection, String> {
+    collect_until(sup, plan, job_id, job_dir, envelope, mode, None)
+        .map(|collection| collection.expect("a collection that is not stopped is made"))
+}
+
+fn collect_until(
+    sup: &secondo_core::Supervisor,
+    plan: &CollectPlan,
+    job_id: &str,
+    job_dir: &Path,
+    envelope: &mut Envelope,
+    mode: CollectMode,
+    stop: Option<StopAfter>,
+) -> Result<Option<Collection>, String> {
     let start = &plan.start;
     let origin = plan.origin.as_ref();
     let worktree_copy = &plan.worktree_copy;
-    let message = format!("secondo delegate {job_id}");
-    // Orphan collection retries on patch errors while it still has the worktree.
-    let changes = match mode {
-        CollectMode::Completed => {
-            git::collect_delegate_with_patch_status(start, branch, &message, diff_path)
+    let kept = |envelope: &mut Envelope, why: String| {
+        // The caller keeps the worktree: when the job has just ended,
+        // the result says where it is (#583).
+        if mode == CollectMode::Completed {
+            note_kept(envelope, &start.worktree, &why);
         }
-        CollectMode::OrphanedWorktree => {
-            git::collect_delegate(start, branch, &message, diff_path).map(|changes| (changes, None))
-        }
-        // A branch made before its server went away is taken as it is.
-        CollectMode::OrphanedBranch => {
-            git::branch_changes(start, branch, diff_path).map(|changes| (changes, None))
-        }
+        why
     };
-    let branch_made = matches!(mode, CollectMode::OrphanedBranch);
+    let made = make_collection(sup, plan, job_id, job_dir, mode, stop);
+    let made = match made {
+        Ok(Some(made)) => made,
+        Ok(None) => return Ok(None),
+        Err(why) => return Err(kept(envelope, why)),
+    };
+    let Made {
+        generation,
+        nonce,
+        reference,
+        capture,
+        commit,
+        source,
+        diff_bytes,
+        patch_error,
+        pack,
+    } = made;
+    let changes = git::DelegateChanges {
+        head: commit.clone(),
+        diff_bytes,
+        ..capture.changes.clone()
+    };
+    let changes: Result<(git::DelegateChanges, Option<ErrorInfo>), ErrorInfo> =
+        Ok((changes, patch_error));
     let fields = match changes {
         Ok((changes, patch_error)) => {
             let diff = changes
-                .branch
+                .head
                 .as_ref()
                 .filter(|_| patch_error.is_none())
                 .map(|_| format!("secondo://jobs/{job_id}/diff"));
@@ -1296,11 +1426,21 @@ fn collect(
                     error.message
                 ));
             }
-            if let Some(made) = changes.branch.as_deref().filter(|made| *made != branch) {
-                envelope.warnings.push(format!(
-                    "could not create the branch {branch} (a branch is in the way of that \
-                     name), so the result is on the branch {made}"
-                ));
+            if capture.off_base {
+                envelope.warnings.push(
+                    "the worktree's HEAD was not at or after the commit the job started from, \
+                     so the result is one commit with the worktree's files on that commit; \
+                     what HEAD named is kept in the recovery pack"
+                        .to_string(),
+                );
+            }
+            if source.is_some() {
+                envelope.warnings.push(
+                    "the result leaves out some of what the worktree held (files left out on \
+                     purpose, content staged and then changed, or the run's own commits); it \
+                     is kept in the recovery pack, as the commit `recovery.source` names"
+                        .to_string(),
+                );
             }
             if !changes.removed_git_entries.is_empty() {
                 envelope.warnings.push(format!(
@@ -1359,8 +1499,7 @@ fn collect(
             if changes.squashed {
                 envelope.warnings.push(
                     "the run's own commits changed symlinks, or the job copied worktree_copy \
-                     paths, so the result branch holds one commit with the checked tree instead \
-                     of them"
+                     paths, so the result is one commit with the checked tree instead of them"
                         .to_string(),
                 );
             }
@@ -1379,18 +1518,8 @@ fn collect(
             let final_head = changes.head.as_deref().unwrap_or(&start.base);
             let no_net_changes =
                 origin.is_some() && git::same_tree(&start.repo_root, &take_from.base, final_head);
-            // A recovered branch may have moved, even to another history:
-            // only the tree diff from where the chain started, if there is
-            // one, and no `commit`, so TTL pruning never deletes a branch
-            // it cannot prove secondo made as it is.
             let take = if no_net_changes {
                 None
-            } else if branch_made {
-                changes
-                    .head
-                    .as_deref()
-                    .filter(|_| !changes.changed_files.is_empty())
-                    .map(|head| vec![apply_patch_step(&take_from.base, head)])
             } else {
                 changes
                     .head
@@ -1423,16 +1552,25 @@ fn collect(
                     .filter(|_| take_from.includes_uncommitted)
                     .map(|_| TAKE_NOTE_UNCOMMITTED.to_string())
             };
-            let commit = if branch_made {
-                None
-            } else {
-                changes.head.clone()
-            };
             json!({
-                "branch": changes.branch,
+                // The ref this collection created at `commit`, in the
+                // caller's repository, and the collection itself. No
+                // branch is made: `branch` stays, as null, for readers of
+                // earlier results.
+                "branch": Value::Null,
+                "ref": reference,
                 "commit": commit,
+                COLLECTION: {"generation": generation, "nonce": nonce},
+                // A copy of the commits in the job's directory, which does
+                // not depend on the ref: `git unpack-objects < <pack>`
+                // brings them back into the repository.
+                "recovery": pack.as_ref().map(|pack| json!({
+                    "pack": pack.display().to_string(),
+                    "commit": commit,
+                    "source": source,
+                })),
                 "base": start.base,
-                // The git directory that holds the branch, for cleanup: the
+                // The git directory that holds the ref: the
                 // workspace can be a linked worktree that is removed later.
                 "repository": start
                     .git_dir
@@ -1455,14 +1593,7 @@ fn collect(
                 "worktree_copy": (!worktree_copy.is_empty()).then_some(worktree_copy),
             })
         }
-        Err(e) => {
-            // The caller keeps the worktree: when the job has just ended,
-            // the result says where it is (#583).
-            if matches!(mode, CollectMode::Completed) {
-                note_kept(envelope, &start.worktree, &e.message);
-            }
-            return Err(e.message);
-        }
+        Err(e) => return Err(kept(envelope, e.message)),
     };
     let result = envelope.result.get_or_insert_with(|| json!({}));
     if !result.is_object() {
@@ -1471,7 +1602,235 @@ fn collect(
     if let (Some(obj), Value::Object(add)) = (result.as_object_mut(), fields) {
         obj.extend(add);
     }
-    Ok(())
+    Ok(Some(Collection {
+        generation,
+        snapshot: capture.snapshot,
+    }))
+}
+
+/// What [`make_collection`] made.
+struct Made {
+    generation: i64,
+    nonce: String,
+    reference: Option<String>,
+    capture: git::DelegateCapture,
+    commit: Option<String>,
+    source: Option<String>,
+    diff_bytes: u64,
+    patch_error: Option<ErrorInfo>,
+    pack: Option<std::path::PathBuf>,
+}
+
+/// The steps of [`collect`] that touch the repository and the state
+/// database, up to and including the saved patch and pack.
+fn make_collection(
+    sup: &secondo_core::Supervisor,
+    plan: &CollectPlan,
+    job_id: &str,
+    job_dir: &Path,
+    mode: CollectMode,
+    stop: Option<StopAfter>,
+) -> Result<Option<Made>, String> {
+    let start = &plan.start;
+    let root = &start.repo_root;
+    // A removal that stopped after moving the worktree aside: it goes
+    // back, and is looked at like any other.
+    let holding = job_dir.join(HOLDING);
+    if !start.worktree.exists() && holding.is_dir() {
+        std::fs::rename(&holding, &start.worktree)
+            .map_err(|e| format!("could not put the worktree back: {e}"))?;
+    }
+    let message = format!("secondo delegate {job_id}");
+    let capture = git::capture_delegate(start, &message, &job_dir.join(COLLECT_SCRATCH))
+        .map_err(|e| e.message)?;
+    if stop == Some(StopAfter::Capture) {
+        return Ok(None);
+    }
+    let worktree = start.worktree.display().to_string();
+    let git_dir = start.git_dir.display().to_string();
+    // The last attempt is gone on with only if it describes this worktree
+    // exactly: the same `HEAD`, index and files, not just the same result
+    // tree, and commits that are still there with the trees made now.
+    let same_commit = |recorded: &Option<String>, now: &Option<String>| match (recorded, now) {
+        (None, None) => true,
+        (Some(recorded), Some(now)) => {
+            git::resolve_commit(root, recorded).is_some() && git::same_tree(root, recorded, now)
+        }
+        _ => false,
+    };
+    let resumed = sup.collections(job_id)?.pop().filter(|last| {
+        let was = &last.intent;
+        was.worktree == worktree
+            && was.git_dir == git_dir
+            && was.head == capture.snapshot.head
+            && was.index_id == capture.snapshot.index
+            && was.files == capture.snapshot.files
+            && same_commit(&was.commit, &capture.commit)
+            && same_commit(&was.source, &capture.source)
+    });
+    let mut attempt = resumed;
+    // A ref in the way of a recorded name is never moved: a new attempt
+    // takes a new name. Once is enough, since no one else knows it.
+    for _ in 0..2 {
+        let record = match attempt.take() {
+            Some(record) => record,
+            None => {
+                let nonce = secondo_core::Supervisor::new_nonce();
+                let intent = secondo_core::db::CollectionIntent {
+                    job_id: job_id.to_string(),
+                    reference: capture
+                        .commit
+                        .as_ref()
+                        .map(|_| format!("refs/secondo/jobs/{job_id}/{nonce}")),
+                    nonce,
+                    server_id: sup.server_id().to_string(),
+                    worktree: worktree.clone(),
+                    git_dir: git_dir.clone(),
+                    head: capture.snapshot.head.clone(),
+                    index_id: capture.snapshot.index.clone(),
+                    files: capture.snapshot.files.clone(),
+                    commit: capture.commit.clone(),
+                    source: capture.source.clone(),
+                };
+                // Recorded before the ref exists: a ref with no record was
+                // not made here, and a record with no ref was not created.
+                let generation = sup.begin_collection(&intent)?;
+                secondo_core::db::CollectionRecord {
+                    intent,
+                    generation,
+                    done: false,
+                }
+            }
+        };
+        if stop == Some(StopAfter::Intent) {
+            return Ok(None);
+        }
+        let intent = &record.intent;
+        if let (Some(reference), Some(commit)) = (&intent.reference, &intent.commit) {
+            let at = git::ref_commit(root, reference).or_else(|| {
+                // Created only: the update fails if a ref of the name
+                // exists, and a symbolic ref is not followed.
+                let _ = git::create_ref(root, reference, commit);
+                git::ref_commit(root, reference)
+            });
+            if at.as_deref() != Some(commit.as_str()) {
+                continue;
+            }
+        }
+        if stop == Some(StopAfter::Ref) {
+            return Ok(None);
+        }
+        let diff_path = job_dir.join("diff.patch");
+        let (diff_bytes, patch_error) = match &intent.commit {
+            Some(commit) => match git::write_delegate_patch(start, commit, &diff_path) {
+                Ok(bytes) => (bytes, None),
+                // A later collection still has the worktree, and tries
+                // again; a job that has just ended reports it.
+                Err(e) if mode == CollectMode::Later => return Err(e.message),
+                Err(e) => (0, Some(e)),
+            },
+            None => {
+                let _ = std::fs::write(&diff_path, "");
+                (0, None)
+            }
+        };
+        // The copy that does not depend on the ref. Without it the
+        // worktree is the only other copy, so collection fails and the
+        // worktree stays.
+        let wants: Vec<&str> = intent
+            .commit
+            .iter()
+            .chain(&intent.source)
+            .map(String::as_str)
+            .collect();
+        let pack = if wants.is_empty() {
+            None
+        } else {
+            let name = format!("recovery-{}", record.generation);
+            Some(
+                git::save_recovery_pack(root, job_dir, &name, &wants, &start.base)
+                    .map_err(|e| format!("could not save the recovery pack: {e}"))?,
+            )
+        };
+        if stop == Some(StopAfter::Saved) {
+            return Ok(None);
+        }
+        return Ok(Some(Made {
+            generation: record.generation,
+            nonce: intent.nonce.clone(),
+            reference: intent.reference.clone(),
+            commit: intent.commit.clone(),
+            source: intent.source.clone(),
+            capture,
+            diff_bytes,
+            patch_error,
+            pack,
+        }));
+    }
+    Err("a ref was in the way of the result, twice".to_string())
+}
+
+/// Remove a delegate job's worktree, if nothing in it would be lost. The
+/// caller holds the worktree's claim lock, which keeps other servers out.
+///
+/// It is removed only when `collection` is the job's last, its result is
+/// stored and names it, its ref is at its commit, the recovery pack holds
+/// its commits, and the worktree holds exactly what was collected, both
+/// before and after it is moved out of the way of anything that would
+/// write to it by its path.
+fn remove_collected(
+    sup: &secondo_core::Supervisor,
+    plan: &CollectPlan,
+    job_id: &str,
+    job_dir: &Path,
+    collection: &Collection,
+) -> Result<(), String> {
+    let start = &plan.start;
+    let root = &start.repo_root;
+    let last = sup
+        .collections(job_id)?
+        .pop()
+        .filter(|last| last.generation == collection.generation && last.done)
+        .ok_or("the collection is not the job's last stored one")?;
+    let record = sup.record(job_id).map_err(|e| e.message)?;
+    let result = record
+        .envelope
+        .as_ref()
+        .and_then(|envelope| envelope.result.as_ref())
+        .filter(|result| result[COLLECTION]["generation"] == json!(collection.generation))
+        .ok_or("the stored result does not name the collection")?;
+    let intent = &last.intent;
+    if let (Some(reference), Some(commit)) = (&intent.reference, &intent.commit)
+        && git::ref_commit(root, reference).as_deref() != Some(commit.as_str())
+    {
+        return Err(format!("{reference} is not at the collected commit"));
+    }
+    let wants: Vec<&str> = intent
+        .commit
+        .iter()
+        .chain(&intent.source)
+        .map(String::as_str)
+        .collect();
+    if !wants.is_empty() {
+        let pack = result["recovery"]["pack"]
+            .as_str()
+            .ok_or("the stored result names no recovery pack")?;
+        git::verify_recovery_pack(root, Path::new(pack), &wants)?;
+    }
+    let expect = git::DelegateSnapshot::new(
+        intent.head.clone(),
+        intent.index_id.clone(),
+        intent.files.clone(),
+    );
+    if expect != collection.snapshot {
+        return Err("the collection is not the one recorded".to_string());
+    }
+    git::remove_captured_worktree(
+        start,
+        &expect,
+        &job_dir.join(COLLECT_SCRATCH),
+        &job_dir.join(HOLDING),
+    )
 }
 
 /// `git apply` from the repository root, wherever it is run: from a
@@ -1481,7 +1840,7 @@ pub const APPLY_FROM_ROOT: &str = "git -C \"$(git rev-parse --show-toplevel)\" a
 /// How to bring the change into the caller's tree.
 /// The note that goes with `take` for a job that includes uncommitted
 /// changes. `take` itself holds only commands.
-pub(crate) const TAKE_NOTE_UNCOMMITTED: &str = "The branch starts from a snapshot of your \
+pub(crate) const TAKE_NOTE_UNCOMMITTED: &str = "The result starts from a snapshot of your \
      uncommitted changes, so apply it to a tree that still has them.";
 
 fn apply_patch_step(base: &str, commit: &str) -> String {
@@ -1519,8 +1878,9 @@ mod tests {
             "result": "the answer"
         }))
         .unwrap();
-        let collected = collect_or_keep(&worktree, &mut envelope, |_| panic!("fixture panic"));
-        assert!(!collected);
+        let collected: Option<()> =
+            collect_or_keep(&worktree, &mut envelope, |_| panic!("fixture panic"));
+        assert!(collected.is_none());
         // The job did not complete: its work was not collected.
         assert!(!envelope.ok);
         assert_eq!(
@@ -1541,10 +1901,10 @@ mod tests {
         // A collection that only fails leaves the job as the backend
         // left it; the collector itself adds the warning.
         let mut envelope = Envelope::running(envelope.job.clone().unwrap());
-        assert!(collect_or_keep(&worktree, &mut envelope, |_| Ok(())));
-        assert!(!collect_or_keep(&worktree, &mut envelope, |_| Err(
-            "no".to_string()
-        )));
+        assert!(collect_or_keep(&worktree, &mut envelope, |_| Ok(())).is_some());
+        assert!(
+            collect_or_keep(&worktree, &mut envelope, |_| Err::<(), _>("no".to_string())).is_none()
+        );
         assert!(envelope.ok && envelope.error.is_none());
     }
 

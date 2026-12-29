@@ -497,7 +497,7 @@ async fn repeating_a_delegate_cancel_refreshes_its_saved_patch_handoff() {
         .await;
     assert!(!is_error, "{cancelled}");
     assert_eq!(cancelled["job"]["state"], "cancelled");
-    let branch = cancelled["result"]["branch"].as_str().unwrap();
+    let branch = cancelled["result"]["ref"].as_str().unwrap();
     assert_eq!(
         git(&work, &["show", &format!("{branch}:made.txt")]),
         "partial work\n"
@@ -505,17 +505,7 @@ async fn repeating_a_delegate_cancel_refreshes_its_saved_patch_handoff() {
     assert!(!dir.path().join(relative_worktree).exists());
 
     let state = dir.path().join("state");
-    rusqlite::Connection::open(state.join("state.db"))
-        .unwrap()
-        .execute("UPDATE jobs SET finished_at = 1 WHERE id = ?1", [id])
-        .unwrap();
-    let sup =
-        secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state.clone())).unwrap();
-    assert_eq!(
-        sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO)
-            .branches_deleted,
-        1
-    );
+    expire_result(&work, &cancelled["result"]);
     std::fs::remove_file(state.join("jobs").join(id).join("diff.patch")).unwrap();
     let (retrieved, is_error, _) = server
         .call("secondo_job_result", json!({"job_id": id}))
@@ -1049,7 +1039,7 @@ async fn working_tree_snapshots_keep_unstaged_case_only_renames() {
     let result = &delegate["result"];
     assert_eq!(result["includes_uncommitted"], true, "{result}");
     assert_eq!(result["changed_files"], json!(["report.txt"]), "{result}");
-    let branch = result["branch"].as_str().unwrap();
+    let branch = result["ref"].as_str().unwrap();
     assert_eq!(
         git(&work, &["ls-tree", "-r", "--name-only", branch]).trim(),
         "notes.txt\nreport.txt\nsample.txt"
@@ -1947,7 +1937,7 @@ async fn context_file_budget_omissions_reach_the_prompt() {
 #[tokio::test]
 async fn from_job_refreshes_a_pruned_delegate_handoff() {
     let dir = tempfile::tempdir().unwrap();
-    work_repo(dir.path());
+    let work = work_repo(dir.path());
     let codex = format!("#version codex-cli 0.177.4\n#write made.txt=delegated\n{CODEX_FIXTURE}");
     let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
     let (delegate, is_error, _) = server
@@ -1959,17 +1949,8 @@ async fn from_job_refreshes_a_pruned_delegate_handoff() {
     assert!(!is_error, "{delegate}");
     let id = delegate["job"]["id"].as_str().unwrap();
     let state = dir.path().join("state");
-    rusqlite::Connection::open(state.join("state.db"))
-        .unwrap()
-        .execute("UPDATE jobs SET finished_at = 1 WHERE id = ?1", [id])
-        .unwrap();
     let patch = state.join("jobs").join(id).join("diff.patch");
-    let sup = secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state)).unwrap();
-    assert_eq!(
-        sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO)
-            .branches_deleted,
-        1
-    );
+    expire_result(&work, &delegate["result"]);
 
     let input = json!({"question": "summarize the job", "backend": "claude", "from_job": id});
     let (first, is_error, _) = server.call("secondo_ask", input.clone()).await;
@@ -2501,7 +2482,7 @@ async fn a_killed_servers_delegate_work_is_collected_before_cleanup() {
     first.child.wait().await.unwrap();
 
     // The next server fails the job; an hour later, cleanup collects its
-    // worktree into a branch before removing it.
+    // worktree before removing it.
     let other = dir.path().join("second");
     std::fs::create_dir_all(&other).unwrap();
     let state = dir.path().join("state");
@@ -2526,16 +2507,17 @@ async fn a_killed_servers_delegate_work_is_collected_before_cleanup() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(!worktree.exists(), "cleanup left the worktree");
-    let branch = format!("secondo/{id}");
-    assert_eq!(
-        git(&work, &["show", &format!("{branch}:made.txt")]),
-        "partial work\n"
-    );
     let (envelope, _, _) = third
         .call("secondo_job_result", json!({"job_id": id}))
         .await;
     assert_eq!(envelope["job"]["state"], "failed", "{envelope}");
-    assert_eq!(envelope["result"]["branch"], branch, "{envelope}");
+    let reference = result_ref(&envelope["result"], &id);
+    assert_eq!(
+        git(&work, &["show", &format!("{reference}:made.txt")]),
+        "partial work\n"
+    );
+    // No branch is made.
+    assert_eq!(secondo_branches(&work), "");
     assert!(
         envelope["warnings"]
             .to_string()
@@ -2625,8 +2607,8 @@ async fn orphaned_work_from_a_removed_linked_checkout_is_kept() {
 }
 
 /// A branch at the worktree's last commit does not hold work that was
-/// never committed: cleanup collects that work too, onto the fallback name,
-/// before it removes the worktree, and leaves the branch alone (#583).
+/// never committed: cleanup collects that work too, on a ref of the job's
+/// own, before it removes the worktree, and leaves the branch alone (#583).
 #[cfg(unix)]
 #[tokio::test]
 async fn cleanup_collects_work_a_branch_made_earlier_never_captured() {
@@ -2684,26 +2666,30 @@ async fn cleanup_collects_work_a_branch_made_earlier_never_captured() {
     }
     assert!(!worktree.exists(), "cleanup left the worktree");
     assert_eq!(git(&work, &["rev-parse", &branch]), earlier);
-    let fallback = format!("secondo-{id}");
-    assert_eq!(
-        git(&work, &["show", &format!("{fallback}:late.txt")]),
-        "not committed\n"
-    );
-    assert_eq!(
-        git(&work, &["show", &format!("{fallback}:made.txt")]),
-        "edited later\n"
-    );
     let (envelope, _, _) = third
         .call("secondo_job_result", json!({"job_id": id}))
         .await;
-    assert_eq!(envelope["result"]["branch"], fallback, "{envelope}");
+    let reference = result_ref(&envelope["result"], &id);
+    assert_eq!(
+        git(&work, &["show", &format!("{reference}:late.txt")]),
+        "not committed\n"
+    );
+    assert_eq!(
+        git(&work, &["show", &format!("{reference}:made.txt")]),
+        "edited later\n"
+    );
+    // The commit made in the worktree is kept under the new work.
+    assert_eq!(
+        git(&work, &["rev-parse", &format!("{reference}^")]),
+        earlier
+    );
+    assert_eq!(secondo_branches(&work), branch);
     third.close().await;
 }
 
-/// A branch named like the job's and holding what its worktree holds, with
-/// no record that a collection of the job made it, is someone else's: the
-/// worktree is collected onto the fallback name, and that branch is
-/// neither named as the result nor moved, so pruning never deletes it
+/// A branch named like the job's and holding what its worktree holds is
+/// someone else's: the worktree is collected on a ref of the job's own,
+/// and that branch is neither named as the result, moved nor deleted
 /// (#583).
 #[cfg(unix)]
 #[tokio::test]
@@ -2738,7 +2724,7 @@ async fn a_branch_the_job_did_not_record_making_is_not_its_result() {
     let made_by_someone = git(&work, &["rev-parse", &branch]);
 
     // The next server fails the job; an hour later, cleanup collects its
-    // worktree into a branch before removing it.
+    // worktree before removing it.
     let other = dir.path().join("second");
     std::fs::create_dir_all(&other).unwrap();
     let state = dir.path().join("state");
@@ -2766,11 +2752,11 @@ async fn a_branch_the_job_did_not_record_making_is_not_its_result() {
     let (envelope, _, _) = third
         .call("secondo_job_result", json!({"job_id": id}))
         .await;
-    let fallback = format!("secondo-{id}");
-    assert_eq!(envelope["result"]["branch"], fallback, "{envelope}");
+    let reference = result_ref(&envelope["result"], &id);
     assert_eq!(git(&work, &["rev-parse", &branch]), made_by_someone);
+    assert_eq!(secondo_branches(&work), branch);
     assert_eq!(
-        git(&work, &["show", &format!("{fallback}:made.txt")]),
+        git(&work, &["show", &format!("{reference}:made.txt")]),
         "partial work\n"
     );
     third.close().await;
@@ -2806,16 +2792,12 @@ async fn a_branch_made_before_the_server_died_gets_its_patch_and_result() {
     git(&worktree, &["add", "-A"]);
     git(&worktree, &["commit", "-q", "-m", "collected"]);
     git(&worktree, &["branch", &branch, "HEAD"]);
-    // With its record of making it, as the collection writes one.
     let head = git(&worktree, &["rev-parse", "HEAD"]);
-    std::fs::write(
-        dir.path().join("state/jobs").join(&id).join("branch.made"),
-        format!("{branch}\n{}\n", head.trim()),
-    )
-    .unwrap();
 
     // The next server fails the job; an hour later, cleanup collects its
-    // worktree into a branch before removing it.
+    // worktree before removing it. The branch an earlier version made is
+    // not taken for the result: the commit in the worktree is collected
+    // on a ref of the job's own.
     let other = dir.path().join("second");
     std::fs::create_dir_all(&other).unwrap();
     let state = dir.path().join("state");
@@ -2848,31 +2830,36 @@ async fn a_branch_made_before_the_server_died_gets_its_patch_and_result() {
         .call("secondo_job_result", json!({"job_id": id}))
         .await;
     assert_eq!(envelope["job"]["state"], "failed", "{envelope}");
-    assert_eq!(envelope["result"]["branch"], branch, "{envelope}");
-    assert!(
-        envelope["warnings"]
-            .to_string()
-            .contains("the result was made from the branch as it is"),
-        "{envelope}"
-    );
+    let reference = result_ref(&envelope["result"], &id);
+    assert_eq!(git(&work, &["rev-parse", &reference]), head);
+    assert_eq!(envelope["result"]["commit"], head.trim(), "{envelope}");
+    assert_eq!(git(&work, &["rev-parse", &branch]), head);
     assert_eq!(
         envelope["result"]["changed_files"],
         json!(["made.txt"]),
         "{envelope}"
     );
-    // Only the tree diff, and no `commit`: the branch may have moved.
-    let take = envelope["result"]["take"].as_array().unwrap();
+    // A result an earlier version recovered from such a branch is still
+    // read: only the tree diff, the branch, and no `commit`, since the
+    // branch may have moved.
     let collected = git(&work, &["rev-parse", &branch]);
+    let take = envelope["result"]["take"].as_array().unwrap().clone();
+    let take = vec![take.last().unwrap().clone()];
     assert!(
-        take.len() == 1
-            && take[0].as_str().unwrap().starts_with("git diff --binary")
+        take[0].as_str().unwrap().starts_with("git diff --binary")
             && take[0]
                 .as_str()
                 .unwrap()
                 .contains(&format!(" {} |", collected.trim())),
         "{envelope}"
     );
-    assert!(envelope["result"]["commit"].is_null(), "{envelope}");
+    git(&work, &["update-ref", "-d", &reference]);
+    envelope["result"]["take"] = json!(take);
+    envelope["result"]["branch"] = json!(branch);
+    envelope["result"]["commit"] = Value::Null;
+    for field in ["ref", "collection", "recovery"] {
+        envelope["result"].as_object_mut().unwrap().remove(field);
+    }
     let patch = std::fs::read_to_string(state.join("jobs").join(&id).join("diff.patch")).unwrap();
     assert!(patch.contains("+partial work"), "{patch}");
 
@@ -2966,7 +2953,9 @@ async fn a_recovered_delegate_offers_its_patch_after_the_starting_snapshot_expir
         .await;
     assert!(!is_error, "{envelope}");
     let id = envelope["job"]["id"].as_str().unwrap().to_string();
-    let branch = envelope["result"]["branch"].as_str().unwrap().to_string();
+    // A result as an earlier version recovered it: on a branch.
+    let reference = result_ref(&envelope["result"], &id);
+    let branch = format!("secondo/{id}");
     let base = envelope["result"]["base"].as_str().unwrap().to_string();
     assert_eq!(envelope["result"]["includes_uncommitted"], true);
 
@@ -2997,6 +2986,11 @@ async fn a_recovered_delegate_offers_its_patch_after_the_starting_snapshot_expir
         .replace(envelope["result"]["commit"].as_str().unwrap(), &head);
     envelope["result"]["commit"] = Value::Null;
     envelope["result"]["take"] = json!([take]);
+    envelope["result"]["branch"] = json!(branch);
+    for field in ["ref", "collection", "recovery"] {
+        envelope["result"].as_object_mut().unwrap().remove(field);
+    }
+    git(&work, &["update-ref", "-d", &reference]);
     let state = dir.path().join("state");
     rusqlite::Connection::open(state.join("state.db"))
         .unwrap()
@@ -3109,7 +3103,7 @@ async fn continuing_again_collects_an_orphaned_continuation_first() {
     }
 
     // Retrying from the first job takes the worktree back; the orphaned
-    // continuation's work goes to its own branch first.
+    // continuation's work goes to its own ref first.
     let other = dir.path().join("second");
     std::fs::create_dir_all(&other).unwrap();
     let state = dir.path().join("state");
@@ -3122,17 +3116,13 @@ async fn continuing_again_collects_an_orphaned_continuation_first() {
         )
         .await;
     assert!(!is_error, "{envelope}");
-    assert_eq!(
-        git(&work, &["show", &format!("secondo/{orphan}:two.txt")]),
-        "orphaned work\n"
-    );
     let (envelope, _, _) = second
         .call("secondo_job_result", json!({"job_id": orphan}))
         .await;
+    let reference = result_ref(&envelope["result"], &orphan);
     assert_eq!(
-        envelope["result"]["branch"],
-        format!("secondo/{orphan}"),
-        "{envelope}"
+        git(&work, &["show", &format!("{reference}:two.txt")]),
+        "orphaned work\n"
     );
     second.close().await;
 }
@@ -4822,8 +4812,11 @@ async fn delegate_commits_to_a_branch_and_leaves_the_caller_alone() {
     assert_eq!(envelope["job"]["resolved"]["sandbox"], "workspace_write");
     let id = envelope["job"]["id"].as_str().unwrap();
     let result = &envelope["result"];
-    let branch = format!("secondo/{id}");
-    assert_eq!(result["branch"], branch.as_str());
+    // The result is a commit on a ref of the job's own, and no branch.
+    let branch = result_ref(result, id);
+    assert_eq!(result["commit"], git(&work, &["rev-parse", &branch]).trim());
+    assert_eq!(secondo_branches(&work), "");
+    assert_eq!(result["collection"]["generation"], 1, "{result}");
     assert_eq!(result["includes_uncommitted"], true);
     // `take` holds only commands; the note is beside it (#309).
     let take = result["take"].as_array().unwrap();
@@ -4954,7 +4947,10 @@ async fn delegate_take_keeps_the_collected_commit_when_the_branch_moves() {
     let id = delegate["job"]["id"].as_str().unwrap().to_string();
     let result = &delegate["result"];
     let commit = result["commit"].as_str().unwrap().to_string();
-    let branch = result["branch"].as_str().unwrap().to_string();
+    result_ref(result, &id);
+    // A branch at the result, as an earlier version made one.
+    let branch = format!("secondo/{id}");
+    git(&work, &["branch", &branch, &commit]);
     let base = result["base"].as_str().unwrap().to_string();
     let take = result["take"].clone();
     let (diff, _) = server
@@ -4991,6 +4987,10 @@ async fn delegate_take_keeps_the_collected_commit_when_the_branch_moves() {
 
     // Simulate a stored result that still carries the old branch-based steps.
     let state = dir.path().join("state");
+    delegate["result"]["branch"] = json!(branch);
+    for field in ["ref", "collection", "recovery"] {
+        delegate["result"].as_object_mut().unwrap().remove(field);
+    }
     let flags = secondo_core::git::PATCH_DIFF_ARGS.join(" ");
     delegate["result"]["take"] = json!([
         format!("git cherry-pick {base}..{branch}"),
@@ -5025,8 +5025,8 @@ async fn delegate_take_keeps_the_collected_commit_when_the_branch_moves() {
     assert_eq!(envelope["result"]["take"], retrieved["result"]["take"]);
     server.close().await;
 
-    // Cleanup preserves a moved branch. Once restored to the collected tip,
-    // pruning still makes take use the saved patch.
+    // Cleanup deletes no branch, moved or not. Once the branch is gone,
+    // take uses the saved patch.
     rusqlite::Connection::open(state.join("state.db"))
         .unwrap()
         .execute("UPDATE jobs SET finished_at = 1 WHERE id = ?1", [&id])
@@ -5037,7 +5037,12 @@ async fn delegate_take_keeps_the_collected_commit_when_the_branch_moves() {
     assert_eq!(cleanup.branches_kept, 1, "{cleanup:?}");
     git(&work, &["branch", "-f", &branch, &commit]);
     let cleanup = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
-    assert_eq!(cleanup.branches_deleted, 1, "{cleanup:?}");
+    assert_eq!(cleanup.branches_deleted, 0, "{cleanup:?}");
+    assert_eq!(cleanup.branches_kept, 1, "{cleanup:?}");
+    assert_eq!(git(&work, &["rev-parse", &branch]).trim(), commit);
+    git(&work, &["branch", "-D", &branch]);
+    let cleanup = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
+    assert_eq!(cleanup.branches_deleted, 0, "{cleanup:?}");
     let pruned = sup.record(&id).unwrap().envelope.unwrap().result.unwrap();
     assert!(pruned["branch"].is_null(), "{pruned}");
     assert_eq!(pruned["take"].as_array().unwrap().len(), 1);
@@ -5084,7 +5089,6 @@ async fn delegate_warns_about_case_only_paths_in_saved_and_cumulative_patches() 
     };
     warn(&first);
     let first_id = first["job"]["id"].as_str().unwrap();
-    let first_branch = first["result"]["branch"].as_str().unwrap();
     let (diff, _) = server
         .request("resources/read", json!({"uri": first["result"]["diff"]}))
         .await;
@@ -5109,18 +5113,19 @@ async fn delegate_warns_about_case_only_paths_in_saved_and_cumulative_patches() 
     warn(&next);
     server.close().await;
 
+    // Once the commits are gone, take uses the saved patch.
     let state = dir.path().join("state");
-    rusqlite::Connection::open(state.join("state.db"))
-        .unwrap()
-        .execute("UPDATE jobs SET finished_at = 1 WHERE id = ?1", [first_id])
-        .unwrap();
-    let sup =
-        secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state.clone())).unwrap();
-    let cleanup = sup.cleanup_with(Some(Duration::from_secs(86400)), Duration::ZERO);
-    assert_eq!(cleanup.branches_deleted, 1, "{cleanup:?}");
-    assert!(git(&work, &["branch", "--list", first_branch]).is_empty());
-    let mut pruned = serde_json::to_value(sup.record(first_id).unwrap().envelope.unwrap()).unwrap();
-    assert!(pruned["result"]["branch"].is_null(), "{pruned}");
+    git(
+        &work,
+        &["update-ref", "-d", next["result"]["ref"].as_str().unwrap()],
+    );
+    expire_result(&work, &first["result"]);
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let (pruned, is_error, _) = server
+        .call("secondo_job_result", json!({"job_id": first_id}))
+        .await;
+    assert!(!is_error, "{pruned}");
+    assert_eq!(pruned["result"]["take_uses_saved_patch"], true, "{pruned}");
     assert!(
         pruned["result"]["take"][0]
             .as_str()
@@ -5128,10 +5133,10 @@ async fn delegate_warns_about_case_only_paths_in_saved_and_cumulative_patches() 
             .contains("diff.patch")
     );
     warn(&pruned);
-    drop(sup);
 
     // Simulate an older stored result without the collection-time advisory.
-    pruned["warnings"]
+    let mut stored = first.clone();
+    stored["warnings"]
         .as_array_mut()
         .unwrap()
         .retain(|warning| {
@@ -5144,10 +5149,9 @@ async fn delegate_warns_about_case_only_paths_in_saved_and_cumulative_patches() 
         .unwrap()
         .execute(
             "UPDATE jobs SET envelope = ?1 WHERE id = ?2",
-            [pruned.to_string(), first_id.to_string()],
+            [stored.to_string(), first_id.to_string()],
         )
         .unwrap();
-    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
     let (older, is_error, _) = server
         .call("secondo_job_result", json!({"job_id": first_id}))
         .await;
@@ -5184,7 +5188,7 @@ async fn delegate_result_offers_the_saved_patch_after_the_collected_commit_expir
         .await;
     assert!(!is_error, "{second}");
     let id = second["job"]["id"].as_str().unwrap();
-    let branch = second["result"]["branch"].as_str().unwrap();
+    let branch = second["result"]["ref"].as_str().unwrap();
     let commit = second["result"]["commit"].as_str().unwrap();
     assert_eq!(second["result"]["base"], base);
     let (intact, _, _) = server
@@ -5193,7 +5197,7 @@ async fn delegate_result_offers_the_saved_patch_after_the_collected_commit_expir
     assert_eq!(intact["result"]["take"], second["result"]["take"]);
     server.close().await;
 
-    git(&work, &["branch", "-f", branch, base]);
+    git(&work, &["update-ref", branch, base]);
     git(&work, &["reflog", "expire", "--expire=now", "--all"]);
     git(&work, &["gc", "-q", "--prune=now"]);
     assert_eq!(git(&work, &["rev-parse", branch]).trim(), base);
@@ -5217,7 +5221,7 @@ async fn delegate_result_offers_the_saved_patch_after_the_collected_commit_expir
     let retrieved = &reply["structuredContent"];
     assert_eq!(retrieved["ok"], true, "{retrieved}");
     let result = &retrieved["result"];
-    assert_eq!(result["branch"], branch);
+    assert_eq!(result["ref"], branch);
     assert_eq!(result["commit"], commit);
     assert_eq!(result["take_uses_saved_patch"], true);
     assert_eq!(result["take"].as_array().unwrap().len(), 1, "{result}");
@@ -5481,15 +5485,14 @@ async fn delegate_keeps_its_git_handoff_when_the_patch_cannot_be_saved() {
         )
         .await;
     assert!(!is_error, "{finished}");
-    let branch = format!("secondo/{id}");
-    let commit = git(&work, &["rev-parse", "--verify", &branch]);
+    let result = &finished["result"];
+    let reference = result_ref(result, id);
+    let commit = git(&work, &["rev-parse", "--verify", &reference]);
     let commit = commit.trim();
     assert_eq!(
         git(&work, &["show", &format!("{commit}:saved-note.txt")]).trim(),
         "synthetic edit"
     );
-    let result = &finished["result"];
-    assert_eq!(result["branch"], branch, "{finished}");
     assert_eq!(result["commit"], commit);
     assert_eq!(result["changed_files"], json!(["saved-note.txt"]));
     let base = result["base"].as_str().unwrap();
@@ -5519,10 +5522,10 @@ async fn delegate_keeps_its_git_handoff_when_the_patch_cannot_be_saved() {
     server.close().await;
 }
 
-/// A branch named `secondo` blocks every `secondo/<id>`: the result goes on
-/// the fallback name instead of being lost (#583).
+/// A branch named `secondo`, which blocks every branch `secondo/<id>`, is
+/// not in the way of a result: it goes on a ref of the job's own (#583).
 #[tokio::test]
-async fn delegate_uses_a_fallback_branch_when_a_secondo_branch_is_in_the_way() {
+async fn a_branch_named_secondo_is_not_in_the_way_of_a_result() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
     git(&work, &["branch", "secondo"]);
@@ -5534,8 +5537,11 @@ async fn delegate_uses_a_fallback_branch_when_a_secondo_branch_is_in_the_way() {
     assert!(!is_error, "{envelope}");
     let id = envelope["job"]["id"].as_str().unwrap();
     let result = &envelope["result"];
-    let branch = format!("secondo-{id}");
-    assert_eq!(result["branch"], branch.as_str(), "{envelope}");
+    let branch = result_ref(result, id);
+    assert_eq!(
+        git(&work, &["branch", "--list", "secondo*"]).trim(),
+        "secondo"
+    );
     let commit = git(&work, &["rev-parse", "--verify", &branch]);
     assert_eq!(result["commit"], commit.trim(), "{envelope}");
     assert_eq!(
@@ -5544,12 +5550,7 @@ async fn delegate_uses_a_fallback_branch_when_a_secondo_branch_is_in_the_way() {
     );
     assert_eq!(result["diff"], format!("secondo://jobs/{id}/diff"));
     let warnings = envelope["warnings"].to_string();
-    assert!(
-        warnings.contains(&format!("could not create the branch secondo/{id}"))
-            && warnings.contains(&format!("the result is on the branch {branch}")),
-        "{envelope}"
-    );
-    assert!(!warnings.contains("could not collect"), "{envelope}");
+    assert!(!warnings.contains("could not"), "{envelope}");
     // Collected, so the worktree is removed as usual.
     assert!(
         !dir.path().join("state/worktrees").join(id).exists(),
@@ -5575,11 +5576,10 @@ async fn delegate_keeps_its_worktree_when_collection_fails() {
         .await;
     assert!(!is_error, "{started}");
     let id = started["job"]["id"].as_str().unwrap().to_string();
-    // Branches below both names the result could go on: neither can be made.
-    let blockers = [format!("secondo/{id}/x"), format!("secondo-{id}/x")];
-    for blocker in &blockers {
-        git(&work, &["branch", blocker]);
-    }
+    // A ref where the job's refs go: none of them can be made.
+    let blocker = format!("refs/secondo/jobs/{id}");
+    git(&work, &["update-ref", &blocker, "HEAD"]);
+    let blocked_at = git(&work, &["rev-parse", &blocker]);
     let (finished, is_error, _) = server
         .call(
             "secondo_job_result",
@@ -5594,7 +5594,8 @@ async fn delegate_keeps_its_worktree_when_collection_fails() {
         "the worktree was removed: {finished}"
     );
     let result = &finished["result"];
-    assert_eq!(result["branch"], Value::Null, "{finished}");
+    assert_eq!(result["ref"], Value::Null, "{finished}");
+    assert_eq!(git(&work, &["rev-parse", &blocker]), blocked_at);
     let kept = result["kept_worktree"].as_str().unwrap_or_default();
     assert_eq!(
         std::fs::canonicalize(kept).ok(),
@@ -5609,11 +5610,9 @@ async fn delegate_keeps_its_worktree_when_collection_fails() {
     );
     server.close().await;
 
-    // With the refs out of the way, an hour later, cleanup collects the
-    // kept worktree into the branch and removes it.
-    for blocker in &blockers {
-        git(&work, &["branch", "-D", blocker]);
-    }
+    // With the ref out of the way, an hour later, cleanup collects the
+    // kept worktree and removes it.
+    git(&work, &["update-ref", "-d", &blocker]);
     let state = dir.path().join("state");
     rusqlite::Connection::open(state.join("state.db"))
         .unwrap()
@@ -5633,15 +5632,14 @@ async fn delegate_keeps_its_worktree_when_collection_fails() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(!worktree.exists(), "cleanup left the worktree");
-    let branch = format!("secondo/{id}");
-    assert_eq!(
-        git(&work, &["show", &format!("{branch}:added.txt")]),
-        "new\n"
-    );
     let (envelope, _, _) = second
         .call("secondo_job_result", json!({"job_id": id}))
         .await;
-    assert_eq!(envelope["result"]["branch"], branch, "{envelope}");
+    let reference = result_ref(&envelope["result"], &id);
+    assert_eq!(
+        git(&work, &["show", &format!("{reference}:added.txt")]),
+        "new\n"
+    );
     assert_eq!(
         envelope["result"]["kept_worktree"],
         Value::Null,
@@ -5655,9 +5653,9 @@ async fn delegate_keeps_its_worktree_when_collection_fails() {
     second.close().await;
 }
 
-/// A branch with the job's usual name that does not hold its work is not
+/// A branch with the name an earlier version gave a job's result is not
 /// taken for the result: cleanup leaves it alone and collects the kept
-/// worktree onto the fallback name (#583).
+/// worktree on a ref of the job's own (#583).
 #[tokio::test]
 async fn cleanup_does_not_take_an_unrelated_branch_for_a_kept_worktrees_result() {
     let dir = tempfile::tempdir().unwrap();
@@ -5673,10 +5671,8 @@ async fn cleanup_does_not_take_an_unrelated_branch_for_a_kept_worktrees_result()
         .await;
     assert!(!is_error, "{started}");
     let id = started["job"]["id"].as_str().unwrap().to_string();
-    let blockers = [format!("secondo/{id}/x"), format!("secondo-{id}/x")];
-    for blocker in &blockers {
-        git(&work, &["branch", blocker]);
-    }
+    let blocker = format!("refs/secondo/jobs/{id}");
+    git(&work, &["update-ref", &blocker, "HEAD"]);
     let (finished, _, _) = server
         .call(
             "secondo_job_result",
@@ -5693,10 +5689,8 @@ async fn cleanup_does_not_take_an_unrelated_branch_for_a_kept_worktrees_result()
     let worktree = dir.path().join("state/worktrees").join(&id);
     assert!(worktree.join("added.txt").exists(), "{finished}");
 
-    // The usual name now belongs to a branch without the job's work.
-    for blocker in &blockers {
-        git(&work, &["branch", "-D", blocker]);
-    }
+    // The old name belongs to a branch without the job's work.
+    git(&work, &["update-ref", "-d", &blocker]);
     let primary = format!("secondo/{id}");
     git(&work, &["branch", &primary, "main"]);
     let unrelated = git(&work, &["rev-parse", &primary]);
@@ -5720,15 +5714,15 @@ async fn cleanup_does_not_take_an_unrelated_branch_for_a_kept_worktrees_result()
     }
     assert!(!worktree.exists(), "cleanup left the worktree");
     assert_eq!(git(&work, &["rev-parse", &primary]), unrelated);
-    let fallback = format!("secondo-{id}");
-    assert_eq!(
-        git(&work, &["show", &format!("{fallback}:added.txt")]),
-        "new\n"
-    );
+    assert_eq!(secondo_branches(&work), primary);
     let (envelope, _, _) = second
         .call("secondo_job_result", json!({"job_id": id}))
         .await;
-    assert_eq!(envelope["result"]["branch"], fallback, "{envelope}");
+    let reference = result_ref(&envelope["result"], &id);
+    assert_eq!(
+        git(&work, &["show", &format!("{reference}:added.txt")]),
+        "new\n"
+    );
     assert_eq!(
         envelope["result"]["changed_files"],
         json!(["added.txt"]),
@@ -5803,17 +5797,8 @@ async fn a_truncated_saved_delegate_diff_is_neither_served_nor_offered_for_take(
     assert!(!is_error, "{original}");
     let id = original["job"]["id"].as_str().unwrap();
     let state = dir.path().join("state");
-    rusqlite::Connection::open(state.join("state.db"))
-        .unwrap()
-        .execute("UPDATE jobs SET finished_at = 1 WHERE id = ?1", [id])
-        .unwrap();
     let patch = state.join("jobs").join(id).join("diff.patch");
-    let sup = secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state)).unwrap();
-    assert_eq!(
-        sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO)
-            .branches_deleted,
-        1
-    );
+    expire_result(&work, &original["result"]);
     let (pruned, is_error, _) = server
         .call("secondo_job_result", json!({"job_id": id}))
         .await;
@@ -6055,7 +6040,7 @@ async fn delegate_preserves_a_trailing_space_in_the_repository_path() {
         .await;
     assert!(!is_error, "{envelope}");
     assert_eq!(envelope["result"]["changed_files"], json!(["notes.txt"]));
-    let branch = envelope["result"]["branch"].as_str().unwrap();
+    let branch = envelope["result"]["ref"].as_str().unwrap();
     assert_eq!(
         git(&spaced, &["show", &format!("{branch}:notes.txt")]),
         "delegated\n"
@@ -6295,7 +6280,7 @@ async fn git_variables_from_the_servers_environment_are_ignored() {
         json!(["new.txt"]),
         "{envelope}"
     );
-    let branch = envelope["result"]["branch"].as_str().unwrap();
+    let branch = envelope["result"]["ref"].as_str().unwrap();
     git(&work, &["rev-parse", "--verify", branch]);
     server.close().await;
 }
@@ -6333,6 +6318,43 @@ async fn the_stop_hook_starts_no_fsmonitor() {
 }
 
 /// The error code of a failed call.
+/// The ref a delegate result is on: one of the job's own, and no branch.
+fn result_ref(result: &Value, id: &str) -> String {
+    let reference = result["ref"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no ref: {result}"));
+    assert!(
+        reference.starts_with(&format!("refs/secondo/jobs/{id}/")),
+        "{result}"
+    );
+    assert_eq!(result["branch"], Value::Null, "{result}");
+    reference.to_string()
+}
+
+/// The branches of `repo` under secondo's old names.
+fn secondo_branches(repo: &Path) -> String {
+    git(repo, &["branch", "--list", "secondo/*", "secondo-*"])
+        .trim()
+        .to_string()
+}
+
+/// What a gc does once nothing names a commit: drop the result's ref and
+/// prune.
+fn expire_result(repo: &Path, result: &Value) {
+    git(repo, &["update-ref", "-d", result["ref"].as_str().unwrap()]);
+    git(
+        repo,
+        &[
+            "reflog",
+            "expire",
+            "--expire=now",
+            "--expire-unreachable=now",
+            "--all",
+        ],
+    );
+    git(repo, &["gc", "-q", "--prune=now"]);
+}
+
 fn code_of(envelope: &Value, is_error: bool) -> String {
     assert!(is_error, "{envelope}");
     envelope["error"]["code"]
@@ -6494,12 +6516,13 @@ async fn a_timeout_kills_the_whole_process_tree() {
 }
 
 #[tokio::test]
-async fn cleanup_removes_leftover_worktrees_and_expired_branches() {
+async fn cleanup_removes_leftover_worktrees_and_deletes_no_ref() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
     let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=changed\n{CODEX_FIXTURE}");
     let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
     let mut ids = Vec::new();
+    let mut refs = Vec::new();
     for task in ["first", "second"] {
         let (envelope, is_error, _) = server
             .call("secondo_delegate", json!({"task": task, "workspace": work}))
@@ -6507,10 +6530,10 @@ async fn cleanup_removes_leftover_worktrees_and_expired_branches() {
         assert!(!is_error, "{envelope}");
         let result = &envelope["result"];
         let id = envelope["job"]["id"].as_str().unwrap().to_string();
-        let branch = format!("secondo/{id}");
-        assert_eq!(result["branch"], branch.as_str());
-        let tip = git(&work, &["rev-parse", &branch]);
+        let reference = result_ref(result, &id);
+        let tip = git(&work, &["rev-parse", &reference]);
         assert_eq!(result["commit"], tip.trim(), "{result}");
+        refs.push(reference);
         ids.push(id);
     }
     server.close().await;
@@ -6526,9 +6549,13 @@ async fn cleanup_removes_leftover_worktrees_and_expired_branches() {
     }
     drop(db);
 
-    // The second branch moved on: the user built on it.
-    let second = format!("secondo/{}", ids[1]);
-    git(&work, &["branch", "-f", &second, "HEAD"]);
+    // The second ref moved on, and a branch has the name an earlier
+    // version gave the first job's result.
+    let second = refs[1].clone();
+    git(&work, &["update-ref", &second, "HEAD"]);
+    let first = format!("secondo/{}", ids[0]);
+    git(&work, &["branch", &first, &refs[0]]);
+    let all_refs = git(&work, &["for-each-ref"]);
     // A leftover worktree directory of a finished job, and a fresh one with
     // no job record (a job another server is starting).
     let state = dir.path().join("state");
@@ -6559,54 +6586,33 @@ async fn cleanup_removes_leftover_worktrees_and_expired_branches() {
     let report = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
     assert_eq!(report.worktrees_removed, 0, "{report:?}");
     assert!(starting.exists());
-    assert_eq!(report.branches_deleted, 1, "{report:?}");
-    assert_eq!(report.branches_kept, 1, "{report:?}");
-    let first = format!("secondo/{}", ids[0]);
-    assert!(git(&work, &["branch", "--list", &first]).trim().is_empty());
-    assert!(!git(&work, &["branch", "--list", &second]).trim().is_empty());
-
-    // Without a TTL, branches stay.
+    // The TTL deletes no ref in the caller's repository: not a result's
+    // ref, moved or not, and not a branch with a job's name.
+    assert_eq!(report.branches_deleted, 0, "{report:?}");
+    assert_eq!(git(&work, &["for-each-ref"]), all_refs);
     let again = sup.cleanup(None);
     assert_eq!(again.branches_deleted + again.branches_kept, 0, "{again:?}");
     drop(sup);
 
-    // The pruned job's result no longer offers its branch; the kept one does.
+    // Both results still offer their commits.
     let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
-    let (pruned, _, _) = server
-        .call("secondo_job_result", json!({"job_id": ids[0]}))
-        .await;
-    assert!(pruned["result"]["branch"].is_null(), "{pruned}");
-    assert!(
-        pruned["result"]["take"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|t| t.as_str().unwrap().starts_with("git ")),
-        "{pruned}"
-    );
-    let take = pruned["result"]["take"].to_string();
-    assert!(
-        take.contains("rev-parse --show-toplevel")
-            && take.contains(" apply ")
-            && take.contains("diff.patch")
-            && !take.contains("cherry-pick"),
-        "{take}"
-    );
-    assert!(
-        pruned["warnings"]
-            .to_string()
-            .contains("deleted by cleanup"),
-        "{pruned}"
-    );
-    let (kept, _, _) = server
-        .call("secondo_job_result", json!({"job_id": ids[1]}))
-        .await;
-    assert_eq!(kept["result"]["branch"], second.as_str(), "{kept}");
+    for (id, reference) in ids.iter().zip(&refs) {
+        let (kept, _, _) = server
+            .call("secondo_job_result", json!({"job_id": id}))
+            .await;
+        assert_eq!(kept["result"]["ref"], reference.as_str(), "{kept}");
+        assert!(
+            kept["result"]["take"].to_string().contains("cherry-pick")
+                || kept["result"]["includes_uncommitted"] == true,
+            "{kept}"
+        );
+        assert!(kept["result"]["take_uses_saved_patch"].is_null(), "{kept}");
+    }
     server.close().await;
 }
 
 #[tokio::test]
-async fn cleanup_keeps_an_expired_delegate_branch_until_its_patch_is_restored() {
+async fn cleanup_deletes_no_result_ref_whatever_the_saved_patch() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
     let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=delegated\n{CODEX_FIXTURE}");
@@ -6620,7 +6626,7 @@ async fn cleanup_keeps_an_expired_delegate_branch_until_its_patch_is_restored() 
     assert!(!is_error, "{envelope}");
     let id = envelope["job"]["id"].as_str().unwrap();
     let result = &envelope["result"];
-    let branch = result["branch"].as_str().unwrap();
+    let branch = result["ref"].as_str().unwrap();
     let commit = result["commit"].as_str().unwrap();
     server.close().await;
 
@@ -6641,7 +6647,6 @@ async fn cleanup_keeps_an_expired_delegate_branch_until_its_patch_is_restored() 
         }
         let cleanup = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
         assert_eq!(cleanup.branches_deleted, 0, "{cleanup:?}");
-        assert_eq!(cleanup.branches_kept, 1, "{cleanup:?}");
         assert_eq!(git(&work, &["rev-parse", branch]).trim(), commit);
         let stored = sup.record(id).unwrap().envelope.unwrap().result.unwrap();
         assert_eq!(stored, *result);
@@ -6649,11 +6654,10 @@ async fn cleanup_keeps_an_expired_delegate_branch_until_its_patch_is_restored() 
 
     std::fs::write(&patch, original).unwrap();
     let cleanup = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
-    assert_eq!(cleanup.branches_deleted, 1, "{cleanup:?}");
-    assert!(git(&work, &["branch", "--list", branch]).trim().is_empty());
+    assert_eq!(cleanup.branches_deleted, 0, "{cleanup:?}");
+    assert_eq!(git(&work, &["rev-parse", branch]).trim(), commit);
     let stored = sup.record(id).unwrap().envelope.unwrap().result.unwrap();
-    assert!(stored["branch"].is_null(), "{stored}");
-    assert_eq!(stored["take_uses_saved_patch"], true);
+    assert_eq!(stored, *result);
 }
 
 #[cfg(any(unix, windows))]
@@ -6674,26 +6678,18 @@ async fn pruned_take_applies_the_relocated_patch_from_a_subdirectory() {
         )
         .await;
     assert!(!is_error, "{envelope}");
-    assert!(envelope["result"]["branch"].is_string(), "{envelope}");
+    assert!(envelope["result"]["ref"].is_string(), "{envelope}");
     let id = envelope["job"]["id"].as_str().unwrap();
     server.close().await;
 
-    let db = rusqlite::Connection::open(state.join("state.db")).unwrap();
-    db.execute("UPDATE jobs SET finished_at = 1 WHERE id = ?1", [id])
-        .unwrap();
-    drop(db);
-    let sup =
-        secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state.clone())).unwrap();
-    let report = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
-    assert_eq!(report.branches_deleted, 1, "{report:?}");
-    drop(sup);
+    expire_result(&work, &envelope["result"]);
 
     let mut server = Server::start(dir.path(), &claude_script(), &codex, &env).await;
     let (pruned, is_error, _) = server
         .call("secondo_job_result", json!({"job_id": id}))
         .await;
     assert!(!is_error, "{pruned}");
-    assert!(pruned["result"]["branch"].is_null(), "{pruned}");
+    assert_eq!(pruned["result"]["take_uses_saved_patch"], true, "{pruned}");
     let original_take = pruned["result"]["take"].as_array().unwrap();
     assert!(original_take[0].as_str().unwrap().contains("old state"));
     server.close().await;
@@ -6782,7 +6778,7 @@ async fn pruned_take_applies_the_relocated_patch_from_a_subdirectory() {
 }
 
 #[tokio::test]
-async fn cleanup_prunes_a_branch_after_its_linked_worktree_is_removed() {
+async fn cleanup_finds_the_repository_after_its_linked_worktree_is_removed() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
     let linked = dir.path().join("linked");
@@ -6799,7 +6795,7 @@ async fn cleanup_prunes_a_branch_after_its_linked_worktree_is_removed() {
     );
     let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=changed\n{CODEX_FIXTURE}");
     let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
-    let (envelope, is_error, _) = server
+    let (mut envelope, is_error, _) = server
         .call(
             "secondo_delegate",
             json!({"task": "t", "workspace": linked}),
@@ -6807,7 +6803,7 @@ async fn cleanup_prunes_a_branch_after_its_linked_worktree_is_removed() {
         .await;
     assert!(!is_error, "{envelope}");
     let id = envelope["job"]["id"].as_str().unwrap().to_string();
-    let branch = format!("secondo/{id}");
+    let reference = result_ref(&envelope["result"], &id);
     let recorded = envelope["result"]["repository"].as_str().unwrap();
     assert_eq!(
         std::fs::canonicalize(recorded).unwrap(),
@@ -6819,11 +6815,49 @@ async fn cleanup_prunes_a_branch_after_its_linked_worktree_is_removed() {
         &["worktree", "remove", "-f", linked.to_str().unwrap()],
     );
 
+    // The result's ref is in the repository, not the removed checkout.
+    let commit = envelope["result"]["commit"].as_str().unwrap().to_string();
+    assert_eq!(git(&work, &["rev-parse", &reference]).trim(), commit);
+
+    // A result an earlier version put on a branch: cleanup looks for the
+    // branch in the repository, deletes nothing, and once the branch is
+    // gone the stored result stops offering it.
+    let branch = format!("secondo/{id}");
+    git(&work, &["branch", &branch, &commit]);
+    envelope["result"]["branch"] = json!(branch);
+    for field in ["ref", "collection", "recovery"] {
+        envelope["result"].as_object_mut().unwrap().remove(field);
+    }
     let state = dir.path().join("state");
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET envelope = ?1 WHERE id = ?2",
+            [envelope.to_string(), id.clone()],
+        )
+        .unwrap();
     let sup = secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state)).unwrap();
     let report = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
-    assert_eq!(report.branches_deleted, 1, "{report:?}");
-    assert!(git(&work, &["branch", "--list", &branch]).trim().is_empty());
+    assert_eq!(report.branches_deleted, 0, "{report:?}");
+    assert_eq!(report.branches_kept, 1, "{report:?}");
+    assert_eq!(git(&work, &["rev-parse", &branch]).trim(), commit);
+    git(&work, &["branch", "-D", &branch]);
+    let report = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
+    assert_eq!(report.branches_deleted, 0, "{report:?}");
+    let stored = sup.record(&id).unwrap().envelope.unwrap();
+    let result = stored.result.as_ref().unwrap();
+    assert!(result["branch"].is_null(), "{result}");
+    assert!(
+        result["take"][0].as_str().unwrap().contains("diff.patch"),
+        "{result}"
+    );
+    assert!(
+        stored
+            .warnings
+            .iter()
+            .any(|w| w.contains("no longer exists")),
+        "{stored:?}"
+    );
 }
 
 #[tokio::test]
@@ -6876,7 +6910,7 @@ async fn delegate_copies_what_worktreeinclude_lists() {
         )
         .await;
     assert!(!is_error, "{envelope}");
-    let branch = envelope["result"]["branch"].as_str().unwrap();
+    let branch = envelope["result"]["ref"].as_str().unwrap();
     assert_eq!(
         git(&work, &["show", &format!("{branch}:cache1.dat")]),
         "made by the run\n"
@@ -7233,7 +7267,7 @@ async fn a_retry_without_a_session_starts_from_the_collected_commit() {
     assert!(is_error, "{failed}");
     assert!(failed["job"]["session"].is_null(), "{failed}");
     let commit = failed["result"]["commit"].as_str().unwrap();
-    let branch = failed["result"]["branch"].as_str().unwrap();
+    let branch = failed["result"]["ref"].as_str().unwrap();
     assert_eq!(
         git(&work, &["show", &format!("{commit}:saved.txt")]),
         "partial edit\n"
@@ -7285,10 +7319,8 @@ async fn continuing_a_job_whose_commit_is_gone_says_so() {
         .await;
     assert!(!is_error, "{first}");
     let first_id = first["job"]["id"].as_str().unwrap().to_string();
-    // What branch_ttl_days and a gc lead to.
-    git(&work, &["branch", "-D", &format!("secondo/{first_id}")]);
-    git(&work, &["reflog", "expire", "--expire=now", "--all"]);
-    git(&work, &["gc", "-q", "--prune=now"]);
+    // What deleting the result's ref and a gc lead to.
+    expire_result(&work, &first["result"]);
 
     let (envelope, is_error, _) = server
         .call(
@@ -7351,12 +7383,12 @@ async fn continuation_reports_an_expired_commit_after_the_branch_moves() {
         .await;
     assert!(!is_error, "{first}");
     let id = first["job"]["id"].as_str().unwrap();
-    let branch = first["result"]["branch"].as_str().unwrap();
+    let branch = first["result"]["ref"].as_str().unwrap();
     let base = first["result"]["base"].as_str().unwrap();
     let commit = first["result"]["commit"].as_str().unwrap();
     assert_eq!(git(&work, &["rev-parse", branch]).trim(), commit);
 
-    git(&work, &["branch", "-f", branch, base]);
+    git(&work, &["update-ref", branch, base]);
     git(&work, &["reflog", "expire", "--expire=now", "--all"]);
     git(&work, &["gc", "-q", "--prune=now"]);
     assert_eq!(git(&work, &["rev-parse", branch]).trim(), base);
@@ -7510,34 +7542,25 @@ async fn verification_only_continuations_point_to_the_latest_take_job() {
     assert!(!work.join("report.txt").exists());
     server.close().await;
 
-    let state = dir.path().join("state");
-    rusqlite::Connection::open(state.join("state.db"))
-        .unwrap()
-        .execute("UPDATE jobs SET finished_at = 1", [])
-        .unwrap();
-    let sup = secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state)).unwrap();
-    let cleanup = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
-    assert_eq!(cleanup.branches_deleted, 2, "{cleanup:?}");
-    let stored = sup
-        .record(&previous)
-        .unwrap()
-        .envelope
-        .unwrap()
-        .result
-        .unwrap();
-    assert_eq!(stored["take_note"], expected);
-    let earlier = sup
-        .record(changed_id)
-        .unwrap()
-        .envelope
-        .unwrap()
-        .result
-        .unwrap();
-    assert!(earlier["branch"].is_null(), "{earlier}");
+    // Once the commit is gone, the note still points at the job that
+    // has the take, and that job offers its saved patch.
+    expire_result(&work, &changed["result"]);
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let (stored, _, _) = server
+        .call("secondo_job_result", json!({"job_id": previous}))
+        .await;
+    assert_eq!(stored["result"]["take_note"], expected, "{stored}");
+    let (earlier, _, _) = server
+        .call("secondo_job_result", json!({"job_id": changed_id}))
+        .await;
     assert!(
-        earlier["take"][0].as_str().unwrap().contains("diff.patch"),
+        earlier["result"]["take"][0]
+            .as_str()
+            .unwrap()
+            .contains("diff.patch"),
         "{earlier}"
     );
+    server.close().await;
 }
 
 #[tokio::test]
@@ -7571,7 +7594,7 @@ async fn a_net_empty_delegate_chain_has_no_take_command() {
             .await;
         assert!(!is_error, "{undo}");
         let result = &undo["result"];
-        let branch = result["branch"].as_str().unwrap();
+        let branch = result["ref"].as_str().unwrap();
         let base = first["result"]["base"].as_str().unwrap();
         assert_eq!(
             git(&work, &["rev-parse", &format!("{branch}^{{tree}}")]),
@@ -7606,21 +7629,16 @@ async fn a_net_empty_delegate_chain_has_no_take_command() {
         assert_eq!(checked["result"]["take_note"], note, "{checked}");
         server.close().await;
 
-        // Expiring the branches must preserve the cumulative no-op.
-        let state = dir.path().join("state");
-        rusqlite::Connection::open(state.join("state.db"))
-            .unwrap()
-            .execute("UPDATE jobs SET finished_at = 1", [])
-            .unwrap();
-        let sup =
-            secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state)).unwrap();
-        let cleanup = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
-        assert_eq!(cleanup.branches_deleted, 2, "{cleanup:?}");
-        let id = undo["job"]["id"].as_str().unwrap();
-        let stored = sup.record(id).unwrap().envelope.unwrap().result.unwrap();
-        assert!(stored["branch"].is_null(), "{stored}");
-        assert!(stored["take"].is_null(), "{stored}");
-        assert_eq!(stored["take_note"], note);
+        // Expiring the commits must preserve the cumulative no-op.
+        git(&work, &["update-ref", "-d", branch]);
+        expire_result(&work, &first["result"]);
+        let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+        let (stored, _, _) = server
+            .call("secondo_job_result", json!({"job_id": undo["job"]["id"]}))
+            .await;
+        assert!(stored["result"]["take"].is_null(), "{stored}");
+        assert_eq!(stored["result"]["take_note"], note, "{stored}");
+        server.close().await;
     }
 }
 
@@ -7684,7 +7702,7 @@ async fn delegate_text_handoff_survives_worktree_removal() {
     let envelope = &reply["structuredContent"];
     let result = &envelope["result"];
     assert_eq!(result["answer"], answer, "{result}");
-    let branch = result["branch"].as_str().unwrap();
+    let branch = result["ref"].as_str().unwrap();
     let text = reply["content"][0]["text"].as_str().unwrap();
     assert!(
         text.contains(&format!("`notes.txt:2` on `{branch}`")),
@@ -7699,7 +7717,14 @@ async fn delegate_text_handoff_survives_worktree_removal() {
         "{text}"
     );
     assert!(text.contains(&format!("`{example}`")), "{text}");
-    assert!(text.contains(&format!("Branch: `{branch}`")), "{text}");
+    assert!(
+        text.contains(&format!(
+            "Commit: `{}` (ref `{branch}`)",
+            result["commit"].as_str().unwrap()
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("Branch:"), "{text}");
     assert!(
         text.contains(&format!(
             "Diff since job `{first_id}`: `{}`",
@@ -7724,14 +7749,7 @@ async fn delegate_text_handoff_survives_worktree_removal() {
     assert_eq!(collected["content"], reply["content"]);
     assert_eq!(collected["structuredContent"], *envelope);
 
-    git(&work, &["branch", "-D", branch]);
-    let state = dir.path().join("state");
-    rusqlite::Connection::open(state.join("state.db"))
-        .unwrap()
-        .execute("UPDATE jobs SET finished_at = 1", [])
-        .unwrap();
-    let sup = secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state)).unwrap();
-    sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
+    expire_result(&work, result);
     let (pruned, _) = server
         .request(
             "tools/call",
@@ -7739,12 +7757,15 @@ async fn delegate_text_handoff_survives_worktree_removal() {
         )
         .await;
     let result = &pruned["structuredContent"]["result"];
-    assert!(result["branch"].is_null(), "{pruned}");
+    assert_eq!(result["take_uses_saved_patch"], true, "{pruned}");
     assert_eq!(result["answer"], answer, "{result}");
     let text = pruned["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("`notes.txt:2`"), "{text}");
     assert!(!text.contains(&target), "{text}");
-    assert!(!text.contains("Branch:"), "{text}");
+    assert!(
+        !text.contains("Branch:") && !text.contains(branch),
+        "{text}"
+    );
     assert!(
         text.contains(&format!("Diff since job `{first_id}`:")),
         "{text}"
@@ -7784,10 +7805,8 @@ async fn delegate_text_handoff_survives_worktree_removal() {
     );
     let text = missing["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("saved patch is unavailable"), "{text}");
-    assert!(
-        text.contains(&format!("branch {branch} no longer exists")),
-        "{text}"
-    );
+    assert!(text.contains("collected commit is missing"), "{text}");
+    assert!(!text.contains(branch), "{text}");
     assert!(!text.contains("take the diff instead"), "{text}");
     assert!(
         !text.contains("apply this continuation's saved patch"),
@@ -7860,7 +7879,7 @@ async fn delegate_text_resolves_working_directory_links() {
         assert_eq!(envelope["result"]["answer"], answer);
         assert_eq!(envelope["result"]["worktree_subdir"], subdir);
         assert_eq!(envelope["result"]["changed_files"], json!([path]));
-        let branch = envelope["result"]["branch"].as_str().unwrap();
+        let branch = envelope["result"]["ref"].as_str().unwrap();
         let text = reply["content"][0]["text"].as_str().unwrap();
         assert!(
             text.contains(&format!("`{path}:1` on `{branch}`")),
@@ -7899,7 +7918,7 @@ async fn delegate_continues_an_earlier_delegate_on_its_branch() {
         .await;
     assert!(!is_error, "{first}");
     let first_id = first["job"]["id"].as_str().unwrap().to_string();
-    let first_branch = format!("secondo/{first_id}");
+    let first_branch = result_ref(&first["result"], &first_id);
     let thread = first["job"]["session"]["provider_id"]
         .as_str()
         .unwrap()
@@ -7970,7 +7989,7 @@ async fn delegate_continues_an_earlier_delegate_on_its_branch() {
     let result = &second["result"];
     assert_eq!(result["continued_from"], first_id.as_str());
     assert_eq!(result["base"], first["result"]["commit"], "{result}");
-    let second_branch = result["branch"].as_str().unwrap();
+    let second_branch = result["ref"].as_str().unwrap();
     // The new branch sits on top of the earlier one.
     git(
         &work,

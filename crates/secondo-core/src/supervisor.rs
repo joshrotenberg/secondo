@@ -251,13 +251,20 @@ pub type OrphanCollector<'a> = dyn Fn(&JobRecord, &Path, &Path) -> Collected + '
 /// What an [`OrphanCollector`] did.
 #[derive(Debug)]
 pub enum Collected {
-    /// Nothing to collect: remove the worktree.
+    /// Not a job whose worktree holds work to collect (a review's
+    /// snapshot, say): remove the worktree.
     Nothing,
-    /// Collected: store this envelope for the job, then remove the worktree.
+    /// Store this envelope for the job and keep the worktree: the
+    /// collector removes a worktree itself, once it has checked that
+    /// nothing in it would be lost ([`Collected::Removed`]).
     Stored(Envelope),
+    /// The collector stored the job's result and removed the worktree.
+    Removed,
     /// Collecting failed: store this envelope (which says so) and keep the
     /// worktree, to try again at the next cleanup.
     Failed(Envelope),
+    /// Keep the worktree and store nothing.
+    Kept,
 }
 
 /// What [`Supervisor::cleanup`] did.
@@ -506,23 +513,39 @@ impl Supervisor {
                             let _ = std::fs::write(&claim, &id);
                         };
                         match collector.map(|c| c(&record, &job_dir(&self.state_dir, &id), &path)) {
-                            Some(Collected::Stored(envelope)) => {
-                                if self.db.replace_envelope(&id, &envelope, now_ms()).is_err() {
-                                    let _ = std::fs::write(&claim, &id);
-                                    continue;
-                                }
+                            Some(Collected::Removed) => {
                                 report.worktrees_collected += 1;
                             }
-                            Some(Collected::Failed(envelope)) => {
+                            // Stored, with the worktree still there: it is
+                            // looked at again at the next cleanup.
+                            Some(Collected::Stored(envelope) | Collected::Failed(envelope)) => {
                                 keep(&envelope);
                                 report.worktrees_kept += 1;
                                 continue;
                             }
-                            Some(Collected::Nothing) | None => {}
+                            Some(Collected::Kept) => {
+                                let _ = std::fs::write(&claim, &id);
+                                report.worktrees_kept += 1;
+                                continue;
+                            }
+                            Some(Collected::Nothing) | None => {
+                                crate::git::remove_worktree(&repository(&record), &path);
+                            }
                         }
-                        crate::git::remove_worktree(&repository(&record), &path);
                     }
+                    // No record: a job that got as far as its worktree and
+                    // no further, so no backend ran there. One that has
+                    // its collection plan may have run under a record that
+                    // is gone now: that worktree is kept.
                     _ => {
+                        let name = entry.file_name();
+                        let planned = job_dir(&self.state_dir, &name.to_string_lossy())
+                            .join("collect.json")
+                            .exists();
+                        if planned {
+                            report.worktrees_kept += 1;
+                            continue;
+                        }
                         let _ = std::fs::remove_dir_all(&path);
                     }
                 }
@@ -536,46 +559,33 @@ impl Supervisor {
         let Some(ttl) = branch_ttl else {
             return report;
         };
+        // No ref in the caller's repository is deleted here: a branch an
+        // earlier version made cannot be shown to be secondo's own, and a
+        // result ref may be the last copy the user knows of. What is left
+        // of the TTL is noticing a branch that is gone already, so the
+        // stored result stops offering it.
         let before = now.saturating_sub(i64::try_from(duration_ms(ttl)).unwrap_or(i64::MAX));
         for record in self.db.delegates_to_prune(before).unwrap_or_default() {
             let result = record.envelope.as_ref().and_then(|e| e.result.as_ref());
             let branch = result.and_then(|r| r["branch"].as_str());
             let commit = result.and_then(|r| r["commit"].as_str());
-            let workspace = Path::new(&record.info.workspace);
-            let diff = self.jobs_dir.join(&record.info.id).join("diff.patch");
-            let outcome = match (branch, commit) {
-                (Some(branch), Some(commit)) => {
-                    let repo = repository(&record);
-                    let expected_size = result.and_then(|r| r["diff_bytes"].as_u64());
-                    let patch_available = || saved_patch_available(&diff, expected_size);
-                    match crate::git::prune_branch_if(&repo, branch, commit, patch_available) {
-                        // Git may refuse the git directory itself (a bare
-                        // repository with safe.bareRepository=explicit).
-                        crate::git::BranchPrune::Unavailable if repo != workspace => {
-                            crate::git::prune_branch_if(workspace, branch, commit, patch_available)
-                        }
-                        outcome => outcome,
-                    }
-                }
-                // No branch was made, or the job predates `commit`.
-                _ => crate::git::BranchPrune::Missing,
+            let (Some(branch), Some(_)) = (branch, commit) else {
+                // No branch was made, the job predates `commit`, or its
+                // result is on a ref of its own.
+                let _ = self.db.mark_branch_pruned(&record.info.id, None);
+                continue;
             };
-            match outcome {
-                crate::git::BranchPrune::Deleted => report.branches_deleted += 1,
-                crate::git::BranchPrune::Kept | crate::git::BranchPrune::Unavailable => {
-                    report.branches_kept += 1;
-                    continue;
-                }
-                crate::git::BranchPrune::Missing => {}
+            let workspace = Path::new(&record.info.workspace);
+            let repo = repository(&record);
+            let reference = format!("refs/heads/{branch}");
+            let readable = crate::git::is_repository;
+            let dir = if readable(&repo) { &repo } else { workspace };
+            if !readable(dir) || crate::git::ref_commit(dir, &reference).is_some() {
+                report.branches_kept += 1;
+                continue;
             }
-            // The branch is gone: the stored result stops offering it. Only
-            // where git was asked; a job without `commit` was not checked.
-            let updated = (branch.is_some() && commit.is_some())
-                .then(|| {
-                    let deleted = outcome == crate::git::BranchPrune::Deleted;
-                    pruned_envelope(&record, &diff, deleted)
-                })
-                .flatten();
+            let diff = self.jobs_dir.join(&record.info.id).join("diff.patch");
+            let updated = pruned_envelope(&record, &diff, false);
             let _ = self
                 .db
                 .mark_branch_pruned(&record.info.id, updated.as_ref());
@@ -724,8 +734,37 @@ impl Supervisor {
             .map(str::to_string)
     }
 
+    /// Take the claim lock on a worktree, waiting for it: the lock that
+    /// serializes collection, continuation, cleanup and removal of one
+    /// worktree across servers. Held until the returned value is dropped.
+    pub fn lock_worktree(path: &Path) -> Result<ClaimLock, String> {
+        lock_claim(path).map(ClaimLock)
+    }
+
+    /// A name no collection has used: 32 random hexadecimal digits.
+    pub fn new_nonce() -> String {
+        uuid::Uuid::new_v4().simple().to_string()
+    }
+
+    /// This server's ID.
+    pub fn server_id(&self) -> &str {
+        &self.server_id
+    }
+
+    /// Record a delegate collection before its ref is created
+    /// ([`Db::begin_collection`]).
+    pub fn begin_collection(&self, intent: &db::CollectionIntent) -> Result<i64, String> {
+        self.db.begin_collection(intent, now_ms())
+    }
+
+    /// A job's delegate collections, oldest first.
+    pub fn collections(&self, job_id: &str) -> Result<Vec<db::CollectionRecord>, String> {
+        self.db.collections(job_id)
+    }
+
     /// Replace a finished job's stored envelope: work collected after the
-    /// job ended.
+    /// job ended. Refused when the result names a delegate collection that
+    /// is no longer the job's last.
     pub fn store_envelope(&self, id: &str, envelope: &Envelope) -> Result<(), String> {
         self.db.replace_envelope(id, envelope, now_ms())
     }
@@ -987,14 +1026,18 @@ impl Supervisor {
                     ))
                 });
             }
-            if let Some(f) = on_finish {
-                let _ = tokio::task::spawn_blocking(f).await;
-            }
             let _ = std::fs::write(
                 job_dir.join("result.json"),
                 serde_json::to_vec_pretty(&envelope).unwrap_or_default(),
             );
+            // The result is stored before the job's cleanup runs: a
+            // delegate job's worktree is removed only once the stored
+            // result names what was collected from it. The job still
+            // counts as running here until the cleanup is done.
             let _ = sup.db.finish(&envelope, now_ms());
+            if let Some(f) = on_finish {
+                let _ = tokio::task::spawn_blocking(f).await;
+            }
             sup.lock_running().remove(&id);
             let _ = done_tx.send(Some(envelope));
         });
@@ -1201,7 +1244,12 @@ impl Supervisor {
         }
         let diff = self.jobs_dir.join(&job.id).join("diff.patch");
         let expected_size = result["diff_bytes"].as_u64();
-        match result.get("branch") {
+        // A result on a ref of its own is read like one on a branch.
+        match result
+            .get("ref")
+            .filter(|reference| reference.is_string())
+            .or_else(|| result.get("branch"))
+        {
             // Cleanup recorded a patch command and cleared the branch.
             Some(Value::Null) => {
                 if saved_patch_available(&diff, expected_size) {

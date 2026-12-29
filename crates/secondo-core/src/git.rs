@@ -1078,8 +1078,8 @@ pub struct DelegateChanges {
 /// it), and git started by secondo outside the sandbox would read a
 /// planted one's config, which can run commands (filters). Symlinks are not
 /// followed.
-fn remove_nested_git(wt: &Path) -> Vec<String> {
-    fn walk(dir: &Path, wt: &Path, out: &mut Vec<String>) {
+fn nested_git(wt: &Path, remove: bool) -> Vec<String> {
+    fn walk(dir: &Path, wt: &Path, remove: bool, out: &mut Vec<String>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -1089,7 +1089,9 @@ fn remove_nested_git(wt: &Path) -> Vec<String> {
                 continue;
             };
             if entry.file_name() == ".git" && dir != wt {
-                let removed = if meta.is_dir() {
+                let removed = if !remove {
+                    Ok(())
+                } else if meta.is_dir() {
                     std::fs::remove_dir_all(&path)
                 } else {
                     std::fs::remove_file(&path)
@@ -1099,12 +1101,12 @@ fn remove_nested_git(wt: &Path) -> Vec<String> {
                     out.push(rel.to_string_lossy().replace('\\', "/"));
                 }
             } else if meta.is_dir() && !(dir == wt && entry.file_name() == ".git") {
-                walk(&path, wt, out);
+                walk(&path, wt, remove, out);
             }
         }
     }
     let mut out = Vec::new();
-    walk(wt, wt, &mut out);
+    walk(wt, wt, remove, &mut out);
     out.sort();
     out
 }
@@ -1753,45 +1755,218 @@ fn stage_working_tree(worktree: &Path, env: &[(&str, &str)]) -> Result<bool, Str
     Ok(ignore_case)
 }
 
-/// After a delegate run: commit everything left in the worktree, point
-/// `branch` at the result, and write the diff from `start.base` to
-/// `diff_path`. Commits the backend made itself are kept.
-pub fn collect_delegate(
+/// What a delegate worktree held at one moment: its `HEAD`, its index and
+/// its files. Two captures are of the same state only when all three are
+/// equal; the tree a result is made from can be equal for different
+/// states, since it leaves things out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DelegateSnapshot {
+    /// The commit `HEAD` names.
+    pub head: String,
+    /// A digest of every entry of the index.
+    pub index: String,
+    /// The tree of the files as `git add -A` stages them.
+    pub files: String,
+}
+
+/// A delegate worktree captured as commits, with nothing written to its
+/// `HEAD`, its index or any ref.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct DelegateCapture {
+    /// What the worktree held.
+    pub snapshot: DelegateSnapshot,
+    /// The result commit, `None` when nothing changed from the base.
+    pub commit: Option<String>,
+    /// A commit that holds what the result does not: the files as they
+    /// were before anything was left out, content staged and then changed
+    /// again, and the run's own commits when the result is one commit.
+    /// `None` when the result holds everything.
+    pub source: Option<String>,
+    /// `HEAD` was not at or after the base, so the result is one commit on
+    /// the base and `HEAD` is kept in `source`.
+    pub off_base: bool,
+    /// What changed, with no branch.
+    pub changes: DelegateChanges,
+}
+
+/// The files, relative to `scratch`, that hold the copies of the index.
+const INDEX_REAL: &str = "index.real";
+const INDEX_WORK: &str = "index.work";
+const INDEX_STAGED: &str = "index.staged";
+
+/// The environment for git in a delegate worktree: the git directory
+/// recorded at the start (the backend could rewrite the worktree's `.git`
+/// file to point at a repository whose config runs commands), and a
+/// private index, so the worktree's own index is only ever read.
+fn worktree_env(start: &DelegateStart, index: &Path) -> Vec<(&'static str, String)> {
+    vec![
+        ("GIT_DIR", start.git_dir.to_string_lossy().into_owned()),
+        (
+            "GIT_WORK_TREE",
+            start.worktree.to_string_lossy().into_owned(),
+        ),
+        ("GIT_INDEX_FILE", index.to_string_lossy().into_owned()),
+    ]
+}
+
+/// A captured worktree before anything is left out.
+struct CapturedState {
+    snapshot: DelegateSnapshot,
+    ignore_case: bool,
+    removed_git_entries: Vec<String>,
+}
+
+/// Read the worktree's `HEAD`, copy its index, and stage its files into
+/// a second copy. With `sanitize`, nested `.git` entries are removed
+/// first, as collection always has; without it, one that is there is a
+/// change since the capture.
+fn capture_state(
     start: &DelegateStart,
-    branch: &str,
-    message: &str,
-    diff_path: &Path,
-) -> Result<DelegateChanges, ErrorInfo> {
-    let (changes, patch_error) =
-        collect_delegate_with_patch_status(start, branch, message, diff_path)?;
-    match patch_error {
-        Some(error) => Err(error),
-        None => Ok(changes),
+    scratch: &Path,
+    sanitize: bool,
+) -> Result<CapturedState, ErrorInfo> {
+    let wt = &start.worktree;
+    if !wt.is_dir() || std::fs::symlink_metadata(wt).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(internal(format!(
+            "{} is not a worktree directory",
+            wt.display()
+        )));
+    }
+    // A git process writing the index now would be copied half done.
+    if start.git_dir.join("index.lock").exists() {
+        return Err(internal(
+            "the worktree's index is locked: a git process may be writing it".to_string(),
+        ));
+    }
+    let removed_git_entries = if sanitize {
+        nested_git(wt, true)
+    } else {
+        let found = nested_git(wt, false);
+        if !found.is_empty() {
+            return Err(internal(format!(
+                "the worktree holds .git entries: {}",
+                found.join(", ")
+            )));
+        }
+        Vec::new()
+    };
+    std::fs::create_dir_all(scratch)
+        .map_err(|e| internal(format!("could not create {}: {e}", scratch.display())))?;
+    let real = scratch.join(INDEX_REAL);
+    let work = scratch.join(INDEX_WORK);
+    let env_of = |index: &Path| worktree_env(start, index);
+    let run = |index: &Path, args: &[&str]| {
+        let envs = env_of(index);
+        let envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        git(wt, args, &envs)
+    };
+    let head = run(
+        &real,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+    )
+    .map(|head| head.trim().to_string())
+    .map_err(|e| internal(format!("the worktree's HEAD names no commit: {e}")))?;
+    let _ = std::fs::remove_file(&real);
+    let own = start.git_dir.join("index");
+    if own.exists() {
+        copy_index(&own, &real)
+            .map_err(|e| internal(format!("could not copy the worktree's index: {e}")))?;
+    } else {
+        // No index: git reads that as an empty one, where every file of
+        // `HEAD` is staged as deleted. Nothing staged is lost by it.
+        run(&real, &["read-tree", "--empty"])
+            .map_err(|e| internal(format!("git read-tree failed: {e}")))?;
+    }
+    let entries = {
+        let envs = env_of(&real);
+        let envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        git_raw(wt, &["ls-files", "--stage", "-z"], &envs, None)
+            .map_err(|e| internal(format!("could not read the worktree's index: {e}")))?
+    };
+    let index = sha256_hex(&entries);
+    copy_index(&real, &work).map_err(|e| internal(format!("could not copy the index: {e}")))?;
+    let envs = env_of(&work);
+    let envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let ignore_case = stage_working_tree(wt, &envs).map_err(internal)?;
+    let files = run(&work, &["write-tree"])
+        .map(|tree| tree.trim().to_string())
+        .map_err(|e| internal(format!("git write-tree failed: {e}")))?;
+    Ok(CapturedState {
+        snapshot: DelegateSnapshot { head, index, files },
+        ignore_case,
+        removed_git_entries,
+    })
+}
+
+impl DelegateSnapshot {
+    /// A snapshot from its recorded parts.
+    pub fn new(head: String, index: String, files: String) -> Self {
+        Self { head, index, files }
     }
 }
 
-/// Collect a delegate result and report a patch write failure alongside the
-/// branch and commit. When saving fails, `diff_bytes` is zero.
-pub fn collect_delegate_with_patch_status(
+/// Whether git can read a repository at `dir` now.
+pub fn is_repository(dir: &Path) -> bool {
+    dir.is_dir() && git(dir, &["rev-parse", "--git-dir"], &[]).is_ok()
+}
+
+/// What a delegate worktree holds now, for comparing with an earlier
+/// capture. Reads only: the worktree's `HEAD` and index are not written,
+/// and no file in it is changed. `scratch` is a directory of the caller's
+/// for the private copies of the index.
+pub fn delegate_snapshot(
     start: &DelegateStart,
-    branch: &str,
+    scratch: &Path,
+) -> Result<DelegateSnapshot, ErrorInfo> {
+    capture_state(start, scratch, false).map(|state| state.snapshot)
+}
+
+/// The commits named by the files git leaves in a git directory while an
+/// operation is pending (`MERGE_HEAD` and the like), that still resolve.
+fn pending_heads(start: &DelegateStart, names: &[&str]) -> Vec<String> {
+    let mut heads = Vec::new();
+    for name in names {
+        let Ok(text) = std::fs::read_to_string(start.git_dir.join(name)) else {
+            continue;
+        };
+        for line in text.lines() {
+            let id = line.split_whitespace().next().unwrap_or_default();
+            if let Some(commit) = resolve_commit(&start.repo_root, id).filter(|_| !id.is_empty())
+                && !heads.contains(&commit)
+            {
+                heads.push(commit);
+            }
+        }
+    }
+    heads
+}
+
+/// Capture what a delegate run left in its worktree as commits in the
+/// repository, without writing the worktree's `HEAD`, its index, or any
+/// ref. The result commit is made as collection always made it: the files
+/// as `git add -A` stages them, less copied inputs and unsafe links, on
+/// top of the worktree's `HEAD`, or as one commit on the base where the
+/// run's own commits cannot be kept. What that leaves out is kept in
+/// `source`.
+///
+/// `scratch` is a directory of the caller's for the private index.
+pub fn capture_delegate(
+    start: &DelegateStart,
     message: &str,
-    diff_path: &Path,
-) -> Result<(DelegateChanges, Option<ErrorInfo>), ErrorInfo> {
-    // The backend could rewrite the worktree's `.git` file to point at a
-    // repository whose config runs commands (fsmonitor, filters), so the
-    // worktree commands name the git directory recorded at the start, and
-    // the rest run in the caller's repository.
+    scratch: &Path,
+) -> Result<DelegateCapture, ErrorInfo> {
     let wt = &start.worktree;
-    let (git_dir, work_tree) = (
-        start.git_dir.to_string_lossy().into_owned(),
-        wt.to_string_lossy().into_owned(),
-    );
+    let state = capture_state(start, scratch, true)?;
+    let CapturedState {
+        snapshot,
+        ignore_case,
+        removed_git_entries,
+    } = state;
+    let work = scratch.join(INDEX_WORK);
     let in_wt = |extra: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
-        let mut envs = vec![
-            ("GIT_DIR", git_dir.clone()),
-            ("GIT_WORK_TREE", work_tree.clone()),
-        ];
+        let mut envs = worktree_env(start, &work);
         envs.extend(extra.iter().map(|(k, v)| (*k, v.to_string())));
         envs
     };
@@ -1802,43 +1977,44 @@ pub fn collect_delegate_with_patch_status(
     };
     let root = &start.repo_root;
     let fail = |what: &str, e: String| internal(format!("{what}: {e}"));
-    let removed_git_entries = remove_nested_git(wt);
+    let head = snapshot.head.clone();
+    // `HEAD` is the run's only while it is at or after the base. One moved
+    // elsewhere (a branch checked out in the worktree, say) is not a
+    // history to build on: the result is one commit on the base, and that
+    // `HEAD` is kept in the source.
+    let on_base = run_wt(&["merge-base", "--is-ancestor", &start.base, &head], &[]).is_ok();
     // Commits the backend made itself are kept, unless one of them touches
     // a symlink: only the final tree is checked, so such a result becomes
     // one commit on the base and no unchecked link is left in its history.
-    let own_commits_touch_links = run_wt(
-        &[
-            "log",
-            "--raw",
-            "-z",
-            "--no-renames",
-            "--format=",
-            &format!("{}..HEAD", start.base),
-        ],
-        &[],
-    )
-    .map_err(|e| fail("git log failed", e))?
-    .contains("120000");
+    let own_commits_touch_links = on_base
+        && run_wt(
+            &[
+                "log",
+                "--raw",
+                "-z",
+                "--no-renames",
+                "--format=",
+                &format!("{}..{head}", start.base),
+            ],
+            &[],
+        )
+        .map_err(|e| fail("git log failed", e))?
+        .contains("120000");
     // Nor is a copied path (an `.env`, say) left in their history: the
     // final tree drops copies, but a commit that added one would still
-    // carry it into the branch. Matching paths through history misses
+    // carry it into the result. Matching paths through history misses
     // merges, renames and case variants, so with copies the result is
     // always rebuilt as one commit on the base, which also drops the second
     // parent of a merge the run left pending.
+    let merge_heads = pending_heads(start, &["MERGE_HEAD"]);
     let copies = !start.copied.is_empty();
     let own_history = copies
-        && (run_wt(
-            &["rev-list", "--count", &format!("{}..HEAD", start.base)],
-            &[],
-        )
-        .map_err(|e| fail("git rev-list failed", e))?
-        .trim()
-            != "0"
+        && (head != start.base
+            || !merge_heads.is_empty()
             || start.git_dir.join("MERGE_HEAD").exists());
-    let squash = own_commits_touch_links || copies;
+    let squash = own_commits_touch_links || copies || !on_base;
     let envs = in_wt(&[]);
     let envs: Vec<_> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let ignore_case = stage_working_tree(wt, &envs).map_err(internal)?;
     let run_raw = |args: &[&str], input: Option<&[u8]>| git_raw(wt, args, &envs, input);
     // Copies from worktree_copy never go in the commit, even if the run
     // changed .gitignore. Nothing under them was tracked at the base.
@@ -2100,216 +2276,336 @@ pub fn collect_delegate_with_patch_status(
         ));
     }
     let removed_symlinks: Vec<String> = unsafe_links.into_iter().map(|l| l.path).collect();
-    let staged = run_wt(&["diff", "--cached", "--name-only"], &[])
-        .map_err(|e| fail("git diff --cached failed", e))?;
-    if !staged.trim().is_empty() {
-        // Never onto a branch: the worktree is made with HEAD detached,
-        // but the run, or a person in a worktree kept after a failed
-        // collection, can have checked one out there. HEAD is detached
-        // where it is, which moves no branch and leaves the index and the
-        // files alone, and the commit goes on that (#583).
-        // With `update-ref`, which runs no hook. A branch with no commit
-        // yet has nothing to detach at, and stops the collection.
-        if run_wt(&["symbolic-ref", "-q", "HEAD"], &[]).is_ok() {
-            let detach = |e| fail("could not detach HEAD in the worktree", e);
-            let at = run_wt(&["rev-parse", "--verify", "HEAD^{commit}"], &[]).map_err(detach)?;
-            run_wt(&["update-ref", "--no-deref", "HEAD", at.trim()], &[]).map_err(detach)?;
-        }
-        run_wt(
-            &[
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-q",
-                "--no-verify",
-                "-m",
-                message,
-            ],
-            &SNAPSHOT_IDENTITY,
-        )
-        .map_err(|e| fail("git commit failed", e))?;
-    }
-    let head = run_wt(&["rev-parse", "HEAD"], &[]).map_err(|e| fail("git rev-parse", e))?;
-    let mut head = head.trim().to_string();
-    if squash {
-        let tree = format!("{head}^{{tree}}");
-        // Dated like the commit it is made from, so collecting the same
-        // worktree again makes the same commit, and a branch an earlier
-        // attempt made is known by its tip (#583).
-        let date = git_line(root, &["log", "-1", "--format=%cI", &head], &[])
-            .map_err(|e| fail("git log failed", e))?;
-        let mut envs = SNAPSHOT_IDENTITY.to_vec();
-        envs.extend([
-            ("GIT_AUTHOR_DATE", date.as_str()),
-            ("GIT_COMMITTER_DATE", date.as_str()),
-        ]);
-        head = git(
-            root,
-            &["commit-tree", &tree, "-p", &start.base, "-m", message],
-            &envs,
-        )
-        .map_err(|e| fail("git commit-tree failed", e))?
-        .trim()
-        .to_string();
-    }
-    let changed_files =
-        delegate_changed_paths(root, &start.base, &head).map_err(|e| fail("git diff failed", e))?;
-    if changed_files.is_empty() {
-        let _ = std::fs::write(diff_path, "");
-        return Ok((
-            DelegateChanges {
-                removed_git_entries,
-                removed_symlinks,
-                unresolved_links,
-                left_out_under_copies,
-                left_out_copies_elsewhere,
-                ..DelegateChanges::default()
-            },
-            None,
-        ));
-    }
-    let branch = place_result(root, branch, &head, &branch_record(diff_path))
-        .map_err(|e| fail("could not create the branch", e))?;
-    let stat = git_line(root, &["diff", "--shortstat", &start.base, &head], &[])
-        .map_err(|e| fail("git diff --shortstat failed", e))?;
-    let patch = write_diff(root, &start.base, &head, diff_path, true);
-    let diff_bytes = patch.as_ref().copied().unwrap_or(0);
-    Ok((
-        DelegateChanges {
-            branch: Some(branch),
-            head: Some(head),
-            changed_files,
-            stat,
-            diff_bytes,
-            removed_git_entries,
-            removed_symlinks,
-            unresolved_links,
-            squashed: own_commits_touch_links || own_history,
-            left_out_under_copies,
-            left_out_copies_elsewhere,
-        },
-        patch.err(),
-    ))
-}
-
-/// The branch a delegate result goes on when `branch` cannot be made: the
-/// same name with `-` for each `/`, so `secondo/<id>` becomes
-/// `secondo-<id>`, which a branch named `secondo` does not block.
-pub fn fallback_branch(branch: &str) -> String {
-    branch.replace('/', "-")
-}
-
-/// Put a delegate result on `branch`, or on its [`fallback_branch`] when
-/// that name cannot be used: a ref in the way (a branch named `secondo`
-/// blocks every `secondo/<id>`) must not cost the commit (#583). Returns
-/// the branch.
-///
-/// A branch that exists is never moved: it may be the user's, or one made
-/// by an earlier collection that they have built on since. One that
-/// exists is used only when `record` says a collection of this job made
-/// it, at this very commit. A branch of that name at that commit with no
-/// such record is someone else's: the result names its branch for `take`
-/// and for pruning, which deletes it, so it is never a ref the job did not
-/// make (#583).
-fn place_result(root: &Path, branch: &str, head: &str, record: &Path) -> Result<String, String> {
-    let made_here = |name: &str| {
-        std::fs::read_to_string(record).is_ok_and(|text| text == format!("{name}\n{head}\n"))
-    };
-    let mut refused = Vec::new();
-    for name in [branch.to_string(), fallback_branch(branch)] {
-        match resolve_commit(root, &format!("refs/heads/{name}")) {
-            Some(tip) if tip == head && made_here(&name) => return Ok(name),
-            Some(_) => refused.push(format!(
-                "{name} exists and is not this result, so it was left as it is"
-            )),
-            // Without `-f`: a branch made in the meantime is not moved.
-            None => match git(root, &["branch", &name, head], &[]) {
-                Ok(_) => {
-                    // Best effort: without it a later attempt does not
-                    // take this branch for its own, and uses another name.
-                    let _ = std::fs::write(record, format!("{name}\n{head}\n"));
-                    return Ok(name);
-                }
-                Err(e) => refused.push(e.trim().to_string()),
-            },
-        }
-    }
-    Err(refused.join("; "))
-}
-
-/// Where a job keeps the name and commit of the branch its collection
-/// made: beside its patch, in the job's directory.
-fn branch_record(diff_path: &Path) -> PathBuf {
-    diff_path.with_file_name("branch.made")
-}
-
-/// Whether a collection of the job whose patch is at `diff_path` made
-/// `branch`, by its own record.
-pub fn collection_made_branch(diff_path: &Path, branch: &str) -> bool {
-    std::fs::read_to_string(branch_record(diff_path))
-        .is_ok_and(|text| text.lines().next() == Some(branch))
-}
-
-/// Whether `branch` holds everything collecting `start`'s worktree would
-/// give: the worktree has no staged, unstaged or untracked change, its
-/// last commit changed something, and that commit's tree is the tree of a
-/// commit on the branch since the base. So the branch was made by a
-/// collection of this worktree, and may have been built on since. A branch
-/// of that name with other content (one that was there before, say) does
-/// not count, and neither does one made while the worktree still held work
-/// that was not committed.
-pub fn branch_holds_result(start: &DelegateStart, branch: &str) -> bool {
-    let root = &start.repo_root;
-    let (git_dir, work_tree) = (
-        start.git_dir.to_string_lossy().into_owned(),
-        start.worktree.to_string_lossy().into_owned(),
-    );
-    // The git directory recorded at the start, never the worktree's own
-    // `.git` file, which the backend could have rewritten.
-    let envs = [
-        ("GIT_DIR", git_dir.as_str()),
-        ("GIT_WORK_TREE", work_tree.as_str()),
-    ];
-    let Some(tip) = resolve_commit(root, &format!("refs/heads/{branch}")) else {
-        return false;
-    };
-    let tree_of = |dir: &Path, rev: &str, envs: &[(&str, &str)]| {
+    let tree = run_wt(&["write-tree"], &[])
+        .map(|tree| tree.trim().to_string())
+        .map_err(|e| fail("git write-tree failed", e))?;
+    let tree_of = |commit: &str| {
         git_line(
-            dir,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("{rev}^{{tree}}"),
-            ],
-            envs,
-        )
-        .ok()
-        .filter(|tree| !tree.is_empty())
-    };
-    let Some(left) = tree_of(&start.worktree, "HEAD", &envs) else {
-        return false;
-    };
-    if tree_of(root, &start.base, &[]).is_none_or(|base| base == left) {
-        return false;
-    }
-    // Anything the last commit does not have is work no branch can hold
-    // yet. A status that cannot be read counts as such work. Files a
-    // collection leaves out on purpose (`worktree_copy` copies) show here
-    // too: collecting again then decides, and finds its own branch.
-    let clean = git(
-        &start.worktree,
-        &["status", "--porcelain", "--untracked-files=all"],
-        &envs,
-    )
-    .is_ok_and(|status| status.trim().is_empty());
-    clean
-        && git(
             root,
-            &["log", "--format=%T", &format!("{}..{tip}", start.base)],
+            &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
             &[],
         )
-        .is_ok_and(|trees| trees.lines().any(|tree| tree.trim() == left))
+        .map_err(|e| fail("git rev-parse failed", e))
+    };
+    let head_tree = tree_of(&head)?;
+    let commit_tree = |tree: &str, parents: &[&str], message: &str| {
+        let mut args = vec!["commit-tree", tree];
+        for parent in parents {
+            args.extend(["-p", parent]);
+        }
+        args.extend(["-m", message]);
+        git(root, &args, &SNAPSHOT_IDENTITY)
+            .map(|commit| commit.trim().to_string())
+            .map_err(|e| fail("git commit-tree failed", e))
+    };
+    let result = if squash {
+        commit_tree(&tree, &[&start.base], message)?
+    } else if tree != head_tree {
+        // On the captured `HEAD`, as a commit in the worktree would be,
+        // with the other side of a merge the run left pending.
+        let mut parents = vec![head.as_str()];
+        parents.extend(merge_heads.iter().map(String::as_str));
+        commit_tree(&tree, &parents, message)?
+    } else {
+        head.clone()
+    };
+    // What the result does not hold. Content staged and then changed
+    // again is in the index alone: `git add -A` stages over it.
+    let real = scratch.join(INDEX_REAL);
+    let run_index = |index: &Path, args: &[&str], input: Option<&[u8]>| {
+        let envs = worktree_env(start, index);
+        let envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        git_raw(wt, args, &envs, input)
+    };
+    let mut source_parents = vec![head.clone()];
+    let mut needs_source = snapshot.files != tree || (squash && head != start.base);
+    match run_index(&real, &["write-tree"], None) {
+        Ok(staged) => {
+            let staged = String::from_utf8_lossy(&staged).trim().to_string();
+            if staged != head_tree && staged != snapshot.files {
+                source_parents.push(commit_tree(&staged, &[&head], "staged")?);
+                needs_source = true;
+            }
+        }
+        // Unmerged entries have no tree. Their versions come from the
+        // commits being merged, which are kept as parents; the entries
+        // that are merged are kept as a tree.
+        Err(_) => {
+            let heads = pending_heads(
+                start,
+                &[
+                    "MERGE_HEAD",
+                    "CHERRY_PICK_HEAD",
+                    "REVERT_HEAD",
+                    "REBASE_HEAD",
+                ],
+            );
+            if heads.is_empty() {
+                return Err(internal(
+                    "the worktree's index holds unmerged entries, and the commits they come \
+                     from are not known, so what is staged cannot be kept"
+                        .to_string(),
+                ));
+            }
+            let staged_index = scratch.join(INDEX_STAGED);
+            copy_index(&real, &staged_index)
+                .map_err(|e| fail("could not copy the index", e.to_string()))?;
+            let unmerged = run_index(&staged_index, &["ls-files", "--unmerged", "-z"], None)
+                .map_err(|e| fail("git ls-files failed", e))?;
+            let mut paths: Vec<&[u8]> = unmerged
+                .split(|b| *b == 0)
+                .filter_map(|entry| entry.splitn(2, |b| *b == b'\t').nth(1))
+                .collect();
+            paths.dedup();
+            let mut input = Vec::new();
+            for path in paths {
+                input.extend_from_slice(path);
+                input.push(0);
+            }
+            run_index(
+                &staged_index,
+                &["update-index", "--force-remove", "-z", "--stdin"],
+                Some(&input),
+            )
+            .map_err(|e| fail("git update-index failed", e))?;
+            let staged = run_index(&staged_index, &["write-tree"], None)
+                .map_err(|e| fail("git write-tree failed", e))?;
+            let staged = String::from_utf8_lossy(&staged).trim().to_string();
+            source_parents.push(commit_tree(&staged, &[&head], "staged")?);
+            source_parents.extend(heads);
+            needs_source = true;
+        }
+    }
+    // The other side of a pending merge, where the result does not have
+    // it as a parent.
+    for other in &merge_heads {
+        if !source_parents.contains(other) {
+            source_parents.push(other.clone());
+        }
+        needs_source = needs_source || squash || tree == head_tree;
+    }
+    let source = if needs_source {
+        let parents: Vec<&str> = source_parents.iter().map(String::as_str).collect();
+        Some(commit_tree(
+            &snapshot.files,
+            &parents,
+            &format!("{message} (source)"),
+        )?)
+    } else {
+        None
+    };
+    let changed_files = delegate_changed_paths(root, &start.base, &result)
+        .map_err(|e| fail("git diff failed", e))?;
+    let changes = DelegateChanges {
+        removed_git_entries,
+        removed_symlinks,
+        unresolved_links,
+        left_out_under_copies,
+        left_out_copies_elsewhere,
+        ..DelegateChanges::default()
+    };
+    if changed_files.is_empty() {
+        return Ok(DelegateCapture {
+            snapshot,
+            commit: None,
+            source,
+            off_base: !on_base,
+            changes,
+        });
+    }
+    let stat = git_line(root, &["diff", "--shortstat", &start.base, &result], &[])
+        .map_err(|e| fail("git diff --shortstat failed", e))?;
+    Ok(DelegateCapture {
+        snapshot,
+        commit: Some(result.clone()),
+        source,
+        off_base: !on_base,
+        changes: DelegateChanges {
+            head: Some(result),
+            changed_files,
+            stat,
+            squashed: own_commits_touch_links || own_history,
+            ..changes
+        },
+    })
+}
+
+/// After a delegate run: capture everything left in the worktree as a
+/// commit ([`capture_delegate`]), create `branch` at it, and write the
+/// diff from `start.base` to `diff_path`. Commits the backend made itself
+/// are kept. The branch is created only: one that exists is an error and
+/// is left as it is.
+pub fn collect_delegate(
+    start: &DelegateStart,
+    branch: &str,
+    message: &str,
+    diff_path: &Path,
+) -> Result<DelegateChanges, ErrorInfo> {
+    let (changes, patch_error) =
+        collect_delegate_with_patch_status(start, branch, message, diff_path)?;
+    match patch_error {
+        Some(error) => Err(error),
+        None => Ok(changes),
+    }
+}
+
+/// Collect a delegate result and report a patch write failure alongside the
+/// branch and commit. When saving fails, `diff_bytes` is zero.
+pub fn collect_delegate_with_patch_status(
+    start: &DelegateStart,
+    branch: &str,
+    message: &str,
+    diff_path: &Path,
+) -> Result<(DelegateChanges, Option<ErrorInfo>), ErrorInfo> {
+    let scratch = diff_path.with_file_name("collect");
+    let capture = capture_delegate(start, message, &scratch)?;
+    let mut changes = capture.changes;
+    let Some(head) = capture.commit else {
+        let _ = std::fs::write(diff_path, "");
+        return Ok((changes, None));
+    };
+    create_ref(&start.repo_root, &format!("refs/heads/{branch}"), &head)
+        .map_err(|e| internal(format!("could not create the branch: {e}")))?;
+    changes.branch = Some(branch.to_string());
+    let patch = write_delegate_patch(start, &head, diff_path);
+    changes.diff_bytes = patch.as_ref().copied().unwrap_or(0);
+    Ok((changes, patch.err()))
+}
+
+/// Write the patch from a delegate job's base to `commit`, and return its
+/// size.
+pub fn write_delegate_patch(
+    start: &DelegateStart,
+    commit: &str,
+    diff_path: &Path,
+) -> Result<u64, ErrorInfo> {
+    write_diff(&start.repo_root, &start.base, commit, diff_path, true)
+}
+
+/// Create the ref `name` at `commit`, only if no ref of that name exists:
+/// a compare-and-swap against no value, never following a symbolic ref.
+/// A ref that exists is never moved.
+pub fn create_ref(root: &Path, name: &str, commit: &str) -> Result<(), String> {
+    git(
+        root,
+        &["update-ref", "--no-deref", "--", name, commit, ""],
+        &[],
+    )
+    .map(drop)
+}
+
+/// The commit the ref `name` points at, `None` when there is no such ref.
+pub fn ref_commit(root: &Path, name: &str) -> Option<String> {
+    git_line(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{name}^{{commit}}"),
+        ],
+        &[],
+    )
+    .ok()
+    .filter(|commit| !commit.is_empty())
+}
+
+/// Write the objects of `wants` that the commit `base` does not reach to
+/// a pack file `<dir>/<name>-<id>.pack`, check it, and return its path: a
+/// copy of a delegate result that does not depend on any ref.
+pub fn save_recovery_pack(
+    root: &Path,
+    dir: &Path,
+    name: &str,
+    wants: &[&str],
+    base: &str,
+) -> Result<PathBuf, String> {
+    let mut input = String::new();
+    for want in wants {
+        input.push_str(want);
+        input.push('\n');
+    }
+    input.push_str(&format!("^{base}\n"));
+    let prefix = dir.join(name);
+    let prefix_text = prefix.to_string_lossy().into_owned();
+    let id = git_raw(
+        root,
+        &["pack-objects", "--revs", "-q", &prefix_text],
+        &[],
+        Some(input.as_bytes()),
+    )?;
+    let id = String::from_utf8_lossy(&id).trim().to_string();
+    if id.is_empty() {
+        return Err("git pack-objects named no pack".to_string());
+    }
+    let pack = dir.join(format!("{name}-{id}.pack"));
+    verify_recovery_pack(root, &pack, wants)?;
+    Ok(pack)
+}
+
+/// Check a pack made by [`save_recovery_pack`]: it is whole, and holds
+/// each of `wants`.
+pub fn verify_recovery_pack(root: &Path, pack: &Path, wants: &[&str]) -> Result<(), String> {
+    let index = pack.with_extension("idx");
+    if !pack.is_file() || !index.is_file() {
+        return Err(format!("{} is missing", pack.display()));
+    }
+    let listing = git(
+        root,
+        &["verify-pack", "-v", "--", &index.to_string_lossy()],
+        &[],
+    )?;
+    let held: HashSet<&str> = listing
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    match wants.iter().find(|want| !held.contains(**want)) {
+        Some(missing) => Err(format!("{} does not hold {missing}", pack.display())),
+        None => Ok(()),
+    }
+}
+
+/// Remove a delegate worktree whose content was captured as `expect`,
+/// only if it still holds exactly that. The worktree is first moved to
+/// `holding`, a path nothing else knows, and compared again there, so a
+/// write that came in by its path after the first comparison is seen. On
+/// any difference the worktree is put back and kept.
+///
+/// A process that holds a directory inside it open can still write after
+/// the move; that cannot be seen from here.
+pub fn remove_captured_worktree(
+    start: &DelegateStart,
+    expect: &DelegateSnapshot,
+    scratch: &Path,
+    holding: &Path,
+) -> Result<(), String> {
+    let now = delegate_snapshot(start, scratch).map_err(|e| e.message)?;
+    if now != *expect {
+        return Err("the worktree changed after it was collected".to_string());
+    }
+    if holding.exists() {
+        return Err(format!("{} is in the way", holding.display()));
+    }
+    std::fs::rename(&start.worktree, holding)
+        .map_err(|e| format!("could not move the worktree aside: {e}"))?;
+    let moved = DelegateStart {
+        worktree: holding.to_path_buf(),
+        ..start.clone()
+    };
+    let same = delegate_snapshot(&moved, scratch).is_ok_and(|after| after == *expect);
+    if !same {
+        return match std::fs::rename(holding, &start.worktree) {
+            Ok(()) => Err("the worktree changed while it was being removed".to_string()),
+            Err(e) => Err(format!(
+                "the worktree changed while it was being removed, and is now at {} ({e})",
+                holding.display()
+            )),
+        };
+    }
+    std::fs::remove_dir_all(holding)
+        .map_err(|e| format!("could not remove {}: {e}", holding.display()))?;
+    let _ = git(&start.repo_root, &["worktree", "prune"], &[]);
+    Ok(())
 }
 
 /// The changes on a branch collection made before, for a server that
@@ -5148,251 +5444,6 @@ mod tests {
         );
         remove_worktree(&start.repo_root, &wt);
         assert!(git(repo.path(), &["rev-parse", "secondo/j-test"], &[]).is_ok());
-    }
-
-    /// Collection never moves a branch that exists and is not the result,
-    /// under either name, and uses one that already is (#583).
-    #[test]
-    fn collection_never_moves_a_branch_that_is_not_the_result() {
-        let repo = repo();
-        let (_s, job, wt) = scratch();
-        let start = prepare_delegate(repo.path(), None, true, &job, &wt).unwrap();
-        std::fs::write(wt.join("made.txt"), "work\n").unwrap();
-        // Both names are taken by branches with other content.
-        let main = git_line(repo.path(), &["rev-parse", "main"], &[]).unwrap();
-        for taken in ["secondo/j-taken", "secondo-j-taken"] {
-            run(repo.path(), &["branch", taken, "main"]);
-            assert!(!branch_holds_result(&start, taken));
-        }
-        let diff = job.join("diff.patch");
-        let refused = collect_delegate(&start, "secondo/j-taken", "m", &diff).unwrap_err();
-        assert!(
-            refused.message.contains("was left as it is"),
-            "{}",
-            refused.message
-        );
-        for taken in ["secondo/j-taken", "secondo-j-taken"] {
-            assert_eq!(
-                git_line(repo.path(), &["rev-parse", taken], &[]).unwrap(),
-                main
-            );
-            // The result is committed in the worktree now, and still on
-            // neither branch.
-            assert!(!branch_holds_result(&start, taken));
-        }
-        // With the fallback name free, the result goes there, and the
-        // branch in the way of the usual name stays where it was.
-        run(repo.path(), &["branch", "-D", "secondo-j-taken"]);
-        let changes = collect_delegate(&start, "secondo/j-taken", "m", &diff).unwrap();
-        assert_eq!(changes.branch.as_deref(), Some("secondo-j-taken"));
-        assert_eq!(
-            git_line(repo.path(), &["rev-parse", "secondo/j-taken"], &[]).unwrap(),
-            main
-        );
-        assert_eq!(
-            git(repo.path(), &["show", "secondo-j-taken:made.txt"], &[]).unwrap(),
-            "work\n"
-        );
-        assert!(branch_holds_result(&start, "secondo-j-taken"));
-        // Collecting again finds the branch it made, by its tip.
-        let again = collect_delegate(&start, "secondo/j-taken", "m", &diff).unwrap();
-        assert_eq!(again, changes);
-        let result = changes.head.clone().unwrap();
-
-        // Work the branch never captured: it no longer holds the result,
-        // whether the work is untracked or an unstaged edit (#583).
-        std::fs::write(wt.join("later.txt"), "more\n").unwrap();
-        assert!(!branch_holds_result(&start, "secondo-j-taken"));
-        std::fs::remove_file(wt.join("later.txt")).unwrap();
-        assert!(branch_holds_result(&start, "secondo-j-taken"));
-        std::fs::write(wt.join("made.txt"), "work, edited\n").unwrap();
-        assert!(!branch_holds_result(&start, "secondo-j-taken"));
-        std::fs::write(wt.join("made.txt"), "work\n").unwrap();
-        assert!(branch_holds_result(&start, "secondo-j-taken"));
-
-        // A branch the user built on still holds the result, and is not
-        // moved back.
-        let advanced = git_line(
-            repo.path(),
-            &[
-                "commit-tree",
-                "main^{tree}",
-                "-p",
-                "secondo-j-taken",
-                "-m",
-                "more",
-            ],
-            &SNAPSHOT_IDENTITY,
-        )
-        .unwrap();
-        run(repo.path(), &["branch", "-f", "secondo-j-taken", &advanced]);
-        assert!(branch_holds_result(&start, "secondo-j-taken"));
-        let refused = collect_delegate(&start, "secondo/j-taken", "m", &diff).unwrap_err();
-        assert!(
-            refused.message.contains("was left as it is"),
-            "{}",
-            refused.message
-        );
-        assert_eq!(
-            git_line(repo.path(), &["rev-parse", "secondo-j-taken"], &[]).unwrap(),
-            advanced
-        );
-
-        // A branch with the result's tree in another commit is not the
-        // result: it is not adopted, so its commits are never named for
-        // `take` or pruned.
-        run(repo.path(), &["branch", "-D", "secondo-j-taken"]);
-        let lookalike = git_line(
-            repo.path(),
-            &[
-                "commit-tree",
-                &format!("{result}^{{tree}}"),
-                "-p",
-                &start.base,
-                "-m",
-                "someone else's",
-            ],
-            &SNAPSHOT_IDENTITY,
-        )
-        .unwrap();
-        run(
-            repo.path(),
-            &["branch", "-f", "secondo/j-taken", &lookalike],
-        );
-        let placed = collect_delegate(&start, "secondo/j-taken", "m", &diff).unwrap();
-        assert_eq!(placed.branch.as_deref(), Some("secondo-j-taken"));
-        assert_eq!(placed.head.as_deref(), Some(result.as_str()));
-        assert_eq!(
-            git_line(repo.path(), &["rev-parse", "secondo/j-taken"], &[]).unwrap(),
-            lookalike
-        );
-        remove_worktree(&start.repo_root, &wt);
-    }
-
-    /// Collection never commits onto a branch checked out in the worktree,
-    /// by the run or by a person in a worktree kept for a retry: HEAD is
-    /// detached first, and the branch stays where it was (#583).
-    #[test]
-    fn collection_never_commits_onto_a_checked_out_branch() {
-        let repo = repo();
-        let (_s, job, wt) = scratch();
-        let start = prepare_delegate(repo.path(), None, true, &job, &wt).unwrap();
-        run(&wt, &["checkout", "-q", "-b", "mine"]);
-        let mine = git_line(repo.path(), &["rev-parse", "mine"], &[]).unwrap();
-        std::fs::write(wt.join("made.txt"), "work\n").unwrap();
-        let diff = job.join("diff.patch");
-        let changes = collect_delegate(&start, "secondo/j-branch", "m", &diff).unwrap();
-        let head = changes.head.clone().unwrap();
-        assert_ne!(head, mine);
-        assert_eq!(
-            git_line(repo.path(), &["rev-parse", "mine"], &[]).unwrap(),
-            mine,
-            "the checked-out branch was moved"
-        );
-        assert!(git(&wt, &["symbolic-ref", "-q", "HEAD"], &[]).is_err());
-        assert_eq!(git_line(&wt, &["rev-parse", "HEAD"], &[]).unwrap(), head);
-
-        // The retry of a kept worktree, with a branch checked out there
-        // since and more work left.
-        run(&wt, &["checkout", "-q", "-b", "later"]);
-        std::fs::write(wt.join("more.txt"), "more\n").unwrap();
-        let again = collect_delegate(&start, "secondo/j-branch-2", "m", &diff).unwrap();
-        assert_eq!(
-            git_line(repo.path(), &["rev-parse", "later"], &[]).unwrap(),
-            head,
-            "the branch checked out in the kept worktree was moved"
-        );
-        assert_ne!(again.head.as_deref(), Some(head.as_str()));
-        assert!(again.changed_files.contains(&"more.txt".to_string()));
-        remove_worktree(&start.repo_root, &wt);
-    }
-
-    /// A branch that is already at the result commit is the job's only by
-    /// the job's own record of making it. One with no record is someone
-    /// else's: it is not named as the result, so pruning never deletes it
-    /// (#583).
-    #[test]
-    fn a_branch_at_the_result_is_used_only_when_this_job_made_it() {
-        let repo = repo();
-        let (_s, job, wt) = scratch();
-        let start = prepare_delegate(repo.path(), None, true, &job, &wt).unwrap();
-        std::fs::write(wt.join("made.txt"), "work\n").unwrap();
-        let diff = job.join("diff.patch");
-        let first = collect_delegate(&start, "secondo/j-own", "m", &diff).unwrap();
-        assert_eq!(first.branch.as_deref(), Some("secondo/j-own"));
-        let head = first.head.clone().unwrap();
-        assert!(collection_made_branch(&diff, "secondo/j-own"));
-        assert!(!collection_made_branch(&diff, "secondo-j-own"));
-        // Its own branch, by its record: used again.
-        let again = collect_delegate(&start, "secondo/j-own", "m", &diff).unwrap();
-        assert_eq!(again, first);
-
-        // The same two branches with no record of this job making them, as
-        // a person's would be: both at the result commit, neither used.
-        std::fs::remove_file(branch_record(&diff)).unwrap();
-        run(repo.path(), &["branch", "secondo-j-own", &head]);
-        let refused = collect_delegate(&start, "secondo/j-own", "m", &diff).unwrap_err();
-        assert!(
-            refused.message.contains("was left as it is"),
-            "{}",
-            refused.message
-        );
-        assert!(!collection_made_branch(&diff, "secondo/j-own"));
-        // With the fallback name free the job makes that one, and the
-        // branch it did not make is not the result.
-        run(repo.path(), &["branch", "-D", "secondo-j-own"]);
-        let placed = collect_delegate(&start, "secondo/j-own", "m", &diff).unwrap();
-        assert_eq!(placed.branch.as_deref(), Some("secondo-j-own"));
-        assert_eq!(placed.head.as_deref(), Some(head.as_str()));
-        assert!(collection_made_branch(&diff, "secondo-j-own"));
-        // Pruning the result deletes the job's branch and leaves the other.
-        assert_eq!(
-            prune_branch_if(repo.path(), "secondo-j-own", &head, || true),
-            BranchPrune::Deleted
-        );
-        assert_eq!(
-            git_line(repo.path(), &["rev-parse", "secondo/j-own"], &[]).unwrap(),
-            head
-        );
-        // A record for another commit does not make a branch the job's.
-        std::fs::write(branch_record(&diff), "secondo/j-own\nabc\n").unwrap();
-        let other = collect_delegate(&start, "secondo/j-own", "m", &diff).unwrap();
-        assert_eq!(other.branch.as_deref(), Some("secondo-j-own"));
-        remove_worktree(&start.repo_root, &wt);
-    }
-
-    /// A result made as one commit on the base is the same commit each
-    /// time the worktree is collected, so a second attempt finds the
-    /// branch the first one made (#583).
-    #[test]
-    fn collecting_again_makes_the_same_squashed_commit() {
-        let repo = repo();
-        let (_s, job, wt) = scratch();
-        let mut start = prepare_delegate(repo.path(), None, true, &job, &wt).unwrap();
-        // A copied path makes the result one commit on the base.
-        start.copied = vec![PathBuf::from("copied.env")];
-        std::fs::write(wt.join("made.txt"), "work\n").unwrap();
-        let diff = job.join("diff.patch");
-        let first = collect_delegate(&start, "secondo/j-squash", "m", &diff).unwrap();
-        assert_eq!(first.branch.as_deref(), Some("secondo/j-squash"));
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        let second = collect_delegate(&start, "secondo/j-squash", "m", &diff).unwrap();
-        assert_eq!(second.head, first.head);
-        assert_eq!(second.branch, first.branch);
-        assert_eq!(
-            git_line(repo.path(), &["rev-parse", "secondo/j-squash"], &[]).ok(),
-            first.head
-        );
-        assert!(
-            git(
-                repo.path(),
-                &["rev-parse", "--verify", "secondo-j-squash"],
-                &[]
-            )
-            .is_err(),
-            "a second branch was made"
-        );
-        remove_worktree(&start.repo_root, &wt);
     }
 
     #[test]
