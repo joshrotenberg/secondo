@@ -306,9 +306,11 @@ impl Supervisor {
         let now = now_ms();
         let host_pid = crate::parent_pid();
         let host_started = host_pid.and_then(crate::start_time);
+        let pid = std::process::id();
         db.register_server(
             &server_id,
-            std::process::id(),
+            pid,
+            crate::start_time(pid).as_deref(),
             host_pid,
             host_started.as_deref(),
             now,
@@ -1611,7 +1613,22 @@ fn final_envelope(record: JobRecord) -> Envelope {
 /// Fail the jobs of servers that went away, and kill the process groups
 /// they left, but only where the PID still belongs to the same process.
 fn sweep_orphans(db: &Db, now: i64) {
-    let Ok(orphans) = db.fail_orphans(now, orphan_envelope, crate::alive) else {
+    sweep_orphans_with(db, now, crate::stop_group);
+}
+
+/// [`sweep_orphans`], stopping a group with `stop`.
+fn sweep_orphans_with(db: &Db, now: i64, stop: impl Fn(u32)) {
+    // A server with a stale heartbeat is kept when its PID still runs with
+    // the start time it registered (#586). An exited server that was not
+    // reaped keeps its PID and start time, so `running` is asked, not
+    // `alive`. Windows keeps the heartbeat rule alone: `alive` cannot tell
+    // there.
+    let server_started = |pid| {
+        (cfg!(unix) && crate::running(pid))
+            .then(|| crate::start_time(pid))
+            .flatten()
+    };
+    let Ok(orphans) = db.fail_orphans(now, orphan_envelope, crate::alive, server_started) else {
         return;
     };
     for o in orphans {
@@ -1619,7 +1636,7 @@ fn sweep_orphans(db: &Db, now: i64) {
             && crate::alive(pid)
             && crate::start_time(pid).as_deref() == Some(started)
         {
-            crate::stop_group(pid);
+            stop(pid);
         }
     }
 }
@@ -1897,6 +1914,131 @@ fn pruned_envelope(record: &JobRecord, diff: &Path, deleted: bool) -> Option<Env
         .warnings
         .push(format!("branch {branch} {reason}{suggestion}"));
     Some(envelope)
+}
+
+#[cfg(all(test, unix))]
+mod sweep_tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    /// A database with one running job. Its backend is a live `sleep` in
+    /// its own process group. Its server is recorded with this test
+    /// process's PID, `server_started` as that process's start time, and a
+    /// heartbeat older than `SERVER_STALE_MS`.
+    fn job_of_a_stale_server(
+        dir: &Path,
+        server_started: &str,
+        now: i64,
+    ) -> (Db, std::process::Child) {
+        let db = Db::open(&dir.join("state.db")).unwrap();
+        let then = now - db::SERVER_STALE_MS - 1;
+        db.register_server(
+            "s-stale",
+            std::process::id(),
+            Some(server_started),
+            None,
+            None,
+            then,
+        )
+        .unwrap();
+        let info = JobInfo {
+            id: "j-1".to_string(),
+            kind: "ask".to_string(),
+            state: JobState::Running,
+            backend: "claude".to_string(),
+            workspace: dir.display().to_string(),
+            resolved: Resolved::default(),
+            session: None,
+            host_session: None,
+            created_at: rfc3339_now(),
+            duration_ms: None,
+        };
+        assert!(
+            db.insert_job_within_limit(&info, "s-stale", 9, then)
+                .unwrap()
+        );
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let started = crate::start_time(child.id());
+        assert!(started.is_some(), "the backend's start time");
+        db.set_pid("j-1", child.id(), started.as_deref()).unwrap();
+        (db, child)
+    }
+
+    /// Run the sweep and return the PIDs it asked to stop.
+    fn sweep(db: &Db, now: i64, child: &mut std::process::Child) -> Vec<u32> {
+        let stopped = Mutex::new(Vec::new());
+        sweep_orphans_with(db, now, |pid| stopped.lock().unwrap().push(pid));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        stopped.into_inner().unwrap()
+    }
+
+    /// #586: a server whose heartbeat is stale but whose process is alive
+    /// with the recorded start time (a machine that slept, a starved
+    /// server) keeps its job, and the job's backend is not stopped.
+    #[test]
+    fn the_sweep_leaves_the_job_of_a_live_server_with_a_stale_heartbeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_ms();
+        let me = crate::start_time(std::process::id()).expect("this process's start time");
+        let (db, mut child) = job_of_a_stale_server(dir.path(), &me, now);
+        let stopped = sweep(&db, now, &mut child);
+        assert_eq!(stopped, Vec::<u32>::new(), "the backend was stopped");
+        assert_eq!(
+            db.get("j-1").unwrap().unwrap().info.state,
+            JobState::Running
+        );
+    }
+
+    /// #586: a server that exited but was not reaped still has its PID and
+    /// start time. It is gone once its heartbeat is stale.
+    #[test]
+    fn the_sweep_fails_the_job_of_a_stale_server_that_is_a_zombie() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_ms();
+        let mut server = std::process::Command::new("true").spawn().unwrap();
+        for _ in 0..100 {
+            if !crate::running(server.id()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(crate::alive(server.id()), "not reaped yet");
+        let started = crate::start_time(server.id()).expect("a zombie's start time");
+        let (db, mut child) = job_of_a_stale_server(dir.path(), &started, now);
+        db.register_server(
+            "s-stale",
+            server.id(),
+            Some(&started),
+            None,
+            None,
+            now - db::SERVER_STALE_MS - 1,
+        )
+        .unwrap();
+        let pid = child.id();
+        let stopped = sweep(&db, now, &mut child);
+        server.wait().unwrap();
+        assert_eq!(stopped, [pid]);
+        assert_eq!(db.get("j-1").unwrap().unwrap().info.state, JobState::Failed);
+    }
+
+    /// #586: the server's PID is alive, but with another start time, so it
+    /// belongs to a later process. The server is gone: its job is failed
+    /// and its backend stopped.
+    #[test]
+    fn the_sweep_fails_the_job_of_a_stale_server_whose_pid_was_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_ms();
+        let (db, mut child) = job_of_a_stale_server(dir.path(), "an earlier process", now);
+        let pid = child.id();
+        let stopped = sweep(&db, now, &mut child);
+        assert_eq!(stopped, [pid]);
+        assert_eq!(db.get("j-1").unwrap().unwrap().info.state, JobState::Failed);
+    }
 }
 
 #[cfg(test)]
