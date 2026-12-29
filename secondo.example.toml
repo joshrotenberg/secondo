@@ -10,7 +10,8 @@
 # Both files are read on every call, so changes apply without a restart.
 # A call argument wins over the repository file, which wins over the user
 # file, which wins over the defaults. The agent can show and change these
-# settings with the secondo_config tool.
+# settings with the secondo_config tool, except allow_extra_args and
+# allow_full_access: only you turn those on, by editing the user file.
 #
 # Lines starting with "# " followed by a key are settings with no default;
 # remove the "# " to use them. Model, effort and profile are passed to the

@@ -1931,12 +1931,11 @@ async fn extra_args_need_the_user_opt_in() {
     let call = json!({"question": "q", "backend": "codex", "extra_args": ["--oss"]});
     let (envelope, is_error, _) = server.call("secondo_ask", call.clone()).await;
     assert!(is_error);
-    assert!(
-        envelope["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("allow_extra_args")
-    );
+    // The refusal sends the caller to the user, not to secondo_config (#585).
+    let message = envelope["error"]["message"].as_str().unwrap();
+    assert!(message.contains("allow_extra_args"), "{message}");
+    assert!(message.contains("ask the user"), "{message}");
+    assert!(!message.contains("; set `allow_extra_args"), "{message}");
 
     // A repository file cannot opt in.
     std::fs::write(
@@ -2929,6 +2928,14 @@ async fn sandbox_inherit_only_in_a_snapshot_and_no_write_sandboxes() {
         assert_eq!(envelope["error"]["code"], "invalid_argument", "{sandbox}");
         let message = envelope["error"]["message"].as_str().unwrap();
         assert!(message.contains(words), "{message}");
+        // A read-only tool does not ask for an opt-in it cannot use.
+        assert!(!message.contains("ask the user"), "{message}");
+        if sandbox == "full" {
+            assert!(
+                message.contains("only for secondo_delegate") && message.contains("read-only"),
+                "{message}"
+            );
+        }
     }
     assert_eq!(
         worktrees_left(dir.path()),

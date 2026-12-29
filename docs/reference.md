@@ -8,7 +8,7 @@ Tools, jobs, reviews, sessions, resources and `secondo doctor`. Setup is in the
 | Tool | Does |
 |---|---|
 | `secondo_backends` | Lists installed backends, versions and sign-in state, and the `secondo doctor` setup report (config files, state directory, host plugins). Free. |
-| `secondo_config` | Shows the config files, each setting with the file it comes from, and problems. With `set`, changes one setting, keeping the file's comments and refusing a change that would make it invalid. Free. |
+| `secondo_config` | Shows the config files, each setting with the file it comes from, and problems. With `set`, changes one setting, keeping the file's comments and refusing a change that would make it invalid. It does not give `allow_extra_args` or `allow_full_access` a value: the user adds those to the user file by hand. Free. |
 | `secondo_ask` | Read-only question or second opinion. |
 | `secondo_review` | Reviews the working tree, staged changes, a branch or a commit. Returns findings and coverage. |
 | `secondo_challenge` | Argues against a plan, a decision, files or a diff. Returns a verdict, findings and the assumptions tested. |

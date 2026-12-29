@@ -60,6 +60,7 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 | Reporting layered per-tool backend lists | `user_per_tool_backend_lists_are_reported_as_part_of_layering` |
 | Removing an absent config setting | `removing_an_absent_setting_preserves_config_bytes` |
 | Removing a misplaced user-only setting | `removing_a_misplaced_user_only_setting_repairs_repository_config` |
+| The calling agent turning on `allow_extra_args` or `allow_full_access` | `config_set_refuses_the_keys_only_the_user_turns_on`, `the_keys_only_the_user_turns_on_are_not_assigned`, `extra_args_need_the_user_opt_in` |
 | Updating user job limits with an invalid default workspace config | `config_edit_refreshes_user_limits_with_an_invalid_default_workspace` |
 | Backend selection with invalid workspace config | `backends_reports_selection_unavailable_with_invalid_config` |
 | Default backend explanation for generic clients | `backends_explains_generic_client_defaults_and_fallback` |
