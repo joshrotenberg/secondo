@@ -113,6 +113,12 @@ running them, such as that a job with `include_uncommitted` must be applied to
 a tree that still has those changes. A job that changed nothing makes no branch. Work
 from a job that failed or timed out is collected the same way.
 
+If the changes cannot be collected (a branch named `secondo` is in the way of
+`secondo/<job-id>`, say), the worktree is not removed. The result has no
+`branch`; its `worktree` field and the warning that starts
+`could not collect the changes` give the path of the kept worktree. Cleanup
+leaves that worktree alone and does not try to collect it again.
+
 The MCP text result shows the branch, diff URI and available take commands
 along with any take note. Links in the summary that point into the removed
 worktree are shown as repository-relative paths, with the result branch

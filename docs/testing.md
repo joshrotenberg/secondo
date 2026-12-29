@@ -50,6 +50,7 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 | Session IDs read as backend CLI options | `continue_from_refuses_a_session_id_that_could_be_a_flag` (both backends), `continue_from_refuses_a_job_whose_stored_session_could_be_a_flag`, `session_ids_are_limited_to_what_the_clis_emit`, `recorded_session_ids_are_valid` (fixtures), `a_resumed_claude_session_is_one_argument_with_its_flag` |
 | Retrying delegate work without a session | `a_retry_without_a_session_starts_from_the_collected_commit` |
 | Delegate patch write failure | `delegate_keeps_its_git_handoff_when_the_patch_cannot_be_saved` |
+| Delegate collection failure removes the worktree | `delegate_keeps_its_worktree_when_collection_fails` |
 | Cleanup with a missing or incomplete delegate patch | `cleanup_keeps_an_expired_delegate_branch_until_its_patch_is_restored` |
 | Delegate diff during collection | `a_delegate_diff_is_unavailable_until_collection_is_recorded` |
 | Incomplete saved diffs | `a_truncated_saved_delegate_diff_is_neither_served_nor_offered_for_take`, `untruncated_review_and_challenge_diffs_must_match_the_recorded_size` |
