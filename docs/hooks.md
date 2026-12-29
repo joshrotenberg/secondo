@@ -45,6 +45,8 @@ config with `[hooks] session = false` or `inbox = false`.
   stop is not blocked: the next prompt in that session gets one line
   suggesting `secondo_review`, under the same rules, even with the inbox
   hook off. The Codex plugin does not register it.
+  It does not ask for a review of a tree that was already reviewed in the
+  session; see "Reviews already done" below.
 
 ## Review triggers
 
@@ -96,6 +98,53 @@ the stop gate's limits:
 - at most one request per `stop_review_interval_seconds`;
 - none while a review for that host is running;
 - one request per commit (or per head and base for a pull request).
+
+### Reviews already done
+
+No hook asks for a review whose result the session already has. When a
+`secondo_review` or `secondo_job_result` call returns a completed review,
+the `PostToolUse` hook records for that session what the review covered,
+read from secondo's own record of the job:
+
+- for `working_tree`, the repository, HEAD, what is staged, and the paths,
+  types, modes and bytes of the changed files, by the code the stop gate
+  uses. It is recorded only when the tree is the same before and after the
+  review's snapshot is taken and the snapshot holds exactly that tree: the
+  same base, the same changed paths, and for each the same type, mode and
+  bytes;
+- for `commit`, the commit;
+- for `branch`, HEAD and its merge base with the base.
+
+The stop gate then skips a tree in that state, the commit trigger skips that
+commit, and the pull request trigger skips that head and merge base. When
+in doubt nothing is recorded, which costs one more request. Nothing else is
+skipped:
+
+- a review that failed, was cancelled, timed out or returned no findings
+  list covers nothing;
+- neither does a partial one: a diff cut at `max_diff_bytes`, a file left
+  out of the diff (binary, symlink, submodule), a reviewer that reports
+  `coverage_gaps`, a review given a `focus`, or one of staged changes alone;
+- a working tree read in part or out of the ordinary is never recorded: a
+  repository with no commit yet, a merge conflict, a submodule, a changed
+  path that is a symbolic link or anything but a regular file, a file that
+  cannot be read, an unstaged case-only rename, or a path that is not
+  valid UTF-8;
+- nor is one that git may convert when it stages it: `core.autocrlf` set
+  to anything but `false` (the default of Git for Windows is `true`), or a
+  changed path with a `text`, `eol`, `filter`, `ident` or
+  `working-tree-encoding` attribute. The same files can then stand for
+  another diff;
+- an edit made while the review ran, or after it, is another tree, and so
+  is the same tree after HEAD moved, a file mode changed or the index
+  changed;
+- another session, and the same session after `/clear`, is asked as before;
+- a working-tree review does not stand for the commit made from it, and a
+  commit review does not stand for the pull request.
+
+A record is kept for 30 days. The `PostToolUse` hook reads a result only for
+those tools, and only when the stop gate, `trigger = "auto"` or the inbox
+hook is on.
 
 The commit and pull request triggers read Claude Code's `PreToolUse` and
 `PostToolUseFailure` (both for `Bash` only) and `PostToolUse` events. A call

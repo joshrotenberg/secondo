@@ -223,7 +223,10 @@ in the job directory; past `max_diff_bytes` (default 1 MiB) it is cut and
 `coverage.truncated` is set. Binary files, symlinks and submodules are listed
 in `coverage.files_skipped` with the reason. `coverage.files_reviewed` lists
 files represented in the prepared diff, including a file represented by a
-partial hunk when the diff was cut.
+partial hunk when the diff was cut. `covers` names what the review covered,
+for the hooks: see "Reviews already done" in [hooks.md](hooks.md). It is
+absent when the review was partial: staged changes, a cut diff, a file left
+out, or a `focus`.
 
 A structured review can report its own coverage gaps in `coverage_gaps`.
 Each entry gives a repository-relative `path`, a `status` of `partial` or

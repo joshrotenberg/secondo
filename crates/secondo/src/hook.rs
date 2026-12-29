@@ -97,12 +97,15 @@ fn handle(host: Host, started: Instant) -> Option<String> {
         }
         Kind::SessionEnd => session_on,
         // The commit and PR trigger also reads PostToolUse.
+        // A review result is also read for the stop gate, which then
+        // does not ask for that review again (#592).
         Kind::Inbox => {
             inbox_on
                 || noting
                 || (host == Host::Claude
                     && after_tool(&event)
                     && config.trigger() != crate::config::Trigger::Manual)
+                || (host == Host::Claude && stop_mode != StopReview::Off && result_tool(&event))
         }
         // Codex's block-stop output is unverified, and its plugin registers
         // no Stop hook, so the gate is Claude only.
@@ -284,6 +287,19 @@ fn handle(host: Host, started: Instant) -> Option<String> {
                     else {
                         continue;
                     };
+                    // A review of this commit, or of this branch from the
+                    // same merge base, whose result this session already
+                    // got (#592). Before the slot below, which it leaves
+                    // as it was.
+                    let target = match what {
+                        secondo_hooks::Shipped::Commit => commit_target(&change.head),
+                        secondo_hooks::Shipped::PullRequest { .. } => {
+                            branch_target(&change.head, &change.merge_base)
+                        }
+                    };
+                    if db.reviewed(host.as_str(), id, &target).unwrap_or(false) {
+                        continue;
+                    }
                     let interval_ms =
                         i64::try_from(config.stop_review_interval_seconds().saturating_mul(1000))
                             .unwrap_or(i64::MAX);
@@ -341,13 +357,7 @@ fn handle(host: Host, started: Instant) -> Option<String> {
             }
             // A review or challenge the agent just got from a tool call:
             // tell the user too.
-            if inbox_on
-                && event.hook_event_name == "PostToolUse"
-                && event.tool_name.as_deref().is_some_and(|t| {
-                    ["secondo_review", "secondo_challenge", "secondo_job_result"]
-                        .iter()
-                        .any(|n| t.ends_with(n))
-                })
+            if result_tool(&event)
                 && let Some(envelope) = event.tool_response.as_ref().and_then(envelope_in)
                 && let Some(claimed) = &envelope.job
                 // Only a job secondo recorded, told from its own record: a
@@ -365,7 +375,18 @@ fn handle(host: Host, started: Instant) -> Option<String> {
                 && (record.info.kind == "review" || record.info.kind == "challenge")
                 && record.info.state.is_terminal()
             {
-                user.push(user_line(&record.info, record.envelope.as_ref()));
+                if inbox_on {
+                    user.push(user_line(&record.info, record.envelope.as_ref()));
+                }
+                // The session now has a completed review's result: its
+                // hooks do not ask for a review of the same target again
+                // (#592). What the review covered is read from secondo's
+                // own record of the job, never from the tool's response.
+                if let Some(id) = &event.session_id
+                    && let Some(target) = reviewed_target(&record)
+                {
+                    let _ = db.record_reviewed(host.as_str(), id, target, now);
+                }
             }
         }
         Kind::Stop => {
@@ -393,7 +414,7 @@ fn handle(host: Host, started: Instant) -> Option<String> {
                 return None;
             }
             let fingerprint = fingerprint_status(&top, &status, changes.as_ref())?;
-            let changed = changes.map_or(0, |c| c.lines);
+            let changed = changes.as_ref().map_or(0, |c| c.lines);
             let tree = fingerprint.stored();
             // A tree that needs no review after the one recorded asks for
             // nothing. The record is brought up to date all the same, so
@@ -404,6 +425,23 @@ fn handle(host: Host, started: Instant) -> Option<String> {
                 if stored != tree {
                     let _ = db.replace_stop_tree(host.as_str(), session_id, &stored, &tree);
                 }
+                return None;
+            }
+            // A review of exactly this tree whose result this session
+            // already got (#592). The gate's own record is left as it was.
+            // The target is made from the fingerprint and the changes
+            // this gate has just computed, and takes one more git call,
+            // made only for a session that has such a review.
+            if db
+                .reviewed_any(host.as_str(), session_id, TREE_PREFIX)
+                .unwrap_or(false)
+                && let Some(changes) = changes
+                && let Some(state) = tree_state(top.clone(), status.clone(), changes)
+                && state.tree == tree
+                && db
+                    .reviewed(host.as_str(), session_id, &state.target)
+                    .unwrap_or(false)
+            {
                 return None;
             }
             let interval_ms =
@@ -475,6 +513,375 @@ fn finish(
     output_with(&event.hook_event_name, &lines, &user)
 }
 
+/// A `PostToolUse` of a secondo tool that returns a review or challenge.
+fn result_tool(event: &Event) -> bool {
+    event.hook_event_name == "PostToolUse"
+        && event.tool_name.as_deref().is_some_and(|t| {
+            ["secondo_review", "secondo_challenge", "secondo_job_result"]
+                .iter()
+                .any(|n| t.ends_with(n))
+        })
+}
+
+/// The result field that names what a review covered.
+pub(crate) const COVERS: &str = "covers";
+
+/// What a recorded job reviewed, when it is a review that completed with
+/// findings. A failed, cancelled or timed out review covered nothing, and
+/// neither did one whose output could not be read as findings.
+fn reviewed_target(record: &secondo_core::db::JobRecord) -> Option<&str> {
+    if record.info.kind != "review" || record.info.state != secondo_core::JobState::Completed {
+        return None;
+    }
+    let envelope = record.envelope.as_ref().filter(|e| e.ok)?;
+    let result = envelope.result.as_ref()?;
+    result.get("findings")?.as_array()?;
+    // The reviewer said it left files out, in part or whole.
+    match result.get("coverage_gaps") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Array(gaps)) if gaps.is_empty() => {}
+        Some(_) => return None,
+    }
+    // Secondo left files out, or cut the diff. The review does not name a
+    // target then; checked here too, from the same record.
+    let coverage = result.get("coverage")?;
+    if coverage.get("truncated")?.as_bool()?
+        || !coverage.get("files_skipped")?.as_array()?.is_empty()
+    {
+        return None;
+    }
+    result.get(COVERS)?.as_str()
+}
+
+/// How a working-tree review target starts.
+const TREE_PREFIX: &str = "tree:";
+
+/// The working tree of one repository at one moment, as a review target.
+/// Built only from input that was read whole and is of the usual kind;
+/// anything else names no target, so a review of it is asked for again.
+pub(crate) struct TreeState {
+    top: PathBuf,
+    /// `git status --porcelain=v1 -z --untracked-files=all`.
+    status: Vec<u8>,
+    /// What the Stop hook stores for this tree: [`fingerprint_status`] of
+    /// `status` with `changes`, in its stored form.
+    tree: String,
+    /// The changes the fingerprint was made with, as the Stop hook reads
+    /// them: which files are skipped as binary, and the file modes.
+    changes: StopChanges,
+    /// HEAD's commit.
+    head: String,
+    /// [`path_kinds`] of `status`, as read once for `target`.
+    kinds: Vec<u8>,
+    /// The target: equal for two moments only when the repository, HEAD,
+    /// the index, and the paths, types, modes and bytes of the changed
+    /// files are all equal.
+    pub(crate) target: String,
+}
+
+/// A changed path that is missing, as a deleted file is.
+const KIND_MISSING: u8 = 0;
+/// A changed path that is an executable regular file.
+const KIND_EXECUTABLE: u8 = 1;
+/// A changed path that is a regular file.
+const KIND_FILE: u8 = 2;
+
+/// The state of the working tree at `cwd`, or `None` when it is clean, git
+/// fails, or anything in it is not of the usual kind. The Stop hook
+/// builds its own from the status it gates on, through [`tree_state`].
+pub(crate) fn working_tree_state(cwd: &Path) -> Option<TreeState> {
+    let (top, status) = working_tree_status(cwd)?;
+    // As the Stop hook reads them. Unread, the hook would compute another
+    // fingerprint, or none.
+    let changes = stop_changes(&top, None)?;
+    tree_state(top, status, changes)
+}
+
+/// [`TreeState`] for a status. The stop gate's fingerprint has the status
+/// letters and the bytes of the changed files. This adds what it leaves
+/// out and a review's diff depends on: HEAD, what is staged, and file
+/// modes, from `git status --porcelain=v2`, and the type and executable
+/// bit of each changed path, which that leaves out for an untracked file.
+///
+/// `None`, so that nothing is recorded or skipped, for anything read in
+/// part or out of the ordinary:
+/// - no commit yet, a merge conflict, a submodule, or an unstaged
+///   case-only rename;
+/// - a path, or the repository's own, that is not valid UTF-8, since it
+///   could not be told from another after conversion;
+/// - a changed path that is not a regular file, unless it is missing and
+///   the status says deleted;
+/// - a changed file that could not be read to its end;
+/// - a conversion between the files and what git stages ([`may_convert`]).
+fn tree_state(top: PathBuf, status: Vec<u8>, changes: StopChanges) -> Option<TreeState> {
+    let top_text = top.to_str()?.to_string();
+    let paths = status_paths(&status);
+    if paths.iter().any(|(_, path, from)| {
+        std::str::from_utf8(path).is_err()
+            || from.is_some_and(|from| std::str::from_utf8(from).is_err())
+    }) {
+        return None;
+    }
+    let (fingerprint, detail) = fingerprint_at(&top, &status, Some(&changes), &top)?;
+    let tree = fingerprint.stored();
+    if detail.case_renames {
+        return None;
+    }
+    let kinds = path_kinds(&status, &top);
+    for ((letters, path, _), kind) in paths.iter().zip(&kinds) {
+        let unread = detail.unread.iter().any(|p| p == path);
+        let usual = match *kind {
+            KIND_FILE | KIND_EXECUTABLE => !unread,
+            // Deleted in the index or the working tree.
+            KIND_MISSING => letters.contains(&b'D'),
+            _ => false,
+        };
+        if !usual {
+            return None;
+        }
+    }
+    if may_convert(&top, &paths) {
+        return None;
+    }
+
+    let v2 = fingerprint_git(
+        &top,
+        &[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--untracked-files=all",
+        ],
+    )?;
+    let mut hasher = DefaultHasher::new();
+    let mut head = None;
+    let mut records = v2.split(|b| *b == 0).filter(|r| !r.is_empty());
+    while let Some(record) = records.next() {
+        if let Some(oid) = record.strip_prefix(b"# branch.oid ") {
+            // `(initial)` before the first commit: a snapshot then has no
+            // commit to be checked against.
+            if head.is_some() || oid == b"(initial)" {
+                return None;
+            }
+            head = Some(std::str::from_utf8(oid).ok()?.to_string());
+            record.hash(&mut hasher);
+        } else if record.starts_with(b"# ") {
+            // The branch name and its upstream: a fetch changes them, and
+            // no review depends on them.
+        } else if record.starts_with(b"? ") {
+            record.hash(&mut hasher);
+        } else if record.starts_with(b"1 ") || record.starts_with(b"2 ") {
+            // `<type> <XY> <sub> ...`: `N...` is not a submodule.
+            if record.get(5..10) != Some(b"N... ") {
+                return None;
+            }
+            record.hash(&mut hasher);
+            // A rename or copy is followed by the path it came from.
+            if record.starts_with(b"2 ") {
+                records.next()?.hash(&mut hasher);
+            }
+        } else {
+            // Unmerged (`u`), or a kind this does not know.
+            return None;
+        }
+    }
+    let head = head?;
+    kinds.hash(&mut hasher);
+    let target = format!("{TREE_PREFIX}{}:{:016x}:{top_text}", tree, hasher.finish(),);
+    Some(TreeState {
+        top,
+        status,
+        tree,
+        changes,
+        head,
+        kinds,
+        target,
+    })
+}
+
+/// Whether git may stage something other than the bytes of the files at
+/// `paths`, or that cannot be told: `core.autocrlf` is anything but
+/// `false`, or a path has an end-of-line, filter, ident or encoding
+/// attribute. The target is made from the bytes of the files, so with a
+/// conversion the same bytes and status can stand for another diff: a
+/// change of `core.autocrlf` alone changes what a review is shown (#592).
+fn may_convert(top: &Path, paths: &[StatusPath<'_>]) -> bool {
+    /// The most path bytes given to one `git check-attr`, to stay under
+    /// the command-line limit.
+    const PATH_BYTES_PER_CALL: usize = 8_000;
+    let autocrlf = fingerprint_git(
+        top,
+        &["config", "--default", "false", "--get", "core.autocrlf"],
+    );
+    if autocrlf.is_none_or(|value| value.trim_ascii() != b"false") {
+        return true;
+    }
+    // Valid UTF-8, as `tree_state` has checked; a path that is not counts
+    // as converted.
+    let Ok(names) = paths
+        .iter()
+        .map(|(_, path, _)| std::str::from_utf8(path))
+        .collect::<Result<Vec<&str>, _>>()
+    else {
+        return true;
+    };
+    let mut at = 0;
+    while at < names.len() {
+        let mut args = vec![
+            "check-attr",
+            "-z",
+            "text",
+            "crlf",
+            "eol",
+            "filter",
+            "ident",
+            "working-tree-encoding",
+            "--",
+        ];
+        let mut bytes = 0;
+        while at < names.len() && (bytes == 0 || bytes + names[at].len() < PATH_BYTES_PER_CALL) {
+            bytes += names[at].len() + 1;
+            args.push(names[at]);
+            at += 1;
+        }
+        let Some(out) = fingerprint_git(top, &args) else {
+            return true;
+        };
+        // `<path> NUL <attribute> NUL <value> NUL`, once for each pair.
+        let fields: Vec<&[u8]> = out.split(|b| *b == 0).collect();
+        let answers = fields.len().saturating_sub(1) / 3;
+        if fields.len() % 3 != 1 || answers != (args.len() - 9) * 6 {
+            return true;
+        }
+        for answer in fields.chunks(3).filter(|answer| answer.len() == 3) {
+            // `-text` says no conversion; anything else that is set, or
+            // set to a value, may be one.
+            let plain = answer[2] == b"unspecified"
+                || (answer[2] == b"unset" && matches!(answer[1], b"text" | b"crlf"));
+            if !plain {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl TreeState {
+    /// Whether the review snapshot `snapshot`, checked out at `worktree`
+    /// and diffed against `base`, holds exactly this state: the same base,
+    /// the same set of changed paths, and for each the same type, mode and
+    /// bytes. A review covers the working tree only then. The snapshot is
+    /// compared itself, since the tree can change and change back around
+    /// the moment it is taken, and with the values `target` was made
+    /// from, never with the tree read again.
+    pub(crate) fn is_snapshot(&self, worktree: &Path, base: &str, snapshot: &str) -> bool {
+        if self.head != base {
+            return false;
+        }
+        let Some((fingerprint, _)) =
+            fingerprint_at(&self.top, &self.status, Some(&self.changes), worktree)
+        else {
+            return false;
+        };
+        // A file missing from the checkout is one the status says is
+        // deleted: its kind is the same as the one captured.
+        if fingerprint.stored() != self.tree || path_kinds(&self.status, worktree) != self.kinds {
+            return false;
+        }
+        let Some(changed) = fingerprint_git(
+            &self.top,
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                base,
+                snapshot,
+                "--",
+            ],
+        ) else {
+            return false;
+        };
+        let mut in_snapshot: Vec<&[u8]> = changed
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .collect();
+        let mut in_status: Vec<&[u8]> = status_paths(&self.status)
+            .into_iter()
+            .flat_map(|(_, path, from)| std::iter::once(path).chain(from))
+            .collect();
+        in_snapshot.sort_unstable();
+        in_snapshot.dedup();
+        in_status.sort_unstable();
+        in_status.dedup();
+        in_snapshot == in_status
+    }
+}
+
+/// One entry of a status listing: its two status letters, its path and,
+/// for a rename or copy, the path it came from.
+type StatusPath<'a> = (&'a [u8], &'a [u8], Option<&'a [u8]>);
+
+/// What a `git status --porcelain=v1 -z` listing names: each entry's two
+/// status letters and path and, for a rename or copy, the path it came
+/// from.
+fn status_paths(status: &[u8]) -> Vec<StatusPath<'_>> {
+    let mut paths = Vec::new();
+    let mut entries = status.split(|b| *b == 0).filter(|e| !e.is_empty());
+    while let Some(entry) = entries.next() {
+        let from = if entry.len() > 1 && (entry[0] == b'R' || entry[0] == b'C') {
+            entries.next()
+        } else {
+            None
+        };
+        if entry.len() > 3 {
+            paths.push((&entry[..2], &entry[3..], from));
+        }
+    }
+    paths
+}
+
+/// The type and executable bit of each path `status` names, under `root`.
+/// No link is followed and nothing is opened.
+fn path_kinds(status: &[u8], root: &Path) -> Vec<u8> {
+    status_paths(status)
+        .into_iter()
+        .map(|(_, path, _)| {
+            let path = root.join(String::from_utf8_lossy(path).as_ref());
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return KIND_MISSING,
+                // There, and not to be looked at.
+                Err(_) => return 6,
+            };
+            let kind = metadata.file_type();
+            #[cfg(unix)]
+            let executable = kind.is_file()
+                && std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o100 != 0;
+            #[cfg(not(unix))]
+            let executable = false;
+            match (kind.is_file(), kind.is_symlink(), kind.is_dir()) {
+                (true, _, _) if executable => KIND_EXECUTABLE,
+                (true, _, _) => KIND_FILE,
+                (_, true, _) => 3,
+                (_, _, true) => 4,
+                _ => 5,
+            }
+        })
+        .collect()
+}
+
+/// A commit, by its full ID, as a review target.
+pub(crate) fn commit_target(commit: &str) -> String {
+    format!("commit:{commit}")
+}
+
+/// The commits from `merge_base` to `head`, by full ID, as a review target.
+pub(crate) fn branch_target(head: &str, merge_base: &str) -> String {
+    format!("branch:{head}:{merge_base}")
+}
+
 /// After a tool call: `PostToolUse`, or `PostToolUseFailure` when the call
 /// failed, as `git commit -q && git push` does when the push fails after
 /// the commit is made (#402).
@@ -513,6 +920,8 @@ struct Change {
     head: String,
     /// For a pull request, the base it is measured against.
     base: String,
+    /// For a pull request, the merge base of HEAD and `base`.
+    merge_base: String,
     /// Lines added and removed.
     lines: u64,
 }
@@ -572,6 +981,7 @@ fn shipped_change(
             Some(Change {
                 head,
                 base: String::new(),
+                merge_base: String::new(),
                 lines: numstat_lines(&numstat),
             })
         }
@@ -594,6 +1004,7 @@ fn shipped_change(
             Some(Change {
                 head,
                 base,
+                merge_base,
                 lines: numstat_lines(&numstat),
             })
         }
@@ -887,9 +1298,14 @@ fn stop_changes(top: &Path, deadline: Option<Instant>) -> Option<StopChanges> {
             secondo_core::git::diff_attributes(top, &untracked, timeout()).unwrap_or_default();
         for name in untracked.split(|b| *b == 0).filter(|p| !p.is_empty()) {
             let path = top.join(String::from_utf8_lossy(name).as_ref());
-            let Ok(metadata) = std::fs::metadata(&path) else {
+            // Only a regular file is read: a link is not followed, and a
+            // link to a FIFO would block the read.
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
+            if !metadata.is_file() {
+                continue;
+            }
             let binary = attributes
                 .get(name)
                 .map(Vec::as_slice)
@@ -990,6 +1406,26 @@ fn fingerprint_status(
     status: &[u8],
     changes: Option<&StopChanges>,
 ) -> Option<Fingerprint> {
+    fingerprint_at(top, status, changes, top).map(|(fingerprint, _)| fingerprint)
+}
+
+/// What went into a fingerprint other than whole files.
+struct Unusual {
+    /// The paths that could not be read to their end, each hashed as a
+    /// marker only.
+    unread: Vec<Vec<u8>>,
+    /// Whether there are unstaged case-only renames.
+    case_renames: bool,
+}
+
+/// [`fingerprint_status`], reading the changed files under `root`: the
+/// repository itself, or a checkout of a snapshot of it.
+fn fingerprint_at(
+    top: &Path,
+    status: &[u8],
+    changes: Option<&StopChanges>,
+    root: &Path,
+) -> Option<(Fingerprint, Unusual)> {
     let enabled = |name: &str| {
         fingerprint_git(top, &["config", "--bool", name])
             .is_some_and(|value| value.trim_ascii() == b"true")
@@ -1018,6 +1454,7 @@ fn fingerprint_status(
     // Split without filtering first: a rename's old path follows it as its
     // own field and may be as short as one byte.
     let mut buffer = [0; FINGERPRINT_BUFFER_BYTES];
+    let mut unread = Vec::new();
     let mut skipping = hasher.clone();
     let mut skipped_binary = false;
     let mut entries = status.split(|b| *b == 0).filter(|e| !e.is_empty());
@@ -1035,24 +1472,28 @@ fn fingerprint_status(
             continue;
         }
         let name = &entry[3..];
-        let path = top.join(String::from_utf8_lossy(name).as_ref());
+        let path = root.join(String::from_utf8_lossy(name).as_ref());
         let binary = changes
             .and_then(|changes| changes.binaries.get(name))
             .filter(|_| std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()));
-        let contents = std::fs::File::open(&path).and_then(|file| {
-            let len = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
-            match binary {
-                // Status retains the path and staging state; the second
-                // fingerprint keeps the binary classification and mode
-                // without the contents.
-                Some(executable) => {
-                    (b"binary", executable).hash(&mut skipping);
-                    skipped_binary = true;
-                    hash_file_contents(file, len, &mut buffer, &mut [&mut hasher])
+        let contents = open_path(&path).and_then(|opened| match (opened, binary) {
+            (Opened::Link(target), _) => {
+                for hasher in [&mut hasher, &mut skipping] {
+                    1u8.hash(hasher);
+                    target.as_os_str().as_encoded_bytes().hash(hasher);
                 }
-                None => {
-                    hash_file_contents(file, len, &mut buffer, &mut [&mut hasher, &mut skipping])
-                }
+                Ok(())
+            }
+            // Status retains the path and staging state; the second
+            // fingerprint keeps the binary classification and mode
+            // without the contents.
+            (Opened::File(file, len), Some(executable)) => {
+                (b"binary", executable).hash(&mut skipping);
+                skipped_binary = true;
+                hash_file_contents(file, len, &mut buffer, &mut [&mut hasher])
+            }
+            (Opened::File(file, len), None) => {
+                hash_file_contents(file, len, &mut buffer, &mut [&mut hasher, &mut skipping])
             }
         });
         if contents.is_err() {
@@ -1060,6 +1501,7 @@ fn fingerprint_status(
             if binary.is_none() {
                 0u8.hash(&mut skipping);
             }
+            unread.push(name.to_vec());
         }
     }
     let skipping = changes.filter(|_| skipped_binary).map(|changes| {
@@ -1072,10 +1514,44 @@ fn fingerprint_status(
             format!("{:016x}", mode_hasher.finish()),
         )
     });
-    Some(Fingerprint {
-        content: format!("{:016x}", hasher.finish()),
-        skipping,
-    })
+    Some((
+        Fingerprint {
+            content: format!("{:016x}", hasher.finish()),
+            skipping,
+        },
+        Unusual {
+            unread,
+            case_renames: !case_renames.is_empty(),
+        },
+    ))
+}
+
+/// What git would record for a path: a regular file, open, with its
+/// length, or a symbolic link's target.
+enum Opened {
+    File(std::fs::File, usize),
+    Link(PathBuf),
+}
+
+/// Open `path` to hash what git would record for it. A link is not
+/// followed and nothing but a regular file is opened: a link to a FIFO,
+/// or a FIFO, would block the open for good, in a hook until its time cap
+/// and in the server with no cap at all.
+fn open_path(path: &Path) -> io::Result<Opened> {
+    let kind = std::fs::symlink_metadata(path)?.file_type();
+    if kind.is_symlink() {
+        return std::fs::read_link(path).map(Opened::Link);
+    }
+    if !kind.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    let len = usize::try_from(metadata.len()).map_err(io::Error::other)?;
+    Ok(Opened::File(file, len))
 }
 
 fn hash_file_contents(
@@ -1231,6 +1707,320 @@ mod tests {
             hash_file_contents(bytes, len, &mut buffer, &mut [&mut new]).unwrap();
             assert_eq!(new.finish(), old.finish(), "file length {len}");
         }
+    }
+
+    fn test_git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_WORK_TREE")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// A review covers the working tree only when its snapshot holds
+    /// exactly the tree: also when the tree changed and changed back around
+    /// the moment the snapshot was taken (#592).
+    #[test]
+    fn a_tree_is_a_snapshot_only_when_the_snapshot_holds_exactly_it() {
+        use secondo_core::git::{Target, prepare};
+
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        test_git(&work, &["init", "-q", "-b", "main"]);
+        test_git(&work, &["config", "core.autocrlf", "false"]);
+        std::fs::write(work.join("notes.txt"), "one\n").unwrap();
+        std::fs::write(work.join("old.txt"), "old\n").unwrap();
+        test_git(&work, &["add", "-A"]);
+        test_git(&work, &["commit", "-q", "-m", "first"]);
+        std::fs::write(work.join("notes.txt"), "two\n").unwrap();
+        std::fs::write(work.join("new.txt"), "new\n").unwrap();
+        std::fs::remove_file(work.join("old.txt")).unwrap();
+
+        let mut count = 0;
+        let mut snapshot = || {
+            count += 1;
+            let scratch = dir.path().join(format!("scratch-{count}"));
+            std::fs::create_dir_all(&scratch).unwrap();
+            let worktree = dir.path().join(format!("snapshot-{count}"));
+            prepare(&work, &Target::WorkingTree, &scratch, &worktree, u64::MAX).unwrap()
+        };
+        let state = || working_tree_state(&work).unwrap();
+        let holds = |p: &secondo_core::git::Prepared| {
+            state().is_snapshot(&p.worktree, &p.base, &p.snapshot)
+        };
+
+        let first = snapshot();
+        let target = state().target;
+        assert!(holds(&first));
+        // The deleted file is missing on both sides, and that is usual.
+        assert!(!work.join("old.txt").exists() && !first.worktree.join("old.txt").exists());
+
+        // Bytes changed after the snapshot, then back.
+        std::fs::write(work.join("notes.txt"), "three\n").unwrap();
+        assert_ne!(state().target, target);
+        assert!(!holds(&first));
+        std::fs::write(work.join("notes.txt"), "two\n").unwrap();
+        assert_eq!(state().target, target);
+        assert!(holds(&first));
+
+        // The tree was something else at the snapshot and is back now: the
+        // targets before and after are equal, and the snapshot is not it.
+        std::fs::write(work.join("notes.txt"), "other\n").unwrap();
+        let other = snapshot();
+        std::fs::write(work.join("notes.txt"), "two\n").unwrap();
+        assert_eq!(state().target, target);
+        assert!(!holds(&other), "other bytes in the snapshot");
+
+        std::fs::write(work.join("extra.txt"), "extra\n").unwrap();
+        let more = snapshot();
+        std::fs::remove_file(work.join("extra.txt")).unwrap();
+        assert_eq!(state().target, target);
+        assert!(!holds(&more), "a path only the snapshot has");
+
+        std::fs::remove_file(work.join("new.txt")).unwrap();
+        let fewer = snapshot();
+        std::fs::write(work.join("new.txt"), "new\n").unwrap();
+        assert_eq!(state().target, target);
+        assert!(!holds(&fewer), "a path the snapshot lacks");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |m| {
+                std::fs::set_permissions(work.join("new.txt"), std::fs::Permissions::from_mode(m))
+                    .unwrap();
+            };
+            // An untracked file's mode is in no `git status` output.
+            // A mode that changes between the state and the snapshot: the
+            // snapshot is held against the modes the state was made from,
+            // not against the tree read again.
+            let plain = state();
+            mode(0o755);
+            assert_ne!(state().target, target);
+            assert!(!holds(&first), "an executable bit the snapshot lacks");
+            let executable = snapshot();
+            assert!(
+                !plain.is_snapshot(&executable.worktree, &executable.base, &executable.snapshot),
+                "the state was read before the file became executable"
+            );
+            assert!(holds(&executable));
+            mode(0o644);
+            assert!(!holds(&executable));
+            assert_eq!(state().target, target);
+        }
+
+        // HEAD moved under the same changes: the snapshot's base is the
+        // old HEAD.
+        test_git(
+            &work,
+            &["commit", "-q", "--allow-empty", "--only", "-m", "x"],
+        );
+        assert_ne!(state().target, target);
+        assert!(!holds(&first));
+        assert!(holds(&snapshot()));
+    }
+
+    /// Anything read in part or out of the ordinary names no target, so
+    /// nothing is recorded for it and no request is skipped (#592).
+    #[test]
+    fn an_unusual_tree_names_no_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = |name: &str| {
+            let work = dir.path().join(name);
+            std::fs::create_dir_all(&work).unwrap();
+            test_git(&work, &["init", "-q", "-b", "main"]);
+            test_git(&work, &["config", "core.autocrlf", "false"]);
+            work
+        };
+        let committed = |name: &str| {
+            let work = repo(name);
+            std::fs::write(work.join("notes.txt"), "one\n").unwrap();
+            test_git(&work, &["add", "-A"]);
+            test_git(&work, &["commit", "-q", "-m", "first"]);
+            std::fs::write(work.join("notes.txt"), "two\n").unwrap();
+            work
+        };
+
+        // The usual: a modified file.
+        let work = committed("usual");
+        assert!(working_tree_state(&work).is_some());
+
+        // No commit yet: there is no base to hold a snapshot against.
+        let unborn = repo("unborn");
+        std::fs::write(unborn.join("notes.txt"), "one\n").unwrap();
+        assert!(fingerprint_status(&unborn, b"?? notes.txt\0", None).is_some());
+        assert!(working_tree_state(&unborn).is_none(), "no commit yet");
+
+        // A merge conflict.
+        let conflict = committed("conflict");
+        test_git(&conflict, &["checkout", "-q", "-b", "side"]);
+        test_git(&conflict, &["commit", "-q", "-am", "side"]);
+        test_git(&conflict, &["checkout", "-q", "main"]);
+        std::fs::write(conflict.join("notes.txt"), "main\n").unwrap();
+        test_git(&conflict, &["commit", "-q", "-am", "main"]);
+        let merged = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["merge", "-q", "side"])
+            .current_dir(&conflict)
+            .output()
+            .unwrap();
+        assert!(!merged.status.success());
+        assert!(working_tree_state(&conflict).is_none(), "a conflict");
+
+        // A changed path that is a directory with its own repository.
+        let nested = committed("nested");
+        std::fs::create_dir_all(nested.join("inner")).unwrap();
+        test_git(&nested.join("inner"), &["init", "-q"]);
+        std::fs::write(nested.join("inner/a.txt"), "a\n").unwrap();
+        test_git(&nested.join("inner"), &["add", "-A"]);
+        test_git(&nested.join("inner"), &["commit", "-q", "-m", "inner"]);
+        assert!(working_tree_state(&nested).is_none(), "a nested repository");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let linked = committed("linked");
+            std::os::unix::fs::symlink("notes.txt", linked.join("link")).unwrap();
+            assert!(working_tree_state(&linked).is_none(), "a symbolic link");
+
+            // A file that cannot be read: its bytes are in no hash, so an
+            // edit to it would not change the target.
+            let locked = committed("locked");
+            let secret = locked.join("secret.txt");
+            std::fs::write(&secret, "x\n").unwrap();
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::File::open(&secret).is_err() {
+                assert!(working_tree_state(&locked).is_none(), "an unreadable file");
+            }
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(working_tree_state(&locked).is_some());
+        }
+
+        // A file name that is not UTF-8, where the file system takes one:
+        // converted, it names no file, and edits to it would go unseen.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+
+            let odd = committed("odd");
+            let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+            std::fs::write(odd.join(name), "x\n").unwrap();
+            assert!(working_tree_state(&odd).is_none(), "a non-UTF-8 name");
+            std::fs::remove_file(odd.join(name)).unwrap();
+            assert!(working_tree_state(&odd).is_some());
+        }
+        assert!(
+            tree_state(
+                work.clone(),
+                b"?? caf\xe9.txt\0".to_vec(),
+                StopChanges::default()
+            )
+            .is_none()
+        );
+    }
+
+    /// With a conversion between the files and what git stages, the same
+    /// bytes and status can stand for another diff, so such a tree names
+    /// no target: a review recorded under `core.autocrlf` one way is not
+    /// a review of the tree under the other (#592).
+    #[test]
+    fn a_tree_git_may_convert_names_no_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        test_git(&work, &["init", "-q", "-b", "main"]);
+        test_git(&work, &["config", "core.autocrlf", "true"]);
+        std::fs::write(work.join("notes.txt"), "one\r\n").unwrap();
+        std::fs::write(work.join("image.png"), "png 1\n").unwrap();
+        test_git(&work, &["add", "-A"]);
+        test_git(&work, &["commit", "-q", "-m", "first"]);
+        std::fs::write(work.join("notes.txt"), "one\r\ntwo\r\n").unwrap();
+        let target = || working_tree_state(&work).map(|state| state.target);
+
+        // The same files and the same status under either setting, and
+        // another diff: with `true`, no target at all.
+        assert_eq!(target(), None, "core.autocrlf = true");
+        test_git(&work, &["config", "core.autocrlf", "input"]);
+        assert_eq!(target(), None, "core.autocrlf = input");
+        test_git(&work, &["config", "core.autocrlf", "false"]);
+        let plain = target().expect("no conversion");
+        test_git(&work, &["config", "core.autocrlf", "true"]);
+        assert_eq!(target(), None, "core.autocrlf = true again");
+        test_git(&work, &["config", "core.autocrlf", "false"]);
+        assert_eq!(target(), Some(plain.clone()));
+
+        // An attribute on a changed path that converts it.
+        let attributes = work.join(".git/info/attributes");
+        std::fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+        for line in [
+            "*.txt text",
+            "*.txt text=auto",
+            "*.txt eol=crlf",
+            "*.txt filter=lfs",
+            "*.txt ident",
+            "*.txt working-tree-encoding=UTF-16",
+        ] {
+            std::fs::write(&attributes, format!("{line}\n")).unwrap();
+            assert_eq!(target(), None, "{line}");
+        }
+        // One on another path does not, and `-text` is no conversion.
+        std::fs::write(&attributes, "*.md text\n*.txt -text\n").unwrap();
+        assert_eq!(target(), Some(plain.clone()));
+        // Of several changed paths, one is enough.
+        std::fs::write(work.join("image.png"), "png 2\n").unwrap();
+        assert!(target().is_some());
+        std::fs::write(&attributes, "*.png filter=lfs\n").unwrap();
+        assert_eq!(target(), None, "one path of two");
+    }
+
+    /// A link is hashed by its target and never followed, and nothing but
+    /// a regular file is opened, so a FIFO cannot block the fingerprint.
+    #[cfg(unix)]
+    #[test]
+    fn the_fingerprint_opens_only_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&pipe, &link).unwrap();
+        let mut buffer = [0; FINGERPRINT_BUFFER_BYTES];
+        let hash = |path: &Path, buffer: &mut [u8; FINGERPRINT_BUFFER_BYTES]| {
+            let mut hasher = DefaultHasher::new();
+            match open_path(path)? {
+                Opened::Link(target) => target.hash(&mut hasher),
+                Opened::File(file, len) => {
+                    hash_file_contents(file, len, buffer, &mut [&mut hasher])?;
+                }
+            }
+            io::Result::Ok(hasher.finish())
+        };
+        assert!(hash(&pipe, &mut buffer).is_err());
+        let to_pipe = hash(&link, &mut buffer).unwrap();
+        // A link's hash is its target, not what the target holds.
+        let file = dir.path().join("file");
+        std::fs::write(&file, "text").unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let to_file = hash(&link, &mut buffer).unwrap();
+        assert_ne!(to_pipe, to_file);
+        std::fs::write(&file, "other text").unwrap();
+        assert_eq!(hash(&link, &mut buffer).unwrap(), to_file);
+        assert_ne!(hash(&file, &mut buffer).unwrap(), to_file);
+        assert_eq!(
+            path_kinds(b"?? link\0?? pipe\0?? file\0?? gone\0", dir.path()),
+            [3, 5, KIND_FILE, KIND_MISSING]
+        );
     }
 
     #[test]

@@ -516,6 +516,30 @@ async fn start(app: &App, ctx: &Context, common: Common, run: Run) -> Result<Env
     .await
 }
 
+/// How long naming a working-tree target may take before the review goes
+/// on without one.
+const TREE_STATE_LIMIT: Duration = Duration::from_secs(10);
+
+/// Run `work` on a thread of its own for at most [`TREE_STATE_LIMIT`].
+/// Not a blocking task of the runtime, which waits for those when it
+/// shuts down: this reads the caller's files, and is left behind if it
+/// does not come back.
+async fn bounded<T: Send + 'static>(
+    work: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    let (done, result) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("secondo-tree-state".into())
+        .spawn(move || {
+            let _ = done.send(work());
+        })
+        .ok()?;
+    tokio::time::timeout(TREE_STATE_LIMIT, result)
+        .await
+        .ok()?
+        .ok()?
+}
+
 fn coverage_extra(target: &Target, prepared: &Prepared) -> Map<String, Value> {
     let mut extra = Map::new();
     extra.insert("target".into(), json!(target.describe()));
@@ -668,6 +692,16 @@ async fn start_review(
     let (backend, program) = (chosen.kind, chosen.path.clone());
     input.common.apply(&config, Verb::Review, backend)?;
     let target = target_from(input.target, input.base, input.commit)?;
+    // What a hook would ask a review of, taken before the snapshot: an
+    // edit made from here on changes the tree but not this, so the tree
+    // the hook sees later is never taken for the one reviewed (#592).
+    // A review told what to look at is not a review of the whole target.
+    let tree_before = if target == Target::WorkingTree && input.focus.is_none() {
+        let ws = workspace.clone();
+        bounded(move || crate::hook::working_tree_state(&ws).map(|state| state.target)).await
+    } else {
+        None
+    };
     let slot = slot(&sup)?;
     let prepared = prepare(
         &workspace,
@@ -725,6 +759,41 @@ async fn start_review(
             _ => NativeTarget::Commit(prepared.snapshot.clone()),
         }),
     };
+    // A diff that was cut, or that left files out, did not cover the
+    // target, and neither did a review told what to look at. No hook asks
+    // for a review of staged changes alone. When in doubt nothing is
+    // named: the cost is one more request.
+    let partial = prepared.coverage.truncated
+        || !prepared.coverage.files_skipped.is_empty()
+        || input.focus.is_some();
+    let covers = match &target {
+        _ if partial => None,
+        // The tree as it is now, when it is as it was before the snapshot
+        // and the snapshot holds exactly it. The snapshot itself is
+        // compared: the tree can change and change back around it.
+        Target::WorkingTree => match tree_before {
+            Some(before) => {
+                let (ws, wt) = (run.workspace.clone(), prepared.worktree.clone());
+                let (base, snapshot) = (prepared.base.clone(), prepared.snapshot.clone());
+                bounded(move || {
+                    let now = crate::hook::working_tree_state(&ws)?;
+                    (now.target == before && now.is_snapshot(&wt, &base, &snapshot))
+                        .then_some(now.target)
+                })
+                .await
+            }
+            None => None,
+        },
+        Target::Staged => None,
+        Target::Branch { .. } => Some(crate::hook::branch_target(
+            &prepared.snapshot,
+            &prepared.base,
+        )),
+        Target::Commit { .. } => Some(crate::hook::commit_target(&prepared.snapshot)),
+    };
+    if let Some(covers) = covers {
+        run.extra.insert(crate::hook::COVERS.into(), json!(covers));
+    }
     if native {
         run.extra
             .insert("reviewer".into(), json!("codex exec review"));
