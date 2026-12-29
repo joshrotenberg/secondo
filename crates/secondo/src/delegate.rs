@@ -845,8 +845,15 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
             record_commands(backend, &job_dir, &job_id, envelope);
             // Under the worktree's lock: another server that took this
             // job for an orphan may be collecting it.
-            let _lock = secondo_core::Supervisor::lock_worktree(&plan.start.worktree);
+            let lock = secondo_core::Supervisor::lock_worktree(&plan.start.worktree);
             let made = collect_or_keep(&plan.start.worktree, envelope, |envelope| {
+                // Without the lock nothing is collected: the worktree is
+                // kept, and cleanup collects it.
+                if let Err(e) = &lock {
+                    let why = format!("could not lock the worktree: {e}");
+                    note_kept(envelope, &plan.start.worktree, &why);
+                    return Err(why);
+                }
                 collect(
                     &sup,
                     &plan,
@@ -856,6 +863,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                     CollectMode::Completed,
                 )
             });
+            drop(lock);
             *collected.lock().unwrap_or_else(|e| e.into_inner()) = made;
         }) as secondo_core::AfterRun
     };
@@ -896,9 +904,13 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
             let Ok(_lock) = secondo_core::Supervisor::lock_worktree(&wt) else {
                 return;
             };
-            let ours = finish_claim
-                .as_ref()
-                .is_none_or(|path| secondo_core::Supervisor::holds_claim(path, &finish_id));
+            // Another job may have taken the path since: a continuation
+            // that collected this worktree and made its own there.
+            let ours = match &finish_claim {
+                Some(path) => secondo_core::Supervisor::holds_claim(path, &finish_id),
+                None => secondo_core::Supervisor::claim_holder(&wt)
+                    .is_none_or(|holder| holder == finish_id),
+            };
             ours && remove_collected(
                 &finish_sup,
                 &finish_plan,
@@ -1066,7 +1078,12 @@ pub(crate) fn collect_orphan(
         if !envelope.warnings.contains(&warning) {
             envelope.warnings.push(warning);
         }
-        if let Some(obj) = envelope.result.as_mut().and_then(Value::as_object_mut) {
+        // A job its server never finished has no result yet.
+        let result = envelope.result.get_or_insert_with(|| json!({}));
+        if !result.is_object() {
+            *result = json!({ "answer": result.clone() });
+        }
+        if let Some(obj) = result.as_object_mut() {
             obj.insert(
                 KEPT_WORKTREE.to_string(),
                 json!(worktree.display().to_string()),
@@ -1928,6 +1945,460 @@ mod tests {
     }
 
     use super::*;
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A finished delegate job with its worktree still there, as its
+    /// server left it: a repository, a state directory, and the job's plan.
+    struct Left {
+        _dir: tempfile::TempDir,
+        repo: std::path::PathBuf,
+        sup: Arc<secondo_core::Supervisor>,
+        plan: CollectPlan,
+        id: String,
+        job_dir: std::path::PathBuf,
+    }
+
+    impl Left {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path().join("work");
+            std::fs::create_dir_all(&repo).unwrap();
+            git_in(&repo, &["init", "-q", "-b", "main"]);
+            git_in(&repo, &["config", "core.autocrlf", "false"]);
+            std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+            git_in(&repo, &["add", "a.txt"]);
+            git_in(&repo, &["commit", "-q", "-m", "first"]);
+            let state = dir.path().join("state");
+            let sup =
+                secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state.clone()))
+                    .unwrap();
+            let id = "j-left".to_string();
+            let job_dir = sup.job_dir(&id).unwrap();
+            let worktree = sup.worktree_dir(&id);
+            std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+            let start = git::prepare_delegate(&repo, None, true, &job_dir, &worktree).unwrap();
+            let envelope = Self::envelope(&id, &repo);
+            let db = secondo_core::db::Db::open(&state.join("state.db")).unwrap();
+            assert!(
+                db.insert_job_within_limit(envelope.job.as_ref().unwrap(), sup.server_id(), 10, 1)
+                    .unwrap()
+            );
+            db.finish(&envelope, 2).unwrap();
+            Self {
+                repo,
+                sup,
+                plan: CollectPlan {
+                    start,
+                    origin: None,
+                    worktree_copy: Vec::new(),
+                    worktree_subdir: None,
+                },
+                id,
+                job_dir,
+                _dir: dir,
+            }
+        }
+
+        /// The job's result before anything is collected.
+        fn envelope(id: &str, repo: &Path) -> Envelope {
+            serde_json::from_value(json!({
+                "ok": true,
+                "job": {
+                    "id": id, "kind": "delegate", "state": "completed", "backend": "codex",
+                    "workspace": repo, "resolved": {"sandbox": "workspace_write"},
+                    "created_at": "2026-01-01T00:00:00Z"
+                },
+                "result": {"answer": "done"}
+            }))
+            .unwrap()
+        }
+
+        fn worktree(&self) -> &Path {
+            &self.plan.start.worktree
+        }
+
+        /// What collection must never write: the worktree's `HEAD`, the
+        /// bytes of its index, and every ref that is not a job's own.
+        fn untouchable(&self) -> (String, Vec<u8>, String) {
+            (
+                git_in(self.worktree(), &["rev-parse", "HEAD"]),
+                std::fs::read(self.plan.start.git_dir.join("index")).unwrap(),
+                self.other_refs(),
+            )
+        }
+
+        /// Every ref that is not a job's own, with its commit.
+        fn other_refs(&self) -> String {
+            git_in(&self.repo, &["for-each-ref"])
+                .lines()
+                .filter(|line| !line.contains("refs/secondo/jobs/"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        /// The job's own refs, with the commits they are at.
+        fn job_refs(&self) -> Vec<String> {
+            git_in(
+                &self.repo,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    "refs/secondo/jobs",
+                ],
+            )
+            .lines()
+            .map(str::to_string)
+            .collect()
+        }
+
+        fn collect_until(&self, stop: Option<StopAfter>) -> (Option<Collection>, Envelope) {
+            let mut envelope = Self::envelope(&self.id, &self.repo);
+            let made = collect_until(
+                &self.sup,
+                &self.plan,
+                &self.id,
+                &self.job_dir,
+                &mut envelope,
+                CollectMode::Later,
+                stop,
+            )
+            .unwrap();
+            (made, envelope)
+        }
+
+        /// Collect, store the result and remove the worktree, as cleanup
+        /// does once nothing stops it.
+        fn finish(&self) -> Result<Envelope, String> {
+            let (made, envelope) = self.collect_until(None);
+            self.sup.store_envelope(&self.id, &envelope)?;
+            remove_collected(
+                &self.sup,
+                &self.plan,
+                &self.id,
+                &self.job_dir,
+                &made.unwrap(),
+            )?;
+            Ok(envelope)
+        }
+
+        /// Work in the worktree that only the index has, and work that
+        /// only the files have.
+        fn leave_staged_and_unstaged_work(&self) {
+            let wt = self.worktree();
+            std::fs::write(wt.join("a.txt"), "staged only\n").unwrap();
+            git_in(wt, &["add", "a.txt"]);
+            std::fs::write(wt.join("a.txt"), "then changed\n").unwrap();
+            std::fs::write(wt.join("new.txt"), "untracked\n").unwrap();
+        }
+    }
+
+    /// A collection that stops after any of its steps (the server died
+    /// there) has written nothing the user owns, and the next attempt
+    /// finishes it: the same attempt where one was recorded, never a
+    /// second ref for the same worktree, and a ref that went missing is
+    /// made again at the same commit (#583).
+    #[test]
+    fn a_collection_that_stops_at_any_step_is_finished_by_the_next() {
+        for (stop, recorded, has_ref) in [
+            (StopAfter::Capture, 0, false),
+            (StopAfter::Intent, 1, false),
+            (StopAfter::Ref, 1, true),
+            (StopAfter::Saved, 1, true),
+        ] {
+            let left = Left::new();
+            left.leave_staged_and_unstaged_work();
+            let before = left.untouchable();
+            let (made, _) = left.collect_until(Some(stop));
+            assert!(made.is_none(), "{stop:?}");
+            assert_eq!(left.untouchable(), before, "{stop:?}");
+            assert_eq!(
+                left.sup.collections(&left.id).unwrap().len(),
+                recorded,
+                "{stop:?}"
+            );
+            let refs = left.job_refs();
+            assert_eq!(refs.len(), usize::from(has_ref), "{stop:?}");
+            assert!(left.worktree().join("new.txt").exists(), "{stop:?}");
+            // Nothing is stored, so nothing may be removed yet.
+            assert!(
+                left.sup
+                    .collections(&left.id)
+                    .unwrap()
+                    .iter()
+                    .all(|c| !c.done),
+                "{stop:?}"
+            );
+            // A ref that is gone when the attempt is taken up again.
+            if stop == StopAfter::Saved {
+                let name = refs[0].split(' ').next().unwrap();
+                git_in(&left.repo, &["update-ref", "-d", name]);
+            }
+
+            let envelope = left.finish().unwrap();
+            assert!(!left.worktree().exists(), "{stop:?}");
+            let result = envelope.result.as_ref().unwrap();
+            assert_eq!(result[COLLECTION]["generation"], 1, "{stop:?}: {result}");
+            let all = left.sup.collections(&left.id).unwrap();
+            assert_eq!(all.len(), 1, "{stop:?}");
+            assert!(all[0].done, "{stop:?}");
+            let after = left.job_refs();
+            assert_eq!(after.len(), 1, "{stop:?}: {after:?}");
+            if has_ref {
+                assert_eq!(after, refs, "{stop:?}");
+            }
+            let reference = result["ref"].as_str().unwrap();
+            let commit = result["commit"].as_str().unwrap();
+            assert_eq!(after[0], format!("{reference} {commit}"), "{stop:?}");
+            assert_eq!(
+                git_in(&left.repo, &["show", &format!("{commit}:new.txt")]),
+                "untracked"
+            );
+            assert_eq!(
+                git_in(&left.repo, &["show", &format!("{commit}:a.txt")]),
+                "then changed"
+            );
+            // What only the index had is kept beside the result.
+            let source = result["recovery"]["source"].as_str().unwrap();
+            assert_eq!(
+                git_in(&left.repo, &["show", &format!("{source}^2:a.txt")]),
+                "staged only",
+                "{stop:?}"
+            );
+            // Only refs of the job's own were written.
+            assert_eq!(left.other_refs(), before.2, "{stop:?}");
+        }
+    }
+
+    /// The copy in the job's directory brings a result back after its ref
+    /// and its objects are gone from the repository (#583).
+    #[test]
+    fn the_recovery_pack_restores_a_result_whose_ref_is_gone() {
+        let left = Left::new();
+        left.leave_staged_and_unstaged_work();
+        let envelope = left.finish().unwrap();
+        let result = envelope.result.as_ref().unwrap();
+        let (commit, source) = (
+            result["commit"].as_str().unwrap(),
+            result["recovery"]["source"].as_str().unwrap(),
+        );
+        git_in(
+            &left.repo,
+            &["update-ref", "-d", result["ref"].as_str().unwrap()],
+        );
+        git_in(&left.repo, &["gc", "-q", "--prune=now"]);
+        let gone = |id: &str| {
+            !std::process::Command::new("git")
+                .args(["cat-file", "-e", id])
+                .current_dir(&left.repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(gone(commit) && gone(source));
+        let pack = std::fs::File::open(result["recovery"]["pack"].as_str().unwrap()).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["unpack-objects", "-q"])
+            .current_dir(&left.repo)
+            .stdin(pack)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(
+            git_in(&left.repo, &["show", &format!("{commit}:new.txt")]),
+            "untracked"
+        );
+        assert_eq!(
+            git_in(&left.repo, &["show", &format!("{source}^2:a.txt")]),
+            "staged only"
+        );
+    }
+
+    /// A removal that stopped after moving the worktree aside leaves it
+    /// where the next attempt finds it: it is put back, compared with what
+    /// was collected, and only then removed (#583).
+    #[test]
+    fn a_removal_that_stopped_midway_is_taken_up_again() {
+        let left = Left::new();
+        left.leave_staged_and_unstaged_work();
+        let (made, envelope) = left.collect_until(None);
+        left.sup.store_envelope(&left.id, &envelope).unwrap();
+        let holding = left.job_dir.join(HOLDING);
+        std::fs::rename(left.worktree(), &holding).unwrap();
+        // A change made while it was there is not removed with it.
+        std::fs::write(holding.join("late.txt"), "written during removal\n").unwrap();
+        let stale = remove_collected(
+            &left.sup,
+            &left.plan,
+            &left.id,
+            &left.job_dir,
+            &made.unwrap(),
+        );
+        assert!(stale.is_err(), "{stale:?}");
+        let envelope = left.finish().unwrap();
+        assert!(!left.worktree().exists() && !holding.exists());
+        let result = envelope.result.as_ref().unwrap();
+        assert_eq!(result[COLLECTION]["generation"], 2, "{result}");
+        assert_eq!(
+            git_in(
+                &left.repo,
+                &[
+                    "show",
+                    &format!("{}:late.txt", result["commit"].as_str().unwrap())
+                ]
+            ),
+            "written during removal"
+        );
+    }
+
+    /// Anything done in the worktree after it was collected keeps it from
+    /// being removed, whether it shows in the files, only in the index or
+    /// only in `HEAD`; the next collection is a new one, on a new ref, and
+    /// the earlier one stays as it was (#583).
+    #[test]
+    fn a_worktree_edited_after_collection_is_kept_and_collected_again() {
+        type Edit = fn(&Path);
+        let edits: [(&str, Edit); 4] = [
+            ("a file", |wt| {
+                std::fs::write(wt.join("new.txt"), "edited later\n").unwrap()
+            }),
+            // The same files, staged differently.
+            ("the index", |wt| {
+                git_in(wt, &["add", "a.txt"]);
+            }),
+            // The same files and index entries for them, on another commit.
+            ("HEAD", |wt| {
+                git_in(wt, &["commit", "-q", "--allow-empty", "-m", "later"]);
+            }),
+            ("a file put back", |wt| {
+                std::fs::write(wt.join("extra.txt"), "x\n").unwrap();
+            }),
+        ];
+        for (what, edit) in edits {
+            let left = Left::new();
+            left.leave_staged_and_unstaged_work();
+            let (made, first) = left.collect_until(None);
+            left.sup.store_envelope(&left.id, &first).unwrap();
+            let first_refs = left.job_refs();
+            edit(left.worktree());
+            let before = left.untouchable();
+            let kept = remove_collected(
+                &left.sup,
+                &left.plan,
+                &left.id,
+                &left.job_dir,
+                &made.unwrap(),
+            );
+            assert!(kept.is_err(), "{what}: removed");
+            assert!(left.worktree().join("new.txt").exists(), "{what}");
+            assert_eq!(left.untouchable(), before, "{what}");
+
+            let second = left.finish().unwrap();
+            assert!(!left.worktree().exists(), "{what}");
+            let (first, second) = (first.result.unwrap(), second.result.unwrap());
+            assert_eq!(second[COLLECTION]["generation"], 2, "{what}: {second}");
+            assert_ne!(second["ref"], first["ref"], "{what}");
+            assert_ne!(
+                second[COLLECTION]["nonce"], first[COLLECTION]["nonce"],
+                "{what}"
+            );
+            let refs = left.job_refs();
+            assert_eq!(refs.len(), 2, "{what}: {refs:?}");
+            assert!(refs.contains(&first_refs[0]), "{what}: {refs:?}");
+        }
+    }
+
+    /// A server that collected before another one did cannot store its
+    /// result over the later one, nor remove the worktree (#583).
+    #[test]
+    fn a_stale_collection_can_neither_publish_nor_remove() {
+        let left = Left::new();
+        left.leave_staged_and_unstaged_work();
+        let (stale, stale_envelope) = left.collect_until(None);
+        std::fs::write(left.worktree().join("new.txt"), "changed since\n").unwrap();
+        let (current, envelope) = left.collect_until(None);
+        assert_eq!(current.as_ref().unwrap().generation, 2);
+        let refused = left.sup.store_envelope(&left.id, &stale_envelope);
+        assert!(refused.is_err(), "the stale result was stored");
+        left.sup.store_envelope(&left.id, &envelope).unwrap();
+        let removed = remove_collected(
+            &left.sup,
+            &left.plan,
+            &left.id,
+            &left.job_dir,
+            &stale.unwrap(),
+        );
+        assert!(removed.is_err() && left.worktree().exists(), "{removed:?}");
+        remove_collected(
+            &left.sup,
+            &left.plan,
+            &left.id,
+            &left.job_dir,
+            &current.unwrap(),
+        )
+        .unwrap();
+        assert!(!left.worktree().exists());
+    }
+
+    /// A worktree is removed only with a copy of its work that does not
+    /// depend on the ref: without the pack, or with the ref moved, it
+    /// stays (#583).
+    #[test]
+    fn a_worktree_stays_without_its_ref_or_its_recovery_pack() {
+        let left = Left::new();
+        left.leave_staged_and_unstaged_work();
+        let (made, envelope) = left.collect_until(None);
+        let made = made.unwrap();
+        left.sup.store_envelope(&left.id, &envelope).unwrap();
+        let result = envelope.result.as_ref().unwrap();
+        let remove = || remove_collected(&left.sup, &left.plan, &left.id, &left.job_dir, &made);
+
+        let pack = Path::new(result["recovery"]["pack"].as_str().unwrap());
+        let aside = pack.with_extension("aside");
+        std::fs::rename(pack, &aside).unwrap();
+        assert!(remove().is_err() && left.worktree().exists());
+        std::fs::rename(&aside, pack).unwrap();
+
+        let (reference, commit) = (
+            result["ref"].as_str().unwrap(),
+            result["commit"].as_str().unwrap(),
+        );
+        git_in(&left.repo, &["update-ref", reference, "main"]);
+        assert!(remove().is_err() && left.worktree().exists());
+        // The moved ref is not moved back by a new attempt: it takes
+        // another name.
+        let again = left.finish().unwrap();
+        let again = again.result.as_ref().unwrap();
+        assert_ne!(again["ref"], result["ref"]);
+        let tree = |commit: &str| git_in(&left.repo, &["rev-parse", &format!("{commit}^{{tree}}")]);
+        assert_eq!(tree(again["commit"].as_str().unwrap()), tree(commit));
+        assert_eq!(
+            git_in(&left.repo, &["rev-parse", reference]),
+            git_in(&left.repo, &["rev-parse", "main"])
+        );
+        assert!(!left.worktree().exists());
+    }
 
     /// The apply step brings in files outside the directory it runs in.
     #[cfg(unix)]

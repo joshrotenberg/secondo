@@ -43,7 +43,7 @@ can change what you do.
 | Review uncommitted, staged, branch or commit changes | `secondo_review` (`target`: `working_tree`, `staged`, `branch` with `base`, `commit` with `commit`) |
 | Pressure-test a plan, a design or an approach before building it | `secondo_challenge` (`subject.text`, `subject.paths`, or a git target) |
 | A question, a diagnosis, a second look at an answer | `secondo_ask` |
-| Have the other agent make a change, such as fixing review findings or adding a test | `secondo_delegate` (`task`; the change comes back as a branch and a diff, never applied) |
+| Have the other agent make a change, such as fixing review findings or adding a test | `secondo_delegate` (`task`; the change comes back as a commit and a diff, never applied) |
 | Which backends are installed and signed in, and whether the plugin and its hooks are set up | `secondo_backends` (free) |
 | What secondo's settings are, or change one (no restart needed) | `secondo_config` (free) |
 | Follow, collect or stop a background job | `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` (free) |
@@ -55,7 +55,7 @@ Useful arguments on every paid tool:
 - `context` and `context_paths`: what the other agent needs and cannot see.
 - `from_job`: pass an earlier job's result, for example a review to discuss.
 - `continue_from`: resume the session of an earlier ask or challenge. Only
-  `secondo_delegate` continues a delegate job, on top of its branch.
+  `secondo_delegate` continues a delegate job, on top of its commit.
 - `backend`, `model`, `effort`: passed to the CLI as given.
 
 ## Background jobs
@@ -69,15 +69,16 @@ appears in your context. Collect it with `secondo_job_result`. Pass
 ## Delegating
 
 `secondo_delegate` runs the other agent in a temporary git worktree with
-write access only there. Its work comes back on the branch
-`secondo/<job-id>` with a diff, the commands it ran (`commands`) and `take`,
-the commands to bring the change in; `branch` is null when nothing changed.
+write access only there. Its work comes back as a commit (`commit`, kept by
+the ref in `ref`; no branch is made) with a diff, the commands it ran
+(`commands`) and `take`, the commands to bring the change in; `commit` is
+null when nothing changed.
 Nothing is applied to the user's tree:
 read the diff, check it, and leave applying it to the user. Pass
 `worktree_copy` for ignored files the task needs, such as `.env`, and
 `from_job` to hand it a review whose findings to fix. Pass
 `continue_from` with a delegate job's ID for a follow-up change on top of
-that job's branch.
+that job's commit.
 
 ## Using the result
 

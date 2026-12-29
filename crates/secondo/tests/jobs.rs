@@ -2606,6 +2606,352 @@ async fn orphaned_work_from_a_removed_linked_checkout_is_kept() {
     third.close().await;
 }
 
+/// A delegate job whose server was killed after its backend wrote
+/// `made.txt`: its ID and its worktree, which is still there.
+#[cfg(unix)]
+async fn left_by_a_killed_server(dir: &Path, work: &Path) -> (String, std::path::PathBuf) {
+    let slow = "#version codex-cli 0.177.4\n#write made.txt=partial work\n#sleep 60000\n";
+    let mut first = Server::start(dir, &claude_script(), slow, &[]).await;
+    let (envelope, _, _) = first
+        .call(
+            "secondo_delegate",
+            json!({"task": "t", "workspace": work, "wait_seconds": 0}),
+        )
+        .await;
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    let worktree = dir.join("state/worktrees").join(&id);
+    for _ in 0..100 {
+        if worktree.join("made.txt").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(worktree.join("made.txt").exists());
+    signal(first.child.id().unwrap(), "-KILL");
+    first.child.wait().await.unwrap();
+    (id, worktree)
+}
+
+/// Have a server fail the job `id` that a killed server left, and make
+/// the job old enough for the next server's cleanup to take its worktree.
+#[cfg(unix)]
+async fn fail_and_age(dir: &Path, id: &str) {
+    let other = dir.join("second");
+    std::fs::create_dir_all(&other).unwrap();
+    let state = dir.join("state");
+    let env = [("SECONDO_STATE_DIR", state.to_str().unwrap())];
+    let second = Server::start(&other, &claude_script(), &codex_script(), &env).await;
+    second.close().await;
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET finished_at = finished_at - 7200000 WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+}
+
+/// A server on the state directory of `dir`, started in `dir/<name>`: its
+/// cleanup runs as it starts.
+#[cfg(unix)]
+async fn server_in(dir: &Path, name: &str) -> Server {
+    let other = dir.join(name);
+    std::fs::create_dir_all(&other).unwrap();
+    let state = dir.join("state");
+    let env = [("SECONDO_STATE_DIR", state.to_str().unwrap())];
+    Server::start(&other, &claude_script(), &codex_script(), &env).await
+}
+
+#[cfg(unix)]
+async fn wait_until_gone(path: &Path) {
+    for _ in 0..200 {
+        if !path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!path.exists(), "cleanup left {}", path.display());
+}
+
+/// Every ref of `repo` that is not a delegate job's own, with its commit.
+fn other_refs(repo: &Path) -> String {
+    git(repo, &["for-each-ref"])
+        .lines()
+        .filter(|line| !line.contains("refs/secondo/jobs/"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Work that only the index has and work that only the files have are
+/// both kept when a left worktree is collected, and no ref the user has is
+/// made, moved or deleted for it (#583).
+#[cfg(unix)]
+#[tokio::test]
+async fn staged_and_unstaged_work_in_a_left_worktree_are_both_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let (id, worktree) = left_by_a_killed_server(dir.path(), &work).await;
+    std::fs::write(worktree.join("made.txt"), "staged only\n").unwrap();
+    git(&worktree, &["add", "made.txt"]);
+    std::fs::write(worktree.join("made.txt"), "then changed\n").unwrap();
+    std::fs::write(worktree.join("late.txt"), "untracked\n").unwrap();
+    let refs = other_refs(&work);
+
+    fail_and_age(dir.path(), &id).await;
+    let mut third = server_in(dir.path(), "third").await;
+    wait_until_gone(&worktree).await;
+    assert_eq!(other_refs(&work), refs);
+    let (envelope, _, _) = third
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    let result = &envelope["result"];
+    let reference = result_ref(result, &id);
+    assert_eq!(
+        git(&work, &["show", &format!("{reference}:made.txt")]),
+        "then changed\n"
+    );
+    assert_eq!(
+        git(&work, &["show", &format!("{reference}:late.txt")]),
+        "untracked\n"
+    );
+    // What was staged and then changed is in no file: it is kept in the
+    // recovery copy, beside the result.
+    let source = result["recovery"]["source"].as_str().unwrap();
+    assert_eq!(
+        git(&work, &["show", &format!("{source}^2:made.txt")]),
+        "staged only\n"
+    );
+    assert!(
+        Path::new(result["recovery"]["pack"].as_str().unwrap()).is_file(),
+        "{result}"
+    );
+    third.close().await;
+}
+
+/// A branch checked out in a left worktree is the user's: collecting the
+/// worktree commits nothing onto it (#583).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_branch_checked_out_in_a_left_worktree_is_never_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let (id, worktree) = left_by_a_killed_server(dir.path(), &work).await;
+    git(&worktree, &["checkout", "-q", "-b", "mine"]);
+    let mine = git(&work, &["rev-parse", "mine"]);
+    let refs = other_refs(&work);
+
+    fail_and_age(dir.path(), &id).await;
+    let mut third = server_in(dir.path(), "third").await;
+    wait_until_gone(&worktree).await;
+    assert_eq!(git(&work, &["rev-parse", "mine"]), mine);
+    assert_eq!(other_refs(&work), refs);
+    let (envelope, _, _) = third
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    let reference = result_ref(&envelope["result"], &id);
+    assert_eq!(
+        git(&work, &["show", &format!("{reference}:made.txt")]),
+        "partial work\n"
+    );
+    third.close().await;
+}
+
+/// Two servers that come to the same left worktree at once collect it
+/// once: one attempt, one ref, one stored result (#583).
+#[cfg(unix)]
+#[tokio::test]
+async fn two_servers_cleaning_up_collect_a_worktree_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let (id, worktree) = left_by_a_killed_server(dir.path(), &work).await;
+    fail_and_age(dir.path(), &id).await;
+    let (mut third, fourth) = tokio::join!(
+        server_in(dir.path(), "third"),
+        server_in(dir.path(), "fourth")
+    );
+    wait_until_gone(&worktree).await;
+    let job_refs = git(
+        &work,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            &format!("refs/secondo/jobs/{id}"),
+        ],
+    );
+    assert_eq!(job_refs.lines().count(), 1, "{job_refs}");
+    let (envelope, _, _) = third
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    let reference = result_ref(&envelope["result"], &id);
+    assert_eq!(job_refs.trim(), reference);
+    assert_eq!(
+        git(&work, &["show", &format!("{reference}:made.txt")]),
+        "partial work\n"
+    );
+    let collections: Vec<(i64, i64)> = {
+        let db = rusqlite::Connection::open(dir.path().join("state/state.db")).unwrap();
+        let mut stmt = db
+            .prepare("SELECT generation, done FROM delegate_collections WHERE job_id = ?1")
+            .unwrap();
+        stmt.query_map([&id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(collections, [(1, 1)], "{envelope}");
+    assert_eq!(envelope["result"]["collection"]["generation"], 1);
+    third.close().await;
+    fourth.close().await;
+}
+
+/// A left worktree that cannot be shown to be safe elsewhere is kept:
+/// one whose job has no collection plan, and one with a plan and no job
+/// record. The job's result names the kept worktree (#583).
+#[cfg(unix)]
+#[tokio::test]
+async fn cleanup_keeps_a_worktree_it_cannot_collect() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let (id, worktree) = left_by_a_killed_server(dir.path(), &work).await;
+    let state = dir.path().join("state");
+    let plan = state.join("jobs").join(&id).join("collect.json");
+    // A worktree and a plan under a name no job is recorded with.
+    let unrecorded = state.join("worktrees/j-unrecorded");
+    std::fs::create_dir_all(&unrecorded).unwrap();
+    std::fs::write(unrecorded.join("work.txt"), "someone's work\n").unwrap();
+    std::fs::create_dir_all(state.join("jobs/j-unrecorded")).unwrap();
+    std::fs::copy(&plan, state.join("jobs/j-unrecorded/collect.json")).unwrap();
+    std::fs::remove_file(&plan).unwrap();
+
+    fail_and_age(dir.path(), &id).await;
+    let mut third = server_in(dir.path(), "third").await;
+    let mut envelope = Value::Null;
+    for _ in 0..100 {
+        (envelope, _, _) = third
+            .call("secondo_job_result", json!({"job_id": id}))
+            .await;
+        if envelope["result"]["kept_worktree"].is_string() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    third.close().await;
+    assert!(worktree.join("made.txt").exists(), "{envelope}");
+    assert_eq!(
+        std::fs::canonicalize(envelope["result"]["kept_worktree"].as_str().unwrap()).ok(),
+        std::fs::canonicalize(&worktree).ok(),
+        "{envelope}"
+    );
+    assert!(
+        envelope["warnings"].to_string().contains("collect.json"),
+        "{envelope}"
+    );
+    // However old it is, and with no grace period.
+    let sup = secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state)).unwrap();
+    let report = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
+    assert_eq!(report.worktrees_removed, 0, "{report:?}");
+    assert!(unrecorded.join("work.txt").exists(), "{report:?}");
+    assert!(worktree.join("made.txt").exists(), "{report:?}");
+}
+
+/// A result an earlier version left on a branch `secondo/<id>` is still
+/// read, taken and continued, and its branch is never deleted or moved,
+/// whatever its age (#583).
+#[tokio::test]
+async fn a_result_an_earlier_version_left_on_a_branch_still_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    git(&work, &["restore", "--", "notes.txt"]);
+    let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=delegated\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (mut delegate, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "edit the note", "include_uncommitted": false}),
+        )
+        .await;
+    assert!(!is_error, "{delegate}");
+    let id = delegate["job"]["id"].as_str().unwrap().to_string();
+    let commit = delegate["result"]["commit"].as_str().unwrap().to_string();
+    let base = delegate["result"]["base"].as_str().unwrap().to_string();
+    // The result as an earlier version stored it: on a branch, with
+    // steps that name the branch, and none of the newer fields.
+    let branch = format!("secondo/{id}");
+    git(&work, &["branch", "-f", &branch, &commit]);
+    if let Some(reference) = delegate["result"]["ref"].as_str() {
+        git(&work, &["update-ref", "-d", reference]);
+    }
+    let flags = secondo_core::git::PATCH_DIFF_ARGS.join(" ");
+    delegate["result"]["branch"] = json!(branch);
+    delegate["result"]["take"] = json!([
+        format!("git cherry-pick {base}..{branch}"),
+        format!(
+            "git diff {flags} {base} {branch} | git -C \"$(git rev-parse --show-toplevel)\" apply"
+        ),
+    ]);
+    for field in ["ref", "collection", "recovery"] {
+        delegate["result"].as_object_mut().unwrap().remove(field);
+    }
+    let state = dir.path().join("state");
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET envelope = ?1, finished_at = 1 WHERE id = ?2",
+            [delegate.to_string(), id.clone()],
+        )
+        .unwrap();
+
+    // Read: the branch, the diff, and take steps pinned to the commit.
+    let (read, is_error, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{read}");
+    assert_eq!(read["result"]["branch"], branch.as_str(), "{read}");
+    assert_eq!(
+        read["result"]["take"][0],
+        format!("git cherry-pick {base}..{commit}"),
+        "{read}"
+    );
+    let (diff, _) = server
+        .request("resources/read", json!({"uri": read["result"]["diff"]}))
+        .await;
+    assert!(
+        diff["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("+delegated"),
+        "{diff}"
+    );
+    // Continued: the new job starts from the commit, and its result is on
+    // a ref of its own.
+    std::fs::write(
+        dir.path().join("secondo-fake-codex.script"),
+        format!("#version codex-cli 0.177.4\n#write more.txt=second pass\n{CODEX_FIXTURE}"),
+    )
+    .unwrap();
+    let (next, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "go on", "continue_from": id}),
+        )
+        .await;
+    assert!(!is_error, "{next}");
+    assert_eq!(next["result"]["base"], commit.as_str(), "{next}");
+    assert_eq!(next["result"]["changed_files"], json!(["more.txt"]));
+    server.close().await;
+
+    // However old the result is, cleanup leaves the branch as it is.
+    let sup = secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state)).unwrap();
+    let report = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
+    assert_eq!(report.branches_deleted, 0, "{report:?}");
+    assert_eq!(git(&work, &["rev-parse", &branch]).trim(), commit);
+    let stored = sup.record(&id).unwrap().envelope.unwrap().result.unwrap();
+    assert_eq!(stored["branch"], branch.as_str(), "{stored}");
+    // The newer job's result is on a ref, and no branch was made for it.
+    result_ref(&next["result"], next["job"]["id"].as_str().unwrap());
+    assert_eq!(secondo_branches(&work), branch);
+}
+
 /// A branch at the worktree's last commit does not hold work that was
 /// never committed: cleanup collects that work too, on a ref of the job's
 /// own, before it removes the worktree, and leaves the branch alone (#583).

@@ -119,8 +119,9 @@ report = "summary"     # as in [review]
 # model = "gpt-5.6-sol"
 
 [delegate]
-# User file only: days to keep the secondo/<job> branch of a finished
-# delegate job. A branch you moved or checked out is kept. 0 keeps all.
+# User file only: days after which cleanup checks whether the
+# secondo/<job> branch an earlier version made for a delegate job is gone,
+# so its result stops offering it. No ref is deleted. 0 turns the check off.
 branch_ttl_days = 7
 # Ignored paths copied into each job's worktree before the backend starts,
 # relative to the workspace, such as [".env", "node_modules"]. Added to the

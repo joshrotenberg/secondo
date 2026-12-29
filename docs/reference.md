@@ -12,7 +12,7 @@ Tools, jobs, reviews, sessions, resources and `secondo doctor`. Setup is in the
 | `secondo_ask` | Read-only question or second opinion. |
 | `secondo_review` | Reviews the working tree, staged changes, a branch or a commit. Returns findings and coverage. |
 | `secondo_challenge` | Argues against a plan, a decision, files or a diff. Returns a verdict, findings and the assumptions tested. |
-| `secondo_delegate` | Experimental. Does a task in a temporary worktree and returns the change as a branch and a diff, never applied to your tree. See [delegate.md](delegate.md). |
+| `secondo_delegate` | Experimental. Does a task in a temporary worktree and returns the change as a commit and a diff, never applied to your tree. See [delegate.md](delegate.md). |
 | `secondo_job_status`, `secondo_job_result`, `secondo_job_cancel` | Follow, collect or stop a background job. Free. |
 | `secondo_dismiss` | Marks review or challenge findings as known or not relevant, so later reviews of the same repository move a matching finding to `dismissed`. `undo` removes it. Free. |
 

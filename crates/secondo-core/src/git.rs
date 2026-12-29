@@ -4142,6 +4142,41 @@ mod tests {
         );
     }
 
+    /// A result's ref is created only: a ref that exists is not moved,
+    /// and a symbolic ref is not written through (#583).
+    #[test]
+    fn create_ref_never_moves_or_follows_a_ref() {
+        let repo = repo();
+        let root = repo.path();
+        let first = git_line(root, &["rev-parse", "HEAD"], &[]).unwrap();
+        std::fs::write(root.join("b.txt"), "b\n").unwrap();
+        run(root, &["add", "b.txt"]);
+        run(root, &["commit", "-q", "-m", "second"]);
+        let second = git_line(root, &["rev-parse", "HEAD"], &[]).unwrap();
+
+        create_ref(root, "refs/secondo/jobs/j/a", &first).unwrap();
+        assert!(create_ref(root, "refs/secondo/jobs/j/a", &second).is_err());
+        assert_eq!(
+            ref_commit(root, "refs/secondo/jobs/j/a"),
+            Some(first.clone())
+        );
+
+        // A symbolic ref of the name, to a branch and to nothing.
+        run(
+            root,
+            &["symbolic-ref", "refs/secondo/jobs/j/s", "refs/heads/main"],
+        );
+        assert!(create_ref(root, "refs/secondo/jobs/j/s", &first).is_err());
+        assert_eq!(ref_commit(root, "refs/heads/main"), Some(second));
+        run(
+            root,
+            &["symbolic-ref", "refs/secondo/jobs/j/d", "refs/heads/absent"],
+        );
+        let _ = create_ref(root, "refs/secondo/jobs/j/d", &first);
+        assert_eq!(ref_commit(root, "refs/heads/absent"), None);
+        assert_eq!(ref_commit(root, "refs/secondo/jobs/missing"), None);
+    }
+
     #[test]
     fn a_failed_worktree_add_is_worktree_failed() {
         let repo = repo();

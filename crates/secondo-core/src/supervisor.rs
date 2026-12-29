@@ -528,7 +528,21 @@ impl Supervisor {
                                 report.worktrees_kept += 1;
                                 continue;
                             }
-                            Some(Collected::Nothing) | None => {
+                            Some(Collected::Nothing) => {
+                                crate::git::remove_worktree(&repository(&record), &path);
+                            }
+                            // No collector: a delegate job's worktree may
+                            // hold work that is nowhere else, so only an
+                            // empty one is removed (`remove_dir` removes
+                            // no other).
+                            None => {
+                                if record.info.kind == "delegate"
+                                    && std::fs::remove_dir(&path).is_err()
+                                {
+                                    let _ = std::fs::write(&claim, &id);
+                                    report.worktrees_kept += 1;
+                                    continue;
+                                }
                                 crate::git::remove_worktree(&repository(&record), &path);
                             }
                         }
