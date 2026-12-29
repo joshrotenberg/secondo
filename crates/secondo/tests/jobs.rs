@@ -5361,6 +5361,149 @@ async fn delegate_keeps_its_git_handoff_when_the_patch_cannot_be_saved() {
 }
 
 #[tokio::test]
+async fn delegate_keeps_its_worktree_when_collection_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    // A branch named `secondo` is in the way of `secondo/<job-id>`, so the
+    // result branch cannot be made (#583).
+    git(&work, &["branch", "secondo"]);
+    let codex = format!("#version codex-cli 0.177.4\n#write made.txt=the work\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (envelope, is_error, _) = server
+        .call("secondo_delegate", json!({"task": "t", "workspace": work}))
+        .await;
+    assert!(!is_error, "{envelope}");
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    let state = dir.path().join("state");
+    let worktree = state.join("worktrees").join(&id);
+    let at = worktree.display().to_string();
+    let failed = envelope["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|w| w.starts_with("could not collect the changes"))
+        .unwrap_or_else(|| panic!("no collection warning: {envelope}"));
+    assert!(
+        git(&work, &["branch", "--list", &format!("secondo/{id}")])
+            .trim()
+            .is_empty()
+    );
+
+    // The work is still there, and the result and the warning say where.
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("made.txt"))
+            .ok()
+            .as_deref(),
+        Some("the work\n"),
+        "the worktree was removed: {envelope}"
+    );
+    assert!(failed.contains(&at), "{failed}");
+    assert_eq!(envelope["result"]["worktree"], at.as_str(), "{envelope}");
+    assert!(envelope["result"]["branch"].is_null(), "{envelope}");
+    server.close().await;
+
+    // A later cleanup, past the grace period, keeps it too.
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET finished_at = finished_at - 7200000 WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    let finished_at = || -> i64 {
+        rusqlite::Connection::open(state.join("state.db"))
+            .unwrap()
+            .query_row("SELECT finished_at FROM jobs WHERE id = ?1", [&id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let before = finished_at();
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    // Cleanup holds the claim under its own name while it decides, and
+    // names the job in it again once it has kept the worktree.
+    let claim = state.join("worktrees").join(format!("{id}.claim"));
+    let kept = || std::fs::read_to_string(&claim).is_ok_and(|c| c.trim() == id);
+    for _ in 0..100 {
+        if kept() || !worktree.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(kept(), "cleanup did not keep the worktree");
+    // The stored result is not rewritten: `finished_at` orders the
+    // results hooks announce.
+    assert_eq!(finished_at(), before);
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("made.txt"))
+            .ok()
+            .as_deref(),
+        Some("the work\n"),
+        "cleanup removed the worktree"
+    );
+    let (stored, _, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert_eq!(stored["result"]["worktree"], at.as_str(), "{stored}");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn a_repeated_failed_orphan_collection_restarts_its_retry_delay() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=changed\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (envelope, is_error, _) = server
+        .call("secondo_delegate", json!({"task": "t", "workspace": work}))
+        .await;
+    assert!(!is_error, "{envelope}");
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    server.close().await;
+
+    // A leftover worktree whose collection fails the same way each time:
+    // the collector returns the stored envelope as it is.
+    let state = dir.path().join("state");
+    let leftover = state.join("worktrees").join(&id);
+    std::fs::create_dir_all(&leftover).unwrap();
+    let db = rusqlite::Connection::open(state.join("state.db")).unwrap();
+    let sup =
+        secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state.clone())).unwrap();
+    let failing = |record: &secondo_core::db::JobRecord, _: &Path, _: &Path| {
+        secondo_core::Collected::Failed(record.envelope.clone().unwrap())
+    };
+    for attempt in 0..2 {
+        db.execute("UPDATE jobs SET finished_at = 1 WHERE id = ?1", [&id])
+            .unwrap();
+        // A claim lock can look held for a moment (#397), so retry.
+        let mut kept = 0;
+        for _ in 0..50 {
+            kept += sup
+                .cleanup_collecting(None, Duration::ZERO, &failing)
+                .worktrees_kept;
+            if kept > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(kept, 1, "attempt {attempt}");
+        assert!(leftover.exists());
+        // Each failed attempt moves `finished_at`, so the next one waits
+        // for the grace period again.
+        let finished_at: i64 = db
+            .query_row("SELECT finished_at FROM jobs WHERE id = ?1", [&id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(
+            finished_at > 1,
+            "attempt {attempt}: the retry delay did not restart"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_delegate_diff_is_unavailable_until_collection_is_recorded() {
     let dir = tempfile::tempdir().unwrap();
     work_repo(dir.path());

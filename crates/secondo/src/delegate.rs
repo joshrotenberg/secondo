@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use schemars::JsonSchema;
@@ -623,8 +624,14 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                     match collected {
                         Collected::Stored(envelope)
                             if sup.store_envelope(&owner.info.id, &envelope).is_ok() => {}
-                        Collected::Stored(envelope) | Collected::Failed(envelope) => {
-                            let _ = sup.store_envelope(&owner.info.id, &envelope);
+                        Collected::Nothing => {}
+                        kept => {
+                            // `Kept` stores nothing: the result is as its
+                            // own server left it (#583).
+                            if let Collected::Stored(envelope) | Collected::Failed(envelope) = &kept
+                            {
+                                let _ = sup.store_envelope(&owner.info.id, envelope);
+                            }
                             let _ = std::fs::write(
                                 wt.with_file_name(format!("{}.claim", c.chain_root)),
                                 &owner.info.id,
@@ -641,7 +648,6 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
                                 ),
                             ));
                         }
-                        Collected::Nothing => {}
                     }
                 }
                 git::remove_worktree(&workspace, &wt);
@@ -807,18 +813,36 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         ));
     }
     let job_id = id.clone();
+    // Set when collection fails: the worktree then holds the only copy of
+    // the backend's work, so `on_finish` leaves it (#583).
+    let keep_worktree = Arc::new(AtomicBool::new(false));
+    let collect_failed = Arc::clone(&keep_worktree);
     let after_run = Box::new(move |envelope: &mut Envelope| {
         if let Some(job_dir) = diff_path.parent() {
             record_commands(backend, job_dir, &job_id, envelope);
         }
-        let _ = collect(
+        if collect(
             &plan,
             &branch,
             &job_id,
             &diff_path,
             envelope,
             CollectMode::Completed,
-        );
+        )
+        .is_err()
+        {
+            collect_failed.store(true, Ordering::SeqCst);
+            let result = envelope.result.get_or_insert_with(|| json!({}));
+            if !result.is_object() {
+                *result = json!({ "answer": result.clone() });
+            }
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert(
+                    "worktree".to_string(),
+                    json!(plan.start.worktree.display().to_string()),
+                );
+            }
+        }
     }) as secondo_core::AfterRun;
     let (root, wt) = (start.repo_root.clone(), start.worktree.clone());
     let finish_claim = claimed.clone();
@@ -829,6 +853,11 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         let _ = std::fs::remove_dir_all(&finish_tmp);
         // Run when admission fails, while this call still holds the lock.
         finish_lock.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // Collection failed: the work is only in the worktree. A
+        // continuation's claim stays too, naming this job as its owner.
+        if keep_worktree.load(Ordering::SeqCst) {
+            return;
+        }
         // A continuation whose claim another job took over (it expired
         // while this server was suspended, say) leaves that job's worktree.
         // The check and the removal hold the claim lock together (#318).
@@ -955,17 +984,23 @@ pub(crate) fn collect_orphan(
         return Collected::Nothing;
     };
     // Collected already: its result has `branch` (null when nothing
-    // changed), or its own server tried and said why it could not.
+    // changed).
     if envelope
         .result
         .as_ref()
         .is_some_and(|r| r.get("branch").is_some())
-        || envelope
-            .warnings
-            .iter()
-            .any(|w| w.starts_with(COLLECT_FAILED))
     {
         return Collected::Nothing;
+    }
+    // Its own server tried and said why it could not, and left the
+    // worktree: it is kept as it is, and collecting is not tried again
+    // (#583).
+    if envelope
+        .warnings
+        .iter()
+        .any(|w| w.starts_with(COLLECT_FAILED))
+    {
+        return Collected::Kept;
     }
     let id = &record.info.id;
     let failed = |mut envelope: Envelope, why: String| {
@@ -1329,9 +1364,13 @@ fn collect(
             })
         }
         Err(e) => {
-            envelope
-                .warnings
-                .push(format!("{COLLECT_FAILED}: {}", e.message));
+            // Only a completed job's own collection stores this warning,
+            // and it keeps the worktree (#583).
+            envelope.warnings.push(format!(
+                "{COLLECT_FAILED}: {}; the worktree is kept at {}",
+                e.message,
+                start.worktree.display()
+            ));
             return Err(e.message);
         }
     };
