@@ -345,6 +345,10 @@ secondo job ID, or a Claude Code session ID or Codex thread ID with
 `backend`. Asks, and challenges of text or files, keep their sessions;
 reviews do not, so they cannot be continued. An unknown session is
 `session_not_found`; secondo never silently starts over.
+A session or thread ID holds only ASCII letters, digits, `-` and `_`, starts
+with a letter or digit, and is at most 128 characters long. Anything else,
+including whitespace around the ID, is `invalid_argument`, so the ID can never
+be read by the backend CLI as an option.
 
 ## Resources and prompts
 
