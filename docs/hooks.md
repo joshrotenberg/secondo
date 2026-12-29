@@ -5,6 +5,12 @@ plugins register it.
 
 - **Session** (`SessionStart`, `SessionEnd`) records the session. After
   compaction or a resume it lists jobs that are still running.
+- **Plugin check** (`SessionStart`, except after compaction). When the
+  plugin files the host loaded do not match the `secondo` binary, for
+  example after an upgrade of the binary alone, you see one line with the
+  fix, such as `secondo plugin install --host claude`, and the agent is told
+  to offer to run it and to run nothing without your yes. It runs whatever
+  the `[hooks]` settings say, and needs no state directory.
 - **Inbox** (`UserPromptSubmit`, `PostToolUse`) adds one line to the agent's
   context for each background job that finished since the agent last
   looked, for example

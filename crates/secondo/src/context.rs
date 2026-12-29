@@ -44,7 +44,7 @@ impl Packed {
 }
 
 /// Build the extra context for a call.
-pub(crate) fn pack(
+pub(crate) async fn pack(
     sup: &Supervisor,
     workspace: &Path,
     context_paths: Option<&[String]>,
@@ -52,7 +52,7 @@ pub(crate) fn pack(
 ) -> Result<Packed, ErrorInfo> {
     let mut packed = Packed::default();
     if let Some(id) = from_job {
-        packed.text.push_str(&from_job_text(sup, id)?);
+        packed.text.push_str(&from_job_text(sup, id).await?);
     }
     if let Some(paths) = context_paths.filter(|p| !p.is_empty()) {
         let (text, warnings) = pack_paths(workspace, paths)?;
@@ -66,7 +66,7 @@ pub(crate) fn pack(
 }
 
 /// An earlier job's result, rendered as it is shown to the host.
-fn from_job_text(sup: &Supervisor, id: &str) -> Result<String, ErrorInfo> {
+async fn from_job_text(sup: &Supervisor, id: &str) -> Result<String, ErrorInfo> {
     let record = sup.record(id)?;
     let Some(envelope) = record.envelope else {
         return Err(ErrorInfo::new(
@@ -78,6 +78,7 @@ fn from_job_text(sup: &Supervisor, id: &str) -> Result<String, ErrorInfo> {
             serde_json::json!({"job_id": id}),
         )));
     };
+    let envelope = sup.with_current_take(envelope).await;
     let mut body = render_markdown(&envelope, Some(sup));
     if body.len() > MAX_FROM_JOB_BYTES {
         body.truncate(floor_char_boundary(&body, MAX_FROM_JOB_BYTES));
@@ -126,9 +127,9 @@ pub(crate) fn pack_paths(
             continue;
         }
         if total >= MAX_TOTAL_BYTES {
-            warnings.push(format!(
-                "context_paths: {p} left out; the files passed the 1 MiB total"
-            ));
+            let warning = format!("context_paths: {p} left out; the files passed the 1 MiB total");
+            let _ = writeln!(text, "\n[{warning}]");
+            warnings.push(warning);
             continue;
         }
         let limit = MAX_FILE_BYTES.min(MAX_TOTAL_BYTES - total);
@@ -145,22 +146,25 @@ pub(crate) fn pack_paths(
             warnings.push(format!("context_paths: {p} looks binary; skipped"));
             continue;
         }
-        let cut = bytes.len() > limit;
-        bytes.truncate(limit);
-        let mut content = String::from_utf8_lossy(&bytes).into_owned();
-        if cut {
-            content.truncate(floor_char_boundary(&content, content.len()));
-            warnings.push(format!(
-                "context_paths: {p} was cut at {} KiB",
-                limit / 1024
-            ));
-        }
+        // Lossy decoding can expand invalid sequences, so cap the decoded text.
+        let decoded = String::from_utf8_lossy(&bytes);
+        let content = &decoded[..floor_char_boundary(&decoded, limit)];
         total += content.len();
         let _ = write!(text, "\n--- {p} ---\n{content}");
         if !content.ends_with('\n') {
             text.push('\n');
         }
         let _ = writeln!(text, "--- end of {p} ---");
+        if content.len() < decoded.len() {
+            let budget = if limit.is_multiple_of(1024) {
+                format!("{} KiB", limit / 1024)
+            } else {
+                format!("{limit} bytes")
+            };
+            let warning = format!("context_paths: {p} was cut at {budget}");
+            let _ = writeln!(text, "[{warning}]");
+            warnings.push(warning);
+        }
     }
     Ok((text, warnings))
 }
@@ -203,16 +207,17 @@ pub(crate) fn resolve_continue(
     let fresh = || NextStep::tool(tool, serde_json::json!({"continue_from": null}));
     // A fresh call that keeps the earlier job: its result as `from_job`,
     // run where and on what it ran.
-    let fresh_from = |record: &secondo_core::db::JobRecord| {
-        NextStep::tool(
-            tool,
-            serde_json::json!({
-                "continue_from": null,
-                "from_job": record.info.id,
-                "workspace": record.info.workspace,
-                "backend": record.info.backend,
-            }),
-        )
+    let fresh_from = |record: &secondo_core::db::JobRecord, base: Option<&str>| {
+        let mut arguments = serde_json::json!({
+            "continue_from": null,
+            "from_job": record.info.id,
+            "workspace": record.info.workspace,
+            "backend": record.info.backend,
+        });
+        if let Some(base) = base {
+            arguments["base"] = serde_json::json!(base);
+        }
+        NextStep::tool(tool, arguments)
     };
     if id.is_empty() {
         return Err(ErrorInfo::new(
@@ -279,28 +284,34 @@ pub(crate) fn resolve_continue(
                 workspace: Some(PathBuf::from(&record.info.workspace)),
             }),
             None if record.info.kind == "delegate" => {
-                // A delegate job keeps its session unless it ended first; the
-                // job it continued, if any, still holds the work.
-                let earlier = record
-                    .envelope
-                    .as_ref()
-                    .and_then(|e| e.result.as_ref())
-                    .and_then(|r| r["continued_from"].as_str())
-                    .map(str::to_string);
+                let result = record.envelope.as_ref().and_then(|e| e.result.as_ref());
+                let commit = result
+                    .and_then(|r| r["commit"].as_str())
+                    .and_then(|commit| {
+                        secondo_core::git::resolve_commit(Path::new(&record.info.workspace), commit)
+                    });
+                let earlier = result.and_then(|r| r["continued_from"].as_str());
                 let message = format!(
                     "job {id} ended before its backend saved a session, so it cannot be continued"
                 );
-                Err(match earlier {
-                    Some(earlier) => ErrorInfo::new(
+                Err(if let Some(commit) = commit {
+                    ErrorInfo::new(
+                        ErrorCode::SessionNotFound,
+                        format!("{message}. Start a fresh delegate job from its saved commit"),
+                    )
+                    .next_step(fresh_from(&record, Some(&commit)))
+                } else if let Some(earlier) = earlier {
+                    ErrorInfo::new(
                         ErrorCode::SessionNotFound,
                         format!("{message}; continue {earlier}, the job it continued, instead"),
                     )
                     .next_step(NextStep::tool(
                         tool,
                         serde_json::json!({"continue_from": earlier}),
-                    )),
-                    None => ErrorInfo::new(ErrorCode::SessionNotFound, message)
-                        .next_step(fresh_from(&record)),
+                    ))
+                } else {
+                    ErrorInfo::new(ErrorCode::SessionNotFound, message)
+                        .next_step(fresh_from(&record, None))
                 })
             }
             None => Err(ErrorInfo::new(
@@ -310,7 +321,7 @@ pub(crate) fn resolve_continue(
                     record.info.kind
                 ),
             )
-            .next_step(fresh_from(&record))),
+            .next_step(fresh_from(&record, None))),
         };
     }
     match requested {
@@ -349,6 +360,69 @@ mod tests {
         assert!(warnings.iter().any(|w| w.contains("binary")));
         assert!(warnings.iter().any(|w| w.contains("directory")));
         assert!(warnings.iter().any(|w| w.contains("cut at 256 KiB")));
+    }
+
+    #[test]
+    fn a_context_file_cut_preserves_utf8_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = "x".repeat(MAX_FILE_BYTES - 1);
+        std::fs::write(dir.path().join("utf8.txt"), format!("{prefix}🦀")).unwrap();
+
+        let (text, warnings) = pack_paths(dir.path(), &["utf8.txt".to_string()]).unwrap();
+        let (_, file) = text.split_once("--- utf8.txt ---\n").unwrap();
+        let (body, _) = file.split_once("\n--- end of utf8.txt ---").unwrap();
+        assert_eq!(body.len(), prefix.len());
+        assert!(body.chars().all(|character| character == 'x'));
+        assert!(warnings.iter().any(|w| w.contains("cut at 256 KiB")));
+    }
+
+    #[test]
+    fn context_file_limits_include_lossy_decoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = ["a.txt", "b.txt", "c.txt", "d.txt"];
+        for name in legacy {
+            std::fs::write(dir.path().join(name), vec![0xe9; MAX_FILE_BYTES]).unwrap();
+        }
+        std::fs::write(dir.path().join("last.txt"), "abcdef").unwrap();
+        std::fs::write(dir.path().join("skipped.txt"), "skipped").unwrap();
+        let paths = [
+            "a.txt",
+            "b.txt",
+            "c.txt",
+            "d.txt",
+            "last.txt",
+            "skipped.txt",
+        ]
+        .map(str::to_owned);
+
+        let (text, warnings) = pack_paths(dir.path(), &paths).unwrap();
+        let body = |name| {
+            let (_, file) = text.split_once(&format!("--- {name} ---\n")).unwrap();
+            file.split_once(&format!("\n--- end of {name} ---"))
+                .unwrap()
+                .0
+        };
+        let mut total = 0;
+        for name in legacy {
+            let content = body(name);
+            assert_eq!(content.len(), MAX_FILE_BYTES - 1);
+            assert!(content.chars().all(|character| character == '\u{fffd}'));
+            total += content.len();
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains(&format!("{name} was cut")))
+            );
+        }
+        assert_eq!(body("last.txt"), "abcd");
+        assert_eq!(total + body("last.txt").len(), MAX_TOTAL_BYTES);
+        assert!(!text.contains("--- skipped.txt ---"));
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("last.txt was cut at 4 bytes"))
+        );
+        assert!(warnings.iter().any(|w| w.contains("skipped.txt left out")));
     }
 
     #[test]

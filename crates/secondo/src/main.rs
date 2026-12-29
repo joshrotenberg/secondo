@@ -259,19 +259,25 @@ async fn real_main(command: Cmd) -> ExitCode {
             };
             out!("{}", doctor::render(&probes));
             let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-            let loaded =
-                config::load(config::user_path().as_deref(), Some(&cwd)).unwrap_or_default();
             serve::record_sign_in(&probes);
-            out!(
-                "{}",
-                doctor::render_selection(&loaded, &secondo_backends::ProbeConfig::from_env()).await
-            );
+            let loaded = config::load(config::user_path().as_deref(), Some(&cwd));
+            match &loaded {
+                Ok(config) => out!(
+                    "{}",
+                    doctor::render_selection(config, &secondo_backends::ProbeConfig::from_env())
+                        .await
+                ),
+                Err(error) => outln!("selection:\n  unavailable: {}", error.message),
+            }
             let (report, setup_ok) = hosts::render_setup(
                 &hosts::SetupPaths::from_env(),
                 &cwd,
                 config::user_path().as_deref(),
             );
             out!("{report}");
+            let Ok(loaded) = loaded else {
+                return ExitCode::FAILURE;
+            };
             let overridden: Vec<_> = [
                 secondo_backends::BackendKind::Claude,
                 secondo_backends::BackendKind::Codex,

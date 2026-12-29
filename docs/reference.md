@@ -8,7 +8,7 @@ Tools, jobs, reviews, sessions, resources and `secondo doctor`. Setup is in the
 | Tool | Does |
 |---|---|
 | `secondo_backends` | Lists installed backends, versions and sign-in state, and the `secondo doctor` setup report (config files, state directory, host plugins). Free. |
-| `secondo_config` | Shows the config files, each setting with the file it comes from, and problems. With `set`, changes one setting, keeping the file's comments and refusing a change that would make it invalid. Free. |
+| `secondo_config` | Shows the config files, each setting with the file it comes from, and problems. With `set`, changes one setting, keeping the file's comments and refusing a change that would make it invalid. It does not give `allow_extra_args` or `allow_full_access` a value: the user adds those to the user file by hand. Free. |
 | `secondo_ask` | Read-only question or second opinion. |
 | `secondo_review` | Reviews the working tree, staged changes, a branch or a commit. Returns findings and coverage. |
 | `secondo_challenge` | Argues against a plan, a decision, files or a diff. Returns a verdict, findings and the assumptions tested. |
@@ -28,8 +28,9 @@ and install `secondo@secondo` from it (ADR 11). It needs no network, and
 the plugin matches the binary. The plugin version is the secondo version
 plus a hash of the plugin files, such as `0.2.1+3f9c0a1b2d4e`.
 
-- Run it again after upgrading secondo to refresh the plugin; `secondo
-  doctor` says when the installed plugin differs from the binary.
+- Run it again after upgrading secondo to refresh the plugin. A new
+  session says when the plugin it loaded differs from the binary, and so
+  does `secondo doctor`.
 - `--dry-run` prints the commands and writes nothing. `all` means every host
   found on `PATH`. `--scope user|local` picks Claude Code's settings scope.
   `--scope project` is refused: it would put a path on this machine in the
@@ -106,12 +107,16 @@ Secondo narrows the backends in layers ([ADR 12](adr/0012-choose-backends-in-lay
    through `secondo_config`). A call or `continue_from` that names another
    backend is refused, and a configured `default_backend`, per-tool
    `backend` or `[review] native = true` that needs another is skipped.
+   `secondo doctor`, `secondo_backends` (`selection.ignored`) and
+   `secondo_config` (`ignored`) name a skipped `default_backend` or per-tool
+   `backend` and the list that rules it out.
 4. **Strategy:** a backend named in the call wins, then a configured
    `default_backend` or per-tool `backend`, then the `backends` list in its
    order. With no list, the provider that is not the host comes first (Codex
-   from Claude Code, Claude Code from Codex), then the host's own. If every
-   allowed backend that is installed is signed out, the first is used and
-   the job reports the sign-in error.
+   from Claude Code, Claude Code from Codex), then the host's own. For a
+   client with an unknown provider, Secondo tries Codex before Claude Code.
+   If every allowed backend that is installed is signed out, the first is
+   used and the job reports the sign-in error.
 
 The per-call `mode` says which kind of second opinion to get: `cross` for a
 provider other than the host's (a different model), `fresh` for the host's
@@ -119,10 +124,11 @@ own provider in a new process (the same model without the session's
 context), or `any`, the default. Both are supported setups: a fresh context
 gives an independent view, and a different provider adds a second model. A
 configured `default_backend` or per-tool `backend` that does not fit the
-`mode` gives way to it. Refused: a `mode` that no allowed backend meets, or
-whose only backend is signed out while another can run; a `backend` that
-contradicts it; a `mode` with `continue_from`; and a `mode` from a client
-that does not say which host it is.
+`mode` gives way to it. Secondo refuses `mode` if no allowed backend fits,
+or if its only match is signed out and another backend can run. It also
+refuses a `backend` that contradicts `mode`, `mode` with `continue_from`,
+and `cross` or `fresh` from a client with an unknown provider. Those
+clients can omit `mode` and choose a provider with `backend`.
 
 Every job records how it was chosen in `job.resolved`: `mode` is `cross` or
 `fresh` (absent when the host is not known, and for a `continue_from` of
@@ -132,8 +138,10 @@ backends passed over, each with a reason: `not_installed`, `signed_out`,
 
 `secondo_backends` reports each layer: installed and sign-in state per
 backend, and under `selection` the top-level list, each tool's own list, any
-configured backends, the strategy, and the review default with its reason. `secondo doctor` prints the same. `native` is
-Codex's built-in reviewer and applies only to Codex.
+configured backends, the strategy, and the review default with its reason.
+`secondo doctor` prints the same. Both report selection as unavailable when
+the configuration cannot be loaded. `native` is Codex's built-in reviewer
+and applies only to Codex.
 
 ## Jobs
 
@@ -162,11 +170,25 @@ sweep first waits 5 s, so it does
 not cut short a guard already stopping the group, and a continuation cannot
 take a failed job's worktree while its backend is still running.
 
+Every server sweeps for the running jobs of servers that are gone and marks
+them `failed`. A server is gone when its process has exited, or when it has
+sent no heartbeat for 90 s. On Unix a server with no heartbeat for 90 s is
+not gone while its PID still belongs to the process that registered (the
+same start time), so a machine that slept or a server that was stopped for
+a while keeps its jobs. On Windows the heartbeat alone decides.
+
 A backend run whose output stops before its closing event, as when the
 machine slept through it, is `failed` with a `backend_failed` error, even if
 the CLI exited with 0. If it had begun to answer, the error is retryable and
 the partial text is returned; a review then also has its `coverage`, which
 lists what the backend was given, not what it finished.
+
+Codex prints an `error` event for a notice it recovers from, such as a
+reconnect attempt. When the turn completes after it, the job succeeds and
+the notice is a warning in the result. A `turn.failed` event, or an `error`
+event with no completed turn after it, is an error: `backend_failed`, unless
+it is classified as a sign-in problem (`backend_signed_out`) or a missing
+session (`session_not_found`).
 
 At most `max_jobs` jobs (default 4) run at once across every secondo
 server that shares the state directory. A paid call beyond that fails with
@@ -199,7 +221,17 @@ tree untouched), checks it out in a detached worktree under the state
 directory, and removes the worktree when the job ends. The diff goes to a file
 in the job directory; past `max_diff_bytes` (default 1 MiB) it is cut and
 `coverage.truncated` is set. Binary files, symlinks and submodules are listed
-in `coverage.files_skipped` with the reason. Both backends return the same
+in `coverage.files_skipped` with the reason. `coverage.files_reviewed` lists
+files represented in the prepared diff, including a file represented by a
+partial hunk when the diff was cut.
+
+A structured review can report its own coverage gaps in `coverage_gaps`.
+Each entry gives a repository-relative `path`, a `status` of `partial` or
+`unexamined`, and a short `reason`. An empty array means the reviewer
+reported no gaps. An absent or null report leaves reviewer coverage unknown,
+including results from the native reviewer.
+
+Both backends return the same
 findings schema: `verdict`, `summary`, and findings with `severity`
 (`critical`, `high`, `medium`, `low`), `confidence`, `verified`, `file`, lines,
 `body` and `recommendation`, each with an `id` and a `fingerprint` that secondo
@@ -298,13 +330,16 @@ default choice among the installed backends. Without Codex installed, the
 review runs on Claude Code without `native`. Codex's reviewer reports no confidence,
 verification or recommendation field (`confidence` and `verified` are null), and it takes no instructions together with a commit or
 base, so `focus`, `context`, `context_paths` and `from_job` are dropped with a
-warning.
+warning. Secondo reads context files and looks up earlier jobs only for
+prompt-based reviews.
 
 ## Context and sessions
 
 Every paid tool takes `context` (text), `context_paths` (files packed into
 the prompt, each cut at 256 KiB and 1 MiB in all) and `from_job` (a finished
 job whose result is added to the prompt, for example a review to discuss).
+The prompt and result both identify context files cut or left out because of
+these byte limits.
 `continue_from` resumes a backend session instead of starting fresh: give a
 secondo job ID, or a Claude Code session ID or Codex thread ID with
 `backend`. Asks, and challenges of text or files, keep their sessions;
@@ -323,6 +358,8 @@ For clients that read MCP resources, each job's files are available by URI:
 | `secondo://jobs/{id}/commands` | The shell commands a delegate job's backend ran, as JSON |
 
 Resources are read on demand; secondo does not offer resource subscriptions.
+Repeated `secondo_job_cancel` calls for a finished delegate return the same
+current handoff details as `secondo_job_result`.
 
 The saved job log retains the original bytes of non-UTF-8 stdout lines. The log
 resource displays replacement characters for those bytes. Secondo skips the
@@ -333,11 +370,13 @@ resource returns an error with the path to the complete saved log on the
 machine running secondo.
 
 The diff resource returns the entire saved patch when it fits in 1 MiB and
-contains valid UTF-8. For other patches, the error gives the path to
-`jobs/<id>/diff.patch` in the state directory on the machine running secondo.
-For reviews and challenges of git
-changes, `coverage.truncated` indicates whether `max_diff_bytes` limited
-the saved patch before the model read it.
+contains valid UTF-8. Oversized and non-UTF-8 patches return an error with the
+path to `jobs/<id>/diff.patch` on the machine running secondo. A delegate diff
+or uncapped review or challenge diff must match its recorded byte count when
+known. The error for a mismatch gives the expected and actual sizes.
+A delegate diff is available after the job records its collected result.
+For reviews and challenges of git changes, `coverage.truncated` indicates
+whether `max_diff_bytes` limited the saved patch before the model read it.
 
 For hosts without the plugin's slash commands, the server also offers one MCP
 prompt per verb. Each returns an instruction to call the matching tool:
@@ -348,6 +387,18 @@ prompt per verb. Each returns an instruction to call the matching tool:
 | `secondo_review` | `target` (`working_tree`, `staged`, `branch` or `commit`), `base` (needed for `branch`), `commit`, `focus` |
 | `secondo_challenge` | `subject` (required, text), `focus` |
 | `secondo_delegate` | `task` (required), `from_job`, `continue_from` |
+
+## Checking an install
+
+`secondo doctor` and `/secondo:setup` check the setup without running a
+model. `/secondo:validate` in Claude Code, or the `secondo-validate` skill in
+Codex (ask it to validate secondo), then runs small checks in a throwaway
+repository, chosen from your config: an ask on each usable provider, a review
+of a planted bug, the hook line for a finished job, the automatic review
+request when `[review] trigger` turns it on (Claude Code), and clean state.
+It says how many are paid before it starts: three with both providers. Add
+`delegate` to check `secondo_delegate` too. A check that your config rules
+out is reported as skipped. It changes no config.
 
 ## Feedback
 

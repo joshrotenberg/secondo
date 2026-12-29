@@ -23,6 +23,7 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 |---|---|
 | Leaked processes | `cancel_kills_the_process_tree`, `closing_stdin_cancels_running_jobs`, `a_timeout_kills_the_whole_process_tree`, `sigterm_stops_the_server_and_its_jobs`, `a_killed_servers_jobs_stop_and_the_next_server_fails_them` |
 | Jobs stuck as running | `orphans_of_stale_servers_are_failed`, `a_killed_servers_jobs_stop_and_the_next_server_fails_them`, `limit_counts_jobs_of_live_servers_only`, `held_call_returns_running_job_then_result_collects_it` |
+| A live server's job failed and stopped by another server's sweep | `a_stale_server_that_is_the_same_live_process_keeps_its_jobs`, `a_stale_server_whose_pid_was_reused_is_gone`, `the_sweep_leaves_the_job_of_a_live_server_with_a_stale_heartbeat`, `the_sweep_fails_the_job_of_a_stale_server_whose_pid_was_reused`, `the_sweep_fails_the_job_of_a_stale_server_that_is_a_zombie`, `a_job_started_while_the_sweep_reads_start_times_is_left_for_the_next_sweep` |
 | Job result consistency | `wait_deadline_returns_a_terminal_envelope_before_notification`, `a_closed_progress_channel_only_wakes_for_the_result`, `a_panicked_collector_releases_the_job_slot`, `a_panicked_parser_releases_the_job_slot` |
 | Hook env-file and stdin failures | `a_bad_hook_invocation_exits_0_with_no_output`, `hooks_exit_zero_and_never_create_state`, `parses_a_recorded_claude_code_event`, `jobs_record_the_host_session_codex_sends` |
 | Hangs with no output | `idle_watchdog_stops_a_silent_job`, `hard_timeout_stops_the_job`, `a_git_command_that_runs_too_long_is_stopped`, `hooks_are_fast` |
@@ -31,8 +32,10 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 | Install and auth checks | `claude_fake_signed_in`, `codex_fake_stored_login_rejected`, `missing_override_reports_not_installed`, `a_signed_out_backend_is_backend_signed_out`, `claude_plugin_scope_and_settings_precedence`, `codex_plugin_trust_approval_and_timeout` |
 | Commands hidden from the agent | `slash_commands_call_real_tools_and_stay_visible_to_the_agent`, `both_plugins_ship_the_same_skill` |
 | Review input crashes | `binary_files_are_skipped_and_large_diffs_cut`, `symlinks_and_submodules_are_skipped`, `root_commit_diffs_against_the_empty_tree`, `findings_citing_lines_past_the_file_lose_their_lines`, `empty_working_tree_is_nothing_to_review` |
-| Output and rendering | `claude_garbage_is_returned_raw`, `non_utf8_backend_stdout_keeps_later_events_and_the_log`, `findings_text_that_is_not_json_is_raw`, `fenced_json_is_accepted`, `output_is_host_json_and_capped`, `an_oversized_diff_is_an_error_not_a_partial_patch`, `a_non_utf8_diff_reports_where_to_find_the_original_patch`, `a_review_diff_cut_inside_utf8_can_still_be_read`, `approved_reviews_render_nonblocking_findings`, `lists_tools_with_output_schemas` |
+| Output and rendering | `claude_garbage_is_returned_raw`, `codex_error_events_before_a_completed_turn_are_a_warning`, `non_utf8_backend_stdout_keeps_later_events_and_the_log`, `findings_text_that_is_not_json_is_raw`, `fenced_json_is_accepted`, `output_is_host_json_and_capped`, `an_oversized_diff_is_an_error_not_a_partial_patch`, `a_non_utf8_diff_reports_where_to_find_the_original_patch`, `a_review_diff_cut_inside_utf8_can_still_be_read`, `approved_reviews_render_nonblocking_findings`, `lists_tools_with_output_schemas` |
+| Review input and reviewer-reported coverage | `review_reports_model_coverage_gaps_separately_from_prepared_input`, `reviewer_coverage_distinguishes_unknown_from_no_reported_gaps` |
 | Bounded job logs | `job_log_keeps_complete_lines_and_reports_when_none_fit` |
+| Malformed structured findings | `malformed_findings_are_raw_without_a_structured_verdict`, `a_stored_result_with_malformed_findings_reads_back_as_unparsed` |
 | CI broken by CLI releases | `unreadable_version_is_a_problem_not_a_failure`, `versions_below_the_minimum_are_too_old`, `parses_claude_version`, `parses_codex_version`, `unreadable_output_is_unknown_with_the_cli_message` |
 | Recursion | `ask_refuses_inside_a_job`, `ask_refuses_when_an_ancestor_is_a_running_job`, `config_set_refuses_inside_a_job`, `setup_and_argument_failures_have_their_own_codes` |
 | Delegate patch portability | `take_apply_from_a_subdirectory_applies_every_file` (POSIX shell), `delegate_take_applies_binary_files` (saved and generated patches), `pruned_take_applies_the_relocated_patch_from_a_subdirectory` (state move and shell quoting) |
@@ -40,10 +43,34 @@ CI runs every layer but the live one on Linux, macOS and Windows.
 | Stop-review line counts and early threshold check | `stop_gate_counts_root_untracked_files_from_subdirectories`, `stop_gate_counts_the_unterminated_final_line_of_an_untracked_file`, `stop_gate_uses_git_binary_settings_for_untracked_files`, `stop_gate_skips_fingerprinting_below_the_line_threshold` |
 | Working-tree fingerprint compatibility and partial reads | `working_tree_fingerprint_matches_the_previous_file_hash`, `working_tree_fingerprint_discards_a_partial_file_hash` |
 | Stop review deduplication for skipped binary edits | `stop_stats_keep_binary_modes_and_count_renamed_text`, `stop_gate_ignores_binary_content_edits_only_with_a_positive_threshold` |
-| Delegate take uses the collected commit | `delegate_take_keeps_the_collected_commit_when_the_branch_moves` (including stored results and cleanup), `a_branch_made_before_the_server_died_gets_its_patch_and_result` (recovered commit), `delegate_result_offers_the_saved_patch_after_the_collected_commit_expires` (saved patch when Git removed the commit) |
+| Delegate take uses the collected commit | `delegate_take_keeps_the_collected_commit_when_the_branch_moves` (including stored results and cleanup), `a_branch_made_before_the_server_died_gets_its_patch_and_result` (recovery, moved branch and saved-patch fallback after expiry), `delegate_result_offers_the_saved_patch_after_the_collected_commit_expires` (expired commit, including a relocated Git directory) |
+| Expired starting snapshot of a recovered delegate | `a_recovered_delegate_offers_its_patch_after_the_starting_snapshot_expires` |
+| Recovering an expired continuation | `continuing_a_job_whose_commit_is_gone_says_so` (with and without a saved patch), `continuation_reports_an_expired_commit_after_the_branch_moves` |
+| Retrying delegate work without a session | `a_retry_without_a_session_starts_from_the_collected_commit` |
+| Delegate patch write failure | `delegate_keeps_its_git_handoff_when_the_patch_cannot_be_saved` |
+| Cleanup with a missing or incomplete delegate patch | `cleanup_keeps_an_expired_delegate_branch_until_its_patch_is_restored` |
+| Delegate diff during collection | `a_delegate_diff_is_unavailable_until_collection_is_recorded` |
+| Incomplete saved diffs | `a_truncated_saved_delegate_diff_is_neither_served_nor_offered_for_take`, `untruncated_review_and_challenge_diffs_must_match_the_recorded_size` |
+| Cancellation with a stale delegate handoff | `repeating_a_delegate_cancel_refreshes_its_saved_patch_handoff` |
+| Follow-up context with a stale delegate handoff | `from_job_refreshes_a_pruned_delegate_handoff` |
+| Prepared input coverage on backend failure | `a_backend_error_keeps_prepared_coverage_without_adding_findings` |
+| UTF-8 boundaries and byte budgets for context files | `a_context_file_cut_preserves_utf8_boundaries`, `context_file_limits_include_lossy_decoding` |
+| Context file byte-limit notices in the prompt and result | `context_file_budget_omissions_reach_the_prompt` |
+| Native reviews with unused context arguments | `native_review_skips_resolving_unused_context` |
+| Missing and unreadable config files | `report_distinguishes_missing_and_unreadable_config_files` |
+| Reporting layered per-tool backend lists | `user_per_tool_backend_lists_are_reported_as_part_of_layering` |
+| Removing an absent config setting | `removing_an_absent_setting_preserves_config_bytes` |
+| Removing a misplaced user-only setting | `removing_a_misplaced_user_only_setting_repairs_repository_config` |
+| The calling agent turning on `allow_extra_args` or `allow_full_access` | `config_set_refuses_the_keys_only_the_user_turns_on`, `the_keys_only_the_user_turns_on_are_not_assigned`, `extra_args_need_the_user_opt_in` |
+| Updating user job limits with an invalid default workspace config | `config_edit_refreshes_user_limits_with_an_invalid_default_workspace` |
+| Backend selection with invalid workspace config | `backends_reports_selection_unavailable_with_invalid_config` |
+| Default backend explanation for generic clients | `backends_explains_generic_client_defaults_and_fallback` |
+| Mode error recovery for generic clients | `generic_client_mode_error_explains_a_working_retry` |
 | Working-tree snapshots of unstaged case-only renames | `working_tree_snapshots_keep_unstaged_case_only_renames` |
 | Stop review of unstaged case-only renames | `stop_gate_sees_unstaged_case_only_renames` (case-insensitive volumes) |
 | Delegate case-only renames | `delegate_collects_case_only_file_and_directory_renames`, `delegate_collects_a_case_rename_with_a_precomposed_index` (case-insensitive volumes), `delegate_warns_about_case_only_paths_in_saved_and_cumulative_patches` (patch guidance) |
 | Delegate text after worktree or branch cleanup, including working-directory links | `delegate_text_handoff_survives_worktree_removal`, `delegate_text_resolves_working_directory_links` |
 | Delegate continuation result | `delegate_continues_an_earlier_delegate_on_its_branch`, `verification_only_continuations_point_to_the_latest_take_job`, `a_net_empty_delegate_chain_has_no_take_command` |
+| Continuing a delegate after its recorded commit expires | `continuing_a_job_whose_commit_is_gone_says_so`, `continuation_reports_an_expired_commit_after_the_branch_moves` |
+| Retrying a stale delegate continuation | `retrying_a_stale_delegate_points_to_the_latest_job_in_the_chain` |
 | Delegate escaping its worktree | `delegate_commits_to_a_branch_and_leaves_the_caller_alone`, `protected_git_paths_cover_the_whole_common_dir`, `collect_removes_a_planted_submodule_repository`, `delegate_runs_none_of_the_repositorys_hooks`, `delegate_refuses_a_claude_code_too_old_to_require_its_sandbox` |

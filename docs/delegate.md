@@ -1,7 +1,11 @@
 # Delegate
 
-`secondo_delegate` is experimental in 0.1. It takes a `task` and runs the
-other agent in a temporary git worktree under the state directory. The
+`secondo_delegate` is experimental and frozen: it keeps working, and it gets
+fixes for lost work or a broken invariant, but no new features (ADR 13).
+Write-enabled work is planned to move to a separate tool.
+
+It takes a `task` and runs the other agent in a temporary git worktree under
+the state directory. The
 worktree starts at `HEAD` plus your uncommitted changes and untracked files
 (`include_uncommitted`, on by default), or at `base`. Your working tree, index
 and branch are not touched.
@@ -85,6 +89,14 @@ not skip files outside it. Both commands use the collected commit even if
 the branch tip advances. If Git confirms that the collected commit is gone,
 the retrieved result offers the saved patch when available. For a continuation,
 apply that patch to a tree that already contains the earlier job's changes.
+`take_uses_saved_patch` identifies these saved-patch commands.
+Secondo checks a saved patch against its recorded byte count before serving
+it or offering it as a take command. The result reports an unavailable or
+incomplete saved patch when the handoff file is missing or has a size mismatch.
+When a result was recovered from a branch after the server exited, Secondo
+can also fall back to its saved patch if either commit in its Git diff command expires.
+If saving the patch fails during collection, the result warns and still
+provides the branch, commit, and Git take commands.
 Older recovered results without a recorded commit
 warn if their commands still follow the branch. The saved patch and the apply
 command use Git's standard `a/` and `b/` prefixes and three lines of context,
@@ -114,7 +126,9 @@ To build on a delegate job, pass its ID as `continue_from`. secondo
 resumes that job's backend session in a fresh worktree at the same path
 (Claude Code finds a session by its directory), starting from the earlier
 result. The new work goes on a new branch on top of the earlier one; the
-result names `continued_from`, and its `take` brings in the whole chain.
+result names `continued_from`. The diff resource starts at that earlier
+job. When the collected commit is available, `take` applies the whole
+chain. The MCP text labels both scopes.
 A continuation that adds no edits can point back to a previous job in
 `take_note`. Call `secondo_job_result` for that job to get its current take
 instructions, including after branch cleanup.
@@ -124,6 +138,10 @@ chain has no net changes to apply.
 The backend and workspace come from the earlier job, and `base` and
 `include_uncommitted` do not apply. Delegate jobs keep their backend session for
 this, so they show up in the CLI's own session list.
+If a job saved edits before its backend reported a session, the suggested
+fresh delegate call starts from its recorded commit when it is still available.
+When the recorded result commit expires and its saved patch is available, the
+continuation error points to the earlier result for recovery.
 
 A chain is linear: each job can be continued once. A second continuation
 while the first is still running is refused; once the first finishes,
@@ -155,5 +173,6 @@ and `secondo_job_result` then shows the branch with a warning that it was
 collected late. It also deletes the `secondo/<job-id>` branches of
 delegate jobs that finished more than `[delegate] branch_ttl_days` ago
 (default 7, user config only, 0 keeps them). A branch that moved past the
-commit secondo made, or that is checked out, rebased or bisected, is kept. A
-user config that fails to load deletes no branches.
+commit secondo made, is checked out, rebased or bisected, or lacks a readable
+saved patch is kept. Cleanup retries pruning when a missing or incomplete
+patch is restored. A user config that fails to load deletes no branches.

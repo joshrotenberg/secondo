@@ -272,7 +272,7 @@ pub struct Cleanup {
     pub worktrees_kept: usize,
     /// `secondo/*` branches deleted.
     pub branches_deleted: usize,
-    /// Branches past their TTL kept because they moved or are checked out.
+    /// Branches past their TTL kept for safety or because they were unavailable.
     pub branches_kept: usize,
 }
 
@@ -306,9 +306,11 @@ impl Supervisor {
         let now = now_ms();
         let host_pid = crate::parent_pid();
         let host_started = host_pid.and_then(crate::start_time);
+        let pid = std::process::id();
         db.register_server(
             &server_id,
-            std::process::id(),
+            pid,
+            crate::start_time(pid).as_deref(),
             host_pid,
             host_started.as_deref(),
             now,
@@ -381,17 +383,27 @@ impl Supervisor {
     /// exists. The ID is checked first, so no path escapes the jobs
     /// directory.
     pub fn job_file(&self, id: &str, name: &str) -> Result<Option<PathBuf>, ErrorInfo> {
+        self.job_file_and_record(id, name)
+            .map(|file| file.map(|(path, _)| path))
+    }
+
+    /// A saved file and its job record, for readers that need metadata.
+    pub fn job_file_and_record(
+        &self,
+        id: &str,
+        name: &str,
+    ) -> Result<Option<(PathBuf, JobRecord)>, ErrorInfo> {
         check_job_id(id)?;
-        self.record(id)?;
+        let record = self.record(id)?;
         let path = self.jobs_dir.join(id).join(name);
-        Ok(path.is_file().then_some(path))
+        Ok(path.is_file().then_some((path, record)))
     }
 
     /// Remove what finished delegate and review jobs left behind: worktree
     /// directories of jobs that are no longer running, and, with
     /// `branch_ttl`, the `secondo/<job>` branches of delegate jobs that
-    /// finished longer ago than that and still point at the commit secondo
-    /// made. Blocking; run it off the request path.
+    /// finished longer ago than that, still point at the commit secondo made,
+    /// and have a saved patch. Blocking; run it off the request path.
     pub fn cleanup(&self, branch_ttl: Option<Duration>) -> Cleanup {
         self.cleanup_with(branch_ttl, FINISHED_WORKTREE_GRACE)
     }
@@ -530,14 +542,17 @@ impl Supervisor {
             let branch = result.and_then(|r| r["branch"].as_str());
             let commit = result.and_then(|r| r["commit"].as_str());
             let workspace = Path::new(&record.info.workspace);
+            let diff = self.jobs_dir.join(&record.info.id).join("diff.patch");
             let outcome = match (branch, commit) {
                 (Some(branch), Some(commit)) => {
                     let repo = repository(&record);
-                    match crate::git::prune_branch(&repo, branch, commit) {
+                    let expected_size = result.and_then(|r| r["diff_bytes"].as_u64());
+                    let patch_available = || saved_patch_available(&diff, expected_size);
+                    match crate::git::prune_branch_if(&repo, branch, commit, patch_available) {
                         // Git may refuse the git directory itself (a bare
                         // repository with safe.bareRepository=explicit).
                         crate::git::BranchPrune::Unavailable if repo != workspace => {
-                            crate::git::prune_branch(workspace, branch, commit)
+                            crate::git::prune_branch_if(workspace, branch, commit, patch_available)
                         }
                         outcome => outcome,
                     }
@@ -557,7 +572,6 @@ impl Supervisor {
             // where git was asked; a job without `commit` was not checked.
             let updated = (branch.is_some() && commit.is_some())
                 .then(|| {
-                    let diff = job_dir(&self.state_dir, &record.info.id).join("diff.patch");
                     let deleted = outcome == crate::git::BranchPrune::Deleted;
                     pruned_envelope(&record, &diff, deleted)
                 })
@@ -1186,38 +1200,75 @@ impl Supervisor {
             return envelope;
         }
         let diff = self.jobs_dir.join(&job.id).join("diff.patch");
+        let expected_size = result["diff_bytes"].as_u64();
         match result.get("branch") {
             // Cleanup recorded a patch command and cleared the branch.
             Some(Value::Null) => {
-                use_saved_patch(result, &diff);
+                if saved_patch_available(&diff, expected_size) {
+                    use_saved_patch(result, &diff);
+                } else {
+                    clear_unavailable_patch(result);
+                    for warning in &mut envelope.warnings {
+                        if warning.starts_with("branch ") && warning.ends_with(TAKE_DIFF_SUGGESTION)
+                        {
+                            warning.truncate(warning.len() - TAKE_DIFF_SUGGESTION.len());
+                        }
+                    }
+                    envelope.warnings.push(
+                        "The delegate branch is gone and the saved patch is unavailable or incomplete."
+                            .to_string(),
+                    );
+                }
                 return envelope;
             }
             Some(Value::String(_)) => {}
             _ => return envelope,
         }
-        let Some(commit) = result["commit"].as_str().map(str::to_owned) else {
+        let (head, recovered_base) = if let Some(commit) = result["commit"].as_str() {
+            (commit.to_owned(), None)
+        } else if let Some((base, head)) = recovered_take_revisions(result) {
+            (head.to_owned(), Some(base.to_owned()))
+        } else {
             return envelope;
         };
+        let recovered = recovered_base.is_some();
         let workspace = PathBuf::from(&job.workspace);
         let git_dir = result["repository"].as_str().map(PathBuf::from);
         let saved_patch = diff.clone();
-        let Ok(Some(has_patch)) = tokio::task::spawn_blocking(move || {
-            crate::git::commit_is_missing(&workspace, git_dir.as_deref(), &commit)
-                .then(|| saved_patch.is_file())
+        let Ok(Some((missing_head, has_patch))) = tokio::task::spawn_blocking(move || {
+            let missing_head = crate::git::commit_is_missing(&workspace, git_dir.as_deref(), &head);
+            let missing_revision = missing_head
+                || recovered_base.as_deref().is_some_and(|base| {
+                    crate::git::commit_is_missing(&workspace, git_dir.as_deref(), base)
+                });
+            missing_revision.then(|| {
+                (
+                    missing_head,
+                    saved_patch_available(&saved_patch, expected_size),
+                )
+            })
         })
         .await
         else {
             return envelope;
         };
+        // A recovered branch's current tip cannot stand in for the expired head.
+        if recovered && missing_head {
+            result["branch"] = Value::Null;
+        }
+        let missing = if missing_head {
+            "The collected commit is missing from the repository"
+        } else {
+            "The starting commit for the recovered take is missing from the repository"
+        };
         let warning = if has_patch {
             use_saved_patch(result, &diff);
-            "The collected commit is missing from the repository. Take uses the saved patch."
+            format!("{missing}. Take uses the saved patch.")
         } else {
-            result["take"] = Value::Null;
-            result["take_note"] = Value::Null;
-            "The collected commit is missing from the repository and the saved patch is unavailable."
+            clear_unavailable_patch(result);
+            format!("{missing} and the saved patch is unavailable or incomplete.")
         };
-        envelope.warnings.push(warning.to_string());
+        envelope.warnings.push(warning);
         envelope
     }
 
@@ -1562,7 +1613,22 @@ fn final_envelope(record: JobRecord) -> Envelope {
 /// Fail the jobs of servers that went away, and kill the process groups
 /// they left, but only where the PID still belongs to the same process.
 fn sweep_orphans(db: &Db, now: i64) {
-    let Ok(orphans) = db.fail_orphans(now, orphan_envelope, crate::alive) else {
+    sweep_orphans_with(db, now, crate::stop_group);
+}
+
+/// [`sweep_orphans`], stopping a group with `stop`.
+fn sweep_orphans_with(db: &Db, now: i64, stop: impl Fn(u32)) {
+    // A server with a stale heartbeat is kept when its PID still runs with
+    // the start time it registered (#586). An exited server that was not
+    // reaped keeps its PID and start time, so `running` is asked, not
+    // `alive`. Windows keeps the heartbeat rule alone: `alive` cannot tell
+    // there.
+    let server_started = |pid| {
+        (cfg!(unix) && crate::running(pid))
+            .then(|| crate::start_time(pid))
+            .flatten()
+    };
+    let Ok(orphans) = db.fail_orphans(now, orphan_envelope, crate::alive, server_started) else {
         return;
     };
     for o in orphans {
@@ -1570,7 +1636,7 @@ fn sweep_orphans(db: &Db, now: i64) {
             && crate::alive(pid)
             && crate::start_time(pid).as_deref() == Some(started)
         {
-            crate::stop_group(pid);
+            stop(pid);
         }
     }
 }
@@ -1759,6 +1825,30 @@ pub const CASE_ONLY_PATCH_WARNING: &str = "The changes include paths that differ
     For a case-only rename, use the cherry-pick option if it is listed, or apply the patch \
     in a case-sensitive checkout.";
 
+// A branch recovered after an interruption has no recorded `commit` for
+// pruning, but its Git diff command can still pin both revisions.
+fn recovered_take_revisions(result: &Value) -> Option<(&str, &str)> {
+    let [command] = result["take"].as_array()?.as_slice() else {
+        return None;
+    };
+    let (diff, _) = command.as_str()?.split_once(" | ")?;
+    let mut args = diff.strip_prefix("git diff ")?.split_whitespace().rev();
+    let head = args.next()?;
+    let base = result["chain_base"]
+        .as_str()
+        .or_else(|| result["base"].as_str())?;
+    (args.next()? == base).then_some((base, head))
+}
+
+fn saved_patch_available(path: &Path, expected_size: Option<u64>) -> bool {
+    path.metadata().is_ok_and(|metadata| {
+        metadata.is_file()
+            && metadata.len() > 0
+            && expected_size.is_none_or(|size| size == metadata.len())
+            && std::fs::File::open(path).is_ok()
+    })
+}
+
 fn use_saved_patch(result: &mut Value, diff: &Path) {
     let (take, shell_note) = saved_patch_take(diff);
     // The saved diff starts from this job's own base. A continuation
@@ -1783,7 +1873,19 @@ fn use_saved_patch(result: &mut Value, diff: &Path) {
     }
     result["take_note"] = serde_json::json!((!take_note.is_empty()).then_some(take_note));
     result["take"] = serde_json::json!(take);
+    result["take_uses_saved_patch"] = Value::Bool(true);
 }
+
+fn clear_unavailable_patch(result: &mut Value) {
+    result["take"] = Value::Null;
+    result["take_note"] = Value::Null;
+    result["diff"] = Value::Null;
+    if let Some(fields) = result.as_object_mut() {
+        fields.remove("take_uses_saved_patch");
+    }
+}
+
+const TAKE_DIFF_SUGGESTION: &str = "; take the diff instead";
 
 /// A delegate result whose branch cleanup deleted, or that was gone
 /// already: `branch` is null and `take` applies the whole patch from the
@@ -1804,7 +1906,7 @@ fn pruned_envelope(record: &JobRecord, diff: &Path, deleted: bool) -> Option<Env
         "no longer exists"
     };
     let suggestion = if offer_patch {
-        "; take the diff instead"
+        TAKE_DIFF_SUGGESTION
     } else {
         ""
     };
@@ -1812,6 +1914,131 @@ fn pruned_envelope(record: &JobRecord, diff: &Path, deleted: bool) -> Option<Env
         .warnings
         .push(format!("branch {branch} {reason}{suggestion}"));
     Some(envelope)
+}
+
+#[cfg(all(test, unix))]
+mod sweep_tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    /// A database with one running job. Its backend is a live `sleep` in
+    /// its own process group. Its server is recorded with this test
+    /// process's PID, `server_started` as that process's start time, and a
+    /// heartbeat older than `SERVER_STALE_MS`.
+    fn job_of_a_stale_server(
+        dir: &Path,
+        server_started: &str,
+        now: i64,
+    ) -> (Db, std::process::Child) {
+        let db = Db::open(&dir.join("state.db")).unwrap();
+        let then = now - db::SERVER_STALE_MS - 1;
+        db.register_server(
+            "s-stale",
+            std::process::id(),
+            Some(server_started),
+            None,
+            None,
+            then,
+        )
+        .unwrap();
+        let info = JobInfo {
+            id: "j-1".to_string(),
+            kind: "ask".to_string(),
+            state: JobState::Running,
+            backend: "claude".to_string(),
+            workspace: dir.display().to_string(),
+            resolved: Resolved::default(),
+            session: None,
+            host_session: None,
+            created_at: rfc3339_now(),
+            duration_ms: None,
+        };
+        assert!(
+            db.insert_job_within_limit(&info, "s-stale", 9, then)
+                .unwrap()
+        );
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let started = crate::start_time(child.id());
+        assert!(started.is_some(), "the backend's start time");
+        db.set_pid("j-1", child.id(), started.as_deref()).unwrap();
+        (db, child)
+    }
+
+    /// Run the sweep and return the PIDs it asked to stop.
+    fn sweep(db: &Db, now: i64, child: &mut std::process::Child) -> Vec<u32> {
+        let stopped = Mutex::new(Vec::new());
+        sweep_orphans_with(db, now, |pid| stopped.lock().unwrap().push(pid));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        stopped.into_inner().unwrap()
+    }
+
+    /// #586: a server whose heartbeat is stale but whose process is alive
+    /// with the recorded start time (a machine that slept, a starved
+    /// server) keeps its job, and the job's backend is not stopped.
+    #[test]
+    fn the_sweep_leaves_the_job_of_a_live_server_with_a_stale_heartbeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_ms();
+        let me = crate::start_time(std::process::id()).expect("this process's start time");
+        let (db, mut child) = job_of_a_stale_server(dir.path(), &me, now);
+        let stopped = sweep(&db, now, &mut child);
+        assert_eq!(stopped, Vec::<u32>::new(), "the backend was stopped");
+        assert_eq!(
+            db.get("j-1").unwrap().unwrap().info.state,
+            JobState::Running
+        );
+    }
+
+    /// #586: a server that exited but was not reaped still has its PID and
+    /// start time. It is gone once its heartbeat is stale.
+    #[test]
+    fn the_sweep_fails_the_job_of_a_stale_server_that_is_a_zombie() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_ms();
+        let mut server = std::process::Command::new("true").spawn().unwrap();
+        for _ in 0..100 {
+            if !crate::running(server.id()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(crate::alive(server.id()), "not reaped yet");
+        let started = crate::start_time(server.id()).expect("a zombie's start time");
+        let (db, mut child) = job_of_a_stale_server(dir.path(), &started, now);
+        db.register_server(
+            "s-stale",
+            server.id(),
+            Some(&started),
+            None,
+            None,
+            now - db::SERVER_STALE_MS - 1,
+        )
+        .unwrap();
+        let pid = child.id();
+        let stopped = sweep(&db, now, &mut child);
+        server.wait().unwrap();
+        assert_eq!(stopped, [pid]);
+        assert_eq!(db.get("j-1").unwrap().unwrap().info.state, JobState::Failed);
+    }
+
+    /// #586: the server's PID is alive, but with another start time, so it
+    /// belongs to a later process. The server is gone: its job is failed
+    /// and its backend stopped.
+    #[test]
+    fn the_sweep_fails_the_job_of_a_stale_server_whose_pid_was_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_ms();
+        let (db, mut child) = job_of_a_stale_server(dir.path(), "an earlier process", now);
+        let pid = child.id();
+        let stopped = sweep(&db, now, &mut child);
+        assert_eq!(stopped, [pid]);
+        assert_eq!(db.get("j-1").unwrap().unwrap().info.state, JobState::Failed);
+    }
 }
 
 #[cfg(test)]

@@ -34,6 +34,11 @@ const LIST_KEYS: [&str; 6] = [
     "delegate.worktree_copy",
 ];
 
+/// The settings this tool reads and removes but never assigns: each lifts
+/// a limit on what the calling agent's own calls can do, so only the user
+/// turns one on, by editing the user file (#585).
+const BY_HAND: [&str; 2] = ["allow_extra_args", "allow_full_access"];
+
 /// A change to one setting.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(extend("additionalProperties" = false))]
@@ -45,11 +50,13 @@ pub struct SetRequest {
     /// for `backends`, `ask.backends`, `review.backends`,
     /// `challenge.backends`, `delegate.backends` and
     /// `delegate.worktree_copy`. `null`, or leaving it out, removes the key.
+    /// `allow_extra_args` and `allow_full_access` can be removed but not
+    /// given a value: the user adds those to the user file by hand.
     #[serde(default)]
     pub value: Value,
     /// The file to change. Default `user`. `max_jobs`, `idle_timeout_seconds`,
     /// `allow_extra_args`, `allow_full_access` and `hooks.stop_review*` can
-    /// only go in the user file.
+    /// only be assigned in the user file.
     #[serde(default)]
     pub file: Scope,
     /// Arguments this field does not have.
@@ -99,16 +106,14 @@ pub struct Setting {
     /// list also allows, as the value shows (#420).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub narrowed: bool,
-    /// For a per-tool key in the user file: the repository file's
-    /// top-level key that applies instead, because each file is resolved
-    /// before the next.
+    /// The repository key that overrides this user per-tool scalar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadowed_by: Option<String>,
 }
 
-/// The top-level key that a per-tool key falls back to, such as
-/// `default_backend` for `ask.backend` or `codex.model` for
-/// `review.codex.model`.
+/// The repository scalar that can override a user per-tool key, such as
+/// `default_backend` for `ask.backend` or `codex.model` for `review.codex.model`.
+/// Backend lists participate in layering.
 fn top_level_of(key: &str) -> Option<String> {
     let (verb, rest) = key.split_once('.')?;
     if !["ask", "review", "challenge", "delegate"].contains(&verb) {
@@ -116,7 +121,6 @@ fn top_level_of(key: &str) -> Option<String> {
     }
     match rest {
         "backend" => Some("default_backend".into()),
-        "backends" => Some("backends".into()),
         "wait_seconds" | "timeout_seconds" => Some(rest.into()),
         _ => {
             let (backend, field) = rest.split_once('.')?;
@@ -157,10 +161,39 @@ pub struct ConfigOutput {
     pub changed: Option<Change>,
     /// Keys only the user file may set.
     pub user_only_keys: Vec<String>,
+    /// Backend settings that a `backends` list makes secondo ignore, one
+    /// sentence each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored: Vec<String>,
 }
 
 fn invalid(message: impl Into<String>) -> ErrorInfo {
     ErrorInfo::new(ErrorCode::InvalidArgument, message)
+}
+
+/// The refusal for assigning a `BY_HAND` key. `true` is answered with where
+/// the user puts the line; any other value with how to remove the key.
+fn by_hand(key: &str, value: &Value, user: Option<&Path>) -> ErrorInfo {
+    let turns_on = match value {
+        Value::Bool(on) => *on,
+        Value::String(text) => text.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    };
+    if !turns_on {
+        return invalid(format!(
+            "secondo_config does not give {key} a value. It is off unless a file sets it: to \
+             turn it off, remove the key with `value: null`"
+        ));
+    }
+    let file = match user {
+        Some(path) => format!("the user config file {}", path.display()),
+        None => "the user config file".to_string(),
+    };
+    invalid(format!(
+        "secondo_config does not set {key}: only the user turns it on. Do not edit the file \
+         yourself; ask the user to put the line `{key} = true` at the top level of {file}, \
+         above the first `[table]` header, or to change the `{key}` line that is already there"
+    ))
 }
 
 /// Run the tool without a lock.
@@ -187,6 +220,9 @@ pub fn run_locked(
             Scope::Repository => Some(repo.clone()),
         };
         match path {
+            _ if !req.value.is_null() && BY_HAND.contains(&req.key.as_str()) => {
+                error = Some(by_hand(&req.key, &req.value, user));
+            }
             Some(path) => match apply(&path, req, lock_dir) {
                 Ok(change) => changed = Some(change),
                 Err(e) => error = Some(e),
@@ -202,10 +238,9 @@ pub fn run_locked(
         (Scope::Repository, Some(repo)),
     ] {
         let Some(path) = path else { continue };
-        let text = std::fs::read_to_string(&path).ok();
-        if let Some(table) = text
-            .as_deref()
-            .and_then(|t| toml::from_str::<toml::Table>(t).ok())
+        let text = std::fs::read_to_string(&path);
+        if let Ok(text) = &text
+            && let Ok(table) = toml::from_str::<toml::Table>(text)
         {
             let mut leaves = Vec::new();
             flatten("", &table, &mut leaves);
@@ -229,13 +264,15 @@ pub fn run_locked(
                 }
             }
         }
+        let (exists, problems) = match text {
+            Ok(text) => (true, problems_in(&text, scope == Scope::Repository)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, Vec::new()),
+            Err(e) => (true, vec![format!("could not read: {e}")]),
+        };
         files.push(FileState {
             scope,
-            exists: text.is_some(),
-            problems: text
-                .as_deref()
-                .map(|t| problems_in(t, scope == Scope::Repository))
-                .unwrap_or_default(),
+            exists,
+            problems,
             path: path.display().to_string(),
         });
     }
@@ -291,6 +328,11 @@ pub fn run_locked(
         settings,
         changed,
         user_only_keys: USER_ONLY.iter().map(|k| (*k).to_string()).collect(),
+        // From the files as they are now; a file that does not load has
+        // its problems listed above instead.
+        ignored: crate::config::load(user, Some(workspace))
+            .map(|c| c.ignored_backends())
+            .unwrap_or_default(),
     }
 }
 
@@ -352,7 +394,7 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
         )));
     }
     let repository = req.file == Scope::Repository;
-    if repository && USER_ONLY.contains(&req.key.as_str()) {
+    if repository && !req.value.is_null() && USER_ONLY.contains(&req.key.as_str()) {
         return Err(invalid(format!(
             "{} can only be set in the user config file",
             req.key
@@ -391,6 +433,12 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
         )));
     }
     let value = to_value(&req.value)?;
+    let unchanged = || Change {
+        key: req.key.clone(),
+        path: path.display().to_string(),
+        before: Value::Null,
+        after: Value::Null,
+    };
 
     // Walk to the table that holds the key: standard, dotted or inline.
     // Setting creates missing tables (inline inside an inline table);
@@ -401,12 +449,7 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
     for name in tables {
         if !table.contains_key(name) {
             if value.is_none() {
-                return Ok(Change {
-                    key: req.key.clone(),
-                    path: path.display().to_string(),
-                    before: Value::Null,
-                    after: Value::Null,
-                });
+                return Ok(unchanged());
             }
             let child = if inline {
                 toml_edit::Item::Value(toml_edit::Value::InlineTable(toml_edit::InlineTable::new()))
@@ -451,7 +494,8 @@ fn apply(path: &Path, req: &SetRequest, lock_dir: Option<&Path>) -> Result<Chang
                 path.display()
             )));
         }
-        (None, _) => {
+        (None, None) => return Ok(unchanged()),
+        (None, Some(_)) => {
             table.remove(last);
             // Drop tables the removal left empty.
             prune_empty(doc.as_table_mut(), tables);
@@ -645,6 +689,34 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), ErrorInfo> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn report_distinguishes_missing_and_unreadable_config_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        let repo = repo_path(dir.path());
+
+        let absent = run(Some(&user), dir.path(), None);
+        assert!(absent.ok);
+        assert_eq!(absent.files.len(), 2);
+        for file in absent.files {
+            assert!(!file.exists, "{file:?}");
+            assert!(file.problems.is_empty(), "{file:?}");
+        }
+
+        for path in [&user, &repo] {
+            std::fs::write(path, b"# invalid UTF-8: \xff\n").unwrap();
+        }
+        let unreadable = run(Some(&user), dir.path(), None);
+        assert!(unreadable.ok);
+        assert!(unreadable.settings.is_empty());
+        assert_eq!(unreadable.files.len(), 2);
+        for file in unreadable.files {
+            assert!(file.exists, "{file:?}");
+            assert_eq!(file.problems.len(), 1, "{file:?}");
+            assert!(file.problems[0].starts_with("could not read:"), "{file:?}");
+        }
+    }
+
     /// The schema an agent reads names every setting that takes a list.
     #[test]
     fn the_value_description_names_every_list_setting() {
@@ -803,6 +875,40 @@ mod tests {
         assert_eq!(shadow("review.codex.model").as_deref(), Some("codex.model"));
         assert_eq!(shadow("ask.wait_seconds"), None);
         assert_eq!(shadow("review.codex.effort"), None);
+    }
+
+    #[test]
+    fn user_per_tool_backend_lists_are_reported_as_part_of_layering() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        let repo = repo_path(dir.path());
+        std::fs::write(
+            &user,
+            "backends = [\"claude\", \"codex\"]\n[ask]\nbackends = [\"claude\"]\n",
+        )
+        .unwrap();
+
+        for repository_config in [
+            "backends = [\"codex\"]\n",
+            "backends = [\"codex\", \"claude\"]\n",
+        ] {
+            std::fs::write(&repo, repository_config).unwrap();
+            let report = run(Some(&user), dir.path(), None);
+            assert!(report.ok);
+            let setting = report
+                .settings
+                .iter()
+                .find(|setting| setting.key == "ask.backends")
+                .unwrap();
+            assert_eq!(setting.source, Scope::User);
+            assert_eq!(setting.value, serde_json::json!(["claude"]));
+            assert!(setting.shadowed_by.is_none(), "{setting:?}");
+            let config = crate::config::load(Some(&user), Some(dir.path())).unwrap();
+            assert_eq!(
+                config.backends_for(crate::config::Verb::Ask),
+                Some(vec![secondo_backends::BackendKind::Claude])
+            );
+        }
     }
 
     #[test]
@@ -1011,6 +1117,69 @@ mod tests {
             std::fs::read_to_string(&user).unwrap(),
             "wait_seconds = 60\n"
         );
+    }
+
+    #[test]
+    fn removing_a_misplaced_user_only_setting_repairs_repository_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        let repo = repo_path(dir.path());
+        std::fs::write(&user, "max_jobs = 4\n").unwrap();
+        let original = "# Local defaults\nmax_jobs = 2\nwait_seconds = 30\n";
+        std::fs::write(&repo, original).unwrap();
+
+        let assignment = run(
+            Some(&user),
+            dir.path(),
+            Some(&set("max_jobs", 3.into(), Scope::Repository)),
+        );
+        assert!(!assignment.ok);
+        assert_eq!(std::fs::read_to_string(&repo).unwrap(), original);
+
+        let repair = run(
+            Some(&user),
+            dir.path(),
+            Some(&set("max_jobs", Value::Null, Scope::Repository)),
+        );
+        assert!(repair.ok, "{:?}", repair.error);
+        let change = repair.changed.unwrap();
+        assert_eq!(change.before, 2);
+        assert!(change.after.is_null());
+        assert!(repair.files.iter().all(|file| file.problems.is_empty()));
+        assert_eq!(
+            std::fs::read_to_string(&repo).unwrap(),
+            "# Local defaults\nwait_seconds = 30\n"
+        );
+        let config = crate::config::load(Some(&user), Some(dir.path())).unwrap();
+        assert_eq!(config.max_jobs(), Some(4));
+        assert_eq!(config.wait_seconds(crate::config::Verb::Ask), Some(30));
+    }
+
+    #[test]
+    fn removing_an_absent_setting_preserves_config_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        let repo = repo_path(dir.path());
+        for (scope, file) in [(Scope::Repository, &repo), (Scope::User, &user)] {
+            for contents in [
+                "[ask] # Local ask settings\n",
+                "wait_seconds = 30\n\n[ask] # Local ask settings\n",
+            ] {
+                std::fs::write(file, contents).unwrap();
+                let result = run(
+                    Some(&user),
+                    dir.path(),
+                    Some(&set("ask.wait_seconds", Value::Null, scope)),
+                );
+                assert!(result.ok, "{:?}", result.error);
+                let change = result.changed.unwrap();
+                assert_eq!((change.before, change.after), (Value::Null, Value::Null));
+                assert_eq!(
+                    std::fs::read(file).ok().as_deref(),
+                    Some(contents.as_bytes())
+                );
+            }
+        }
     }
 
     #[test]
@@ -1290,6 +1459,85 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         std::fs::set_permissions(&user, perms).unwrap();
+    }
+
+    /// #585: `allow_extra_args` and `allow_full_access` are not assigned
+    /// through the tool, in either file and whatever the value. Removing
+    /// one still works.
+    #[test]
+    fn the_keys_only_the_user_turns_on_are_not_assigned() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        let ws = dir.path();
+        for key in ["allow_extra_args", "allow_full_access"] {
+            for file in [Scope::User, Scope::Repository] {
+                // Turning one off is a removal, and the refusal says so
+                // without asking for the line that turns it on.
+                // Only `true` gets the line that turns the key on: any other
+                // value is refused the same way as `false`.
+                for value in [Value::Bool(false), Value::from("false"), Value::from(0)] {
+                    let out = run(Some(&user), ws, Some(&set(key, value.clone(), file)));
+                    assert!(!out.ok, "{key} = {value} in {file:?}");
+                    assert!(out.changed.is_none());
+                    let error = out.error.unwrap();
+                    assert_eq!(error.code, ErrorCode::InvalidArgument);
+                    assert!(
+                        error.message.contains("remove the key"),
+                        "{}",
+                        error.message
+                    );
+                    assert!(!error.message.contains("= true"), "{}", error.message);
+                }
+
+                for value in [Value::Bool(true), Value::from("true")] {
+                    let out = run(Some(&user), ws, Some(&set(key, value, file)));
+                    assert!(!out.ok, "{key} in {file:?}");
+                    assert!(out.changed.is_none());
+                    let error = out.error.unwrap();
+                    assert_eq!(error.code, ErrorCode::InvalidArgument);
+                    assert!(error.message.contains("ask the user"), "{}", error.message);
+                    assert!(
+                        error.message.contains(&format!("`{key} = true`"))
+                            && error.message.contains("above the first `[table]` header"),
+                        "{}",
+                        error.message
+                    );
+                    assert!(
+                        error.message.contains(&user.display().to_string()),
+                        "{}",
+                        error.message
+                    );
+                }
+            }
+        }
+        assert!(!user.exists());
+        assert!(!ws.join(".secondo.toml").exists());
+
+        // With no user config path the refusal still stands.
+        let out = run(
+            None,
+            ws,
+            Some(&set("allow_extra_args", true.into(), Scope::Repository)),
+        );
+        assert!(!out.ok);
+        assert!(out.error.unwrap().message.contains("ask the user"));
+        assert!(!ws.join(".secondo.toml").exists());
+
+        // What the user wrote is reported, and can be removed.
+        std::fs::write(&user, "allow_extra_args = true\nallow_full_access = true\n").unwrap();
+        let out = run(Some(&user), ws, None);
+        assert!(out.ok);
+        for key in ["allow_extra_args", "allow_full_access"] {
+            assert!(
+                out.settings.iter().any(|s| s.key == key && s.value == true),
+                "{key}"
+            );
+            let out = run(Some(&user), ws, Some(&set(key, Value::Null, Scope::User)));
+            assert!(out.ok, "{:?}", out.error);
+            assert_eq!(out.changed.unwrap().before, true);
+        }
+        let config = crate::config::load(Some(&user), None).unwrap();
+        assert!(!config.allow_extra_args() && !config.allow_full_access());
     }
 
     #[test]

@@ -101,7 +101,7 @@ pub struct Dismissal {
 }
 
 /// Columns added after the first release, as (table, column, type).
-const ADDED_COLUMNS: [(&str, &str, &str); 8] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 9] = [
     ("servers", "host_pid", "INTEGER"),
     ("jobs", "announced_at", "INTEGER"),
     ("jobs", "pid_started", "TEXT"),
@@ -110,6 +110,7 @@ const ADDED_COLUMNS: [(&str, &str, &str); 8] = [
     ("servers", "stopped_at", "INTEGER"),
     ("stop_gates", "note_pending", "INTEGER NOT NULL DEFAULT 0"),
     ("jobs", "branch_pruned", "INTEGER NOT NULL DEFAULT 0"),
+    ("servers", "pid_started", "TEXT"),
 ];
 
 /// How long the record of a server that shut down cleanly is kept, so its
@@ -256,20 +257,23 @@ impl Db {
         f(&mut conn)
     }
 
-    /// Record this server and its first heartbeat.
+    /// Record this server and its first heartbeat. `pid_started` is the
+    /// server process's start time as `host::start_time` reports it, so a
+    /// later process that reused the PID is not taken for this server.
     pub fn register_server(
         &self,
         id: &str,
         pid: u32,
+        pid_started: Option<&str>,
         host_pid: Option<u32>,
         host_started: Option<&str>,
         now: i64,
     ) -> DbResult<()> {
         self.with(|c| {
             c.execute(
-                "INSERT OR REPLACE INTO servers (id, pid, host_pid, host_started, started_at, heartbeat_at)
-                 VALUES (?1, ?2, ?3, ?5, ?4, ?4)",
-                params![id, pid, host_pid, now, host_started],
+                "INSERT OR REPLACE INTO servers (id, pid, pid_started, host_pid, host_started, started_at, heartbeat_at)
+                 VALUES (?1, ?2, ?6, ?3, ?5, ?4, ?4)",
+                params![id, pid, host_pid, now, host_started, pid_started],
             )
             .map_err(err)?;
             Ok(())
@@ -307,14 +311,54 @@ impl Db {
         })
     }
 
-    /// Mark running jobs whose server went away as failed: its heartbeat is
-    /// stale, or `alive` says its PID is gone. Returns the jobs marked.
+    /// Mark running jobs whose server went away as failed. A server is gone
+    /// when it has no record, when it stopped, or when `alive` says its PID
+    /// is gone. A server with a stale heartbeat is gone too, unless its PID
+    /// still belongs to the same process: `start_time` of the PID equals
+    /// the start time recorded at registration. A machine that slept, or a
+    /// server that was stopped or starved, leaves a stale heartbeat on a
+    /// server that still runs its jobs (#586). A record with no start time
+    /// (written by an older secondo) is judged by the heartbeat alone, and
+    /// so is every record where `start_time` returns `None`. `start_time`
+    /// may be slow (it runs `ps` on macOS), so it is called before the write
+    /// transaction, not inside it. A stale server that got its first running
+    /// job between the two was not asked about: it is left for the next
+    /// call. Returns the jobs marked.
     pub fn fail_orphans(
         &self,
         now: i64,
         envelope_for: impl Fn(&JobRecord) -> Envelope,
         alive: impl Fn(u32) -> bool,
+        start_time: impl Fn(u32) -> Option<String>,
     ) -> DbResult<Vec<Orphan>> {
+        // Servers with a stale heartbeat and a running job that are still
+        // the process that registered.
+        let stale: Vec<(String, u32, String)> = self.with(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT id, pid, pid_started FROM servers
+                     WHERE stopped_at IS NULL AND heartbeat_at < ?1 AND pid_started IS NOT NULL
+                       AND id IN (SELECT server_id FROM jobs WHERE state = 'running')",
+                )
+                .map_err(err)?;
+            let rows = stmt
+                .query_map(params![now - SERVER_STALE_MS], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .map_err(err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(err)?;
+            Ok(rows)
+        })?;
+        let asked: std::collections::HashSet<String> =
+            stale.iter().map(|(id, _, _)| id.clone()).collect();
+        let same_process: std::collections::HashSet<String> = stale
+            .into_iter()
+            .filter(|(_, pid, started)| {
+                alive(*pid) && start_time(*pid).as_deref() == Some(started.as_str())
+            })
+            .map(|(id, _, _)| id)
+            .collect();
         self.with(|c| {
             let tx = c
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -323,7 +367,8 @@ impl Db {
                 let mut stmt = tx
                     .prepare(
                         "SELECT j.id, j.server_id, j.pid, j.info, j.pid_started, s.pid,
-                                CASE WHEN s.stopped_at IS NULL THEN s.heartbeat_at ELSE 0 END
+                                s.heartbeat_at, s.stopped_at IS NOT NULL,
+                                s.pid_started IS NOT NULL
                          FROM jobs j LEFT JOIN servers s ON s.id = j.server_id
                          WHERE j.state = 'running'",
                     )
@@ -338,17 +383,33 @@ impl Db {
                             row.get::<_, Option<String>>(4)?,
                             row.get::<_, Option<i64>>(5)?,
                             row.get::<_, Option<i64>>(6)?,
+                            row.get::<_, Option<bool>>(7)?,
+                            row.get::<_, Option<bool>>(8)?,
                         ))
                     })
                     .map_err(err)?;
                 rows.collect::<Result<Vec<_>, _>>().map_err(err)?
             };
             let mut out = Vec::new();
-            for (id, server_id, pid, info, pid_started, server_pid, heartbeat) in orphans {
-                let gone = match (server_pid, heartbeat) {
-                    (None, _) => true,
-                    (Some(_), Some(h)) if h < now - SERVER_STALE_MS => true,
-                    (Some(p), _) => !u32::try_from(p).is_ok_and(&alive),
+            for (id, server_id, pid, info, pid_started, server_pid, heartbeat, stopped, recorded) in
+                orphans
+            {
+                let gone = match server_pid.and_then(|p| u32::try_from(p).ok()) {
+                    None => true,
+                    Some(_) if stopped == Some(true) => true,
+                    Some(p) if !alive(p) => true,
+                    // A stale heartbeat, unless the server was found
+                    // above to be the same process still. One that
+                    // stopped since then was caught by the arm before.
+                    // One with a recorded start time that was not asked
+                    // about had no running job then: a live server whose
+                    // heartbeat is still stale can start a job in between,
+                    // so the next sweep decides.
+                    Some(_) => {
+                        heartbeat.is_some_and(|h| h < now - SERVER_STALE_MS)
+                            && !same_process.contains(&server_id)
+                            && (asked.contains(&server_id) || recorded != Some(true))
+                    }
                 };
                 if !gone {
                     continue;
@@ -999,12 +1060,80 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<JobRecord>>
     {
         pin_legacy_delegate_take(envelope);
     }
+    if (info.kind == "review" || info.kind == "challenge")
+        && let Some(envelope) = &mut envelope
+    {
+        flag_malformed_findings(envelope);
+    }
     Ok(Some(JobRecord {
         info,
         server_id,
         pid,
         envelope,
     }))
+}
+
+/// The warning results stored before #562 carry when a structured reply had
+/// no findings list.
+const LEGACY_NO_FINDINGS: &str = "the structured result has no findings list";
+
+fn is_verdict(v: Option<&serde_json::Value>) -> bool {
+    matches!(
+        v.and_then(serde_json::Value::as_str),
+        Some("approve" | "needs_attention" | "block")
+    )
+}
+
+/// A review or challenge result stored before #562 can claim a verdict
+/// without a valid findings list (#563). Show it as a new malformed reply
+/// is shown: the claim in `raw`, the keys secondo prepared kept, and
+/// `output_unparseable`, so no verdict is presented as a valid review.
+fn flag_malformed_findings(envelope: &mut Envelope) {
+    let Some(serde_json::Value::Object(result)) = &envelope.result else {
+        return;
+    };
+    let legacy_warning = envelope.warnings.iter().any(|w| w == LEGACY_NO_FINDINGS);
+    // A failed or unparsed job keeps only what secondo prepared.
+    if !result.contains_key("verdict") && !result.contains_key("findings") && !legacy_warning {
+        return;
+    }
+    let valid = is_verdict(result.get("verdict"))
+        && result
+            .get("findings")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|f| f.iter().all(serde_json::Value::is_object))
+        // Normalization turned an all-dismissed reply into an approval and
+        // kept the backend's own verdict as a string, which must be valid
+        // too. A field of that name on any other result is the backend's.
+        && !(result.get("verdict").and_then(serde_json::Value::as_str) == Some("approve")
+            && result
+                .get("backend_verdict")
+                .is_some_and(|v| v.is_string() && !is_verdict(Some(v))));
+    if valid {
+        return;
+    }
+    // Keys secondo writes itself: `paths` for a challenge of files, and the
+    // target, snapshot and coverage of a prepared diff, which always come
+    // with a snapshot. Anything else came from the backend.
+    let prepared: &[&str] = if result.contains_key("snapshot") {
+        &["target", "snapshot", "coverage", "paths"]
+    } else {
+        &["paths"]
+    };
+    let (kept, claimed): (serde_json::Map<_, _>, serde_json::Map<_, _>) = result
+        .clone()
+        .into_iter()
+        .partition(|(k, _)| prepared.contains(&k.as_str()));
+    // The reply first, then any output that was already kept raw.
+    let claimed = serde_json::Value::Object(claimed).to_string();
+    envelope.raw = Some(match envelope.raw.take() {
+        Some(old) if !old.is_empty() => format!("{claimed}\n{old}"),
+        _ => claimed,
+    });
+    envelope.result = (!kept.is_empty()).then_some(serde_json::Value::Object(kept));
+    if !envelope.warnings.iter().any(|w| w == "output_unparseable") {
+        envelope.warnings.push("output_unparseable".to_string());
+    }
 }
 
 // Older envelopes used the branch name in take. Preserve the original diff
@@ -1147,7 +1276,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("state.db")).unwrap();
         let now = 1_000_000;
-        db.register_server("a", 1, None, None, now).unwrap();
+        db.register_server("a", 1, None, None, None, now).unwrap();
         // A free slot, but the caller no longer wants it.
         assert!(
             !db.insert_job_admitted(&job("j-1"), "a", 2, now, &|| false)
@@ -1165,8 +1294,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("state.db")).unwrap();
         let now = 1_000_000;
-        db.register_server("a", 1, None, None, now).unwrap();
-        db.register_server("dead", 2, None, None, now - SERVER_STALE_MS - 1)
+        db.register_server("a", 1, None, None, None, now).unwrap();
+        db.register_server("dead", 2, None, None, None, now - SERVER_STALE_MS - 1)
             .unwrap();
         assert!(
             db.insert_job_within_limit(&job("j-1"), "a", 2, now)
@@ -1188,16 +1317,175 @@ mod tests {
         assert!(db.get("j-3").unwrap().is_none());
     }
 
+    /// The envelope a sweep gives an orphan in these tests.
+    fn server_exited(r: &JobRecord) -> Envelope {
+        let mut info = r.info.clone();
+        info.state = JobState::Failed;
+        Envelope {
+            job: Some(info),
+            ..Envelope::error(crate::envelope::ErrorInfo::new(
+                crate::envelope::ErrorCode::BackendFailed,
+                "server exited",
+            ))
+        }
+    }
+
+    /// #586: a stale heartbeat alone does not make a server gone. A server
+    /// whose PID is alive with the start time recorded at registration is
+    /// the same process (suspended or starved), and its job is left running.
+    #[test]
+    fn a_stale_server_that_is_the_same_live_process_keeps_its_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("state.db")).unwrap();
+        let now = 5_000_000;
+        db.register_server(
+            "asleep",
+            7,
+            Some("t-7"),
+            None,
+            None,
+            now - SERVER_STALE_MS - 1,
+        )
+        .unwrap();
+        db.insert_job_within_limit(&job("j-asleep"), "asleep", 9, now - SERVER_STALE_MS - 1)
+            .unwrap();
+        let marked = db
+            .fail_orphans(
+                now,
+                server_exited,
+                |_| true,
+                |pid| (pid == 7).then(|| "t-7".to_string()),
+            )
+            .unwrap();
+        assert_eq!(marked, []);
+        assert_eq!(
+            db.get("j-asleep").unwrap().unwrap().info.state,
+            JobState::Running
+        );
+    }
+
+    /// #586: a stale server whose PID is alive is still gone when the start
+    /// time differs (the PID was reused), when the start time cannot be
+    /// read now, or when none was recorded (a row from an older secondo).
+    #[test]
+    fn a_stale_server_whose_pid_was_reused_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("state.db")).unwrap();
+        let now = 5_000_000;
+        let then = now - SERVER_STALE_MS - 1;
+        db.register_server("reused", 7, Some("t-7"), None, None, then)
+            .unwrap();
+        db.register_server("unreadable", 8, Some("t-8"), None, None, then)
+            .unwrap();
+        db.register_server("older", 9, None, None, None, then)
+            .unwrap();
+        for (id, server) in [
+            ("j-reused", "reused"),
+            ("j-unreadable", "unreadable"),
+            ("j-older", "older"),
+        ] {
+            db.insert_job_within_limit(&job(id), server, 9, then)
+                .unwrap();
+        }
+        let marked = db
+            .fail_orphans(
+                now,
+                server_exited,
+                |_| true,
+                |pid| match pid {
+                    7 => Some("t-later".to_string()),
+                    9 => Some("t-9".to_string()),
+                    _ => None,
+                },
+            )
+            .unwrap();
+        let mut ids: Vec<&str> = marked.iter().map(|o| o.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["j-older", "j-reused", "j-unreadable"]);
+        assert_eq!(db.list(true, 10).unwrap().len(), 0);
+    }
+
+    /// #586: the start times are read before the write transaction. A live
+    /// server whose heartbeat is still stale can start its first job in
+    /// between. That job is not failed on a server nobody asked about: the
+    /// next sweep asks and decides.
+    #[test]
+    fn a_job_started_while_the_sweep_reads_start_times_is_left_for_the_next_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("state.db")).unwrap();
+        let now = 5_000_000;
+        let then = now - SERVER_STALE_MS - 1;
+        db.register_server("busy", 7, Some("t-7"), None, None, then)
+            .unwrap();
+        db.register_server("late", 8, Some("t-8"), None, None, then)
+            .unwrap();
+        db.insert_job_within_limit(&job("j-busy"), "busy", 9, then)
+            .unwrap();
+        let asked = std::sync::Mutex::new(Vec::new());
+        let marked = db
+            .fail_orphans(
+                now,
+                server_exited,
+                |_| true,
+                |pid| {
+                    asked.lock().unwrap().push(pid);
+                    // "late" starts a job after the stale servers were read.
+                    if db.get("j-late").unwrap().is_none() {
+                        db.insert_job_within_limit(&job("j-late"), "late", 9, now)
+                            .unwrap();
+                    }
+                    Some(format!("t-{pid}"))
+                },
+            )
+            .unwrap();
+        assert_eq!(*asked.lock().unwrap(), [7], "only \"busy\" had a job");
+        assert_eq!(marked, []);
+        assert_eq!(
+            db.get("j-late").unwrap().unwrap().info.state,
+            JobState::Running
+        );
+        // The next sweep asks about "late". Its PID now belongs to another
+        // process, so its job is failed.
+        let marked = db
+            .fail_orphans(
+                now,
+                server_exited,
+                |_| true,
+                |pid| (pid == 7).then(|| "t-7".to_string()),
+            )
+            .unwrap();
+        let ids: Vec<&str> = marked.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, ["j-late"]);
+    }
+
+    /// The servers here are gone by rules that #586 kept: a stale heartbeat
+    /// with no start time recorded, and a dead PID. Since #586 a stale
+    /// heartbeat with a recorded start time is checked against the process
+    /// (the two tests above), so "asleep" is added: before #586 this test
+    /// would have expected its job to be failed.
     #[test]
     fn orphans_of_stale_servers_are_failed() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("state.db")).unwrap();
         let now = 5_000_000;
-        db.register_server("live", 1, None, None, now).unwrap();
-        db.register_server("gone", 2, None, None, now - SERVER_STALE_MS - 1)
+        db.register_server("live", 1, None, None, None, now)
+            .unwrap();
+        db.register_server("gone", 2, None, None, None, now - SERVER_STALE_MS - 1)
+            .unwrap();
+        db.register_server(
+            "asleep",
+            5,
+            Some("t-5"),
+            None,
+            None,
+            now - SERVER_STALE_MS - 1,
+        )
+        .unwrap();
+        db.insert_job_within_limit(&job("j-asleep"), "asleep", 9, now)
             .unwrap();
         // Fresh heartbeat, but its process is dead.
-        db.register_server("killed", 3, None, None, now).unwrap();
+        db.register_server("killed", 3, None, None, None, now)
+            .unwrap();
         db.insert_job_within_limit(&job("j-live"), "live", 9, now)
             .unwrap();
         db.insert_job_within_limit(&job("j-gone"), "gone", 9, now)
@@ -1208,18 +1496,9 @@ mod tests {
         let marked = db
             .fail_orphans(
                 now,
-                |r| {
-                    let mut info = r.info.clone();
-                    info.state = JobState::Failed;
-                    Envelope {
-                        job: Some(info),
-                        ..Envelope::error(crate::envelope::ErrorInfo::new(
-                            crate::envelope::ErrorCode::BackendFailed,
-                            "server exited",
-                        ))
-                    }
-                },
+                server_exited,
                 |pid| pid != 3,
+                |pid| (pid == 5).then(|| "t-5".to_string()),
             )
             .unwrap();
         let ids: Vec<&str> = marked.iter().map(|o| o.id.as_str()).collect();
@@ -1234,7 +1513,11 @@ mod tests {
             db.get("j-live").unwrap().unwrap().info.state,
             JobState::Running
         );
-        assert_eq!(db.list(true, 10).unwrap().len(), 1);
+        assert_eq!(
+            db.get("j-asleep").unwrap().unwrap().info.state,
+            JobState::Running
+        );
+        assert_eq!(db.list(true, 10).unwrap().len(), 2);
     }
 
     fn finished(id: &str) -> Envelope {
@@ -1249,6 +1532,133 @@ mod tests {
             warnings: vec![],
             error: None,
             next_step: None,
+        }
+    }
+
+    /// #563: a stored review whose findings are not a list reads back with
+    /// no verdict, its coverage kept and its claim in `raw`; a valid one
+    /// reads back unchanged.
+    #[test]
+    fn a_stored_result_with_malformed_findings_reads_back_as_unparsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        let now = 1_000_000;
+        db.register_server("s", 1, None, None, None, now).unwrap();
+        let coverage = serde_json::json!({"files_reviewed": ["notes.txt"]});
+        for (id, findings, valid) in [
+            ("j-1", serde_json::Value::Null, false),
+            ("j-2", serde_json::json!([{"title": "x"}]), true),
+        ] {
+            let mut info = job(id);
+            info.kind = "review".into();
+            assert!(db.insert_job_within_limit(&info, "s", 2, now).unwrap());
+            let mut env = finished(id);
+            env.job.as_mut().unwrap().kind = "review".into();
+            env.result = Some(serde_json::json!({
+                "verdict": "approve", "summary": "s", "findings": findings,
+                "snapshot": "abc", "coverage": coverage,
+            }));
+            env.warnings = vec!["the structured result has no findings list".into()];
+            db.finish(&env, now).unwrap();
+            let read = db.get(id).unwrap().unwrap().envelope.unwrap();
+            let result = read.result.unwrap();
+            assert_eq!(result["coverage"], coverage);
+            if valid {
+                assert_eq!(result["verdict"], "approve");
+                assert!(read.raw.is_none());
+                continue;
+            }
+            assert!(result.get("verdict").is_none(), "{result}");
+            let raw: serde_json::Value = serde_json::from_str(&read.raw.unwrap()).unwrap();
+            assert_eq!(raw["verdict"], "approve");
+            assert!(raw["findings"].is_null());
+            assert!(raw.get("coverage").is_none());
+            assert!(read.warnings.iter().any(|w| w == "output_unparseable"));
+        }
+
+        // Other shapes stored before #562.
+        let cases = [
+            // An invalid backend verdict normalized to an approval.
+            (
+                "j-3",
+                serde_json::json!({"verdict": "approve", "backend_verdict": "pending",
+                    "findings": [], "snapshot": "abc", "coverage": coverage}),
+                None,
+                vec![],
+                true,
+            ),
+            // No verdict or findings, with the old warning.
+            (
+                "j-4",
+                serde_json::json!({"summary": "Review incomplete", "snapshot": "abc"}),
+                None,
+                vec![LEGACY_NO_FINDINGS.to_string()],
+                true,
+            ),
+            // A text challenge: no snapshot, so `coverage` is the backend's.
+            (
+                "j-5",
+                serde_json::json!({"verdict": "approve", "findings": null,
+                    "coverage": coverage}),
+                Some("stdout noise".to_string()),
+                vec![],
+                true,
+            ),
+            // A failed review with only what secondo prepared.
+            (
+                "j-6",
+                serde_json::json!({"snapshot": "abc", "coverage": coverage}),
+                None,
+                vec![],
+                false,
+            ),
+            // A backend's own `backend_verdict` field on a valid block.
+            (
+                "j-8",
+                serde_json::json!({"verdict": "block", "backend_verdict": null,
+                    "findings": [{"title": "x"}]}),
+                None,
+                vec![],
+                false,
+            ),
+            // A valid dismissal of a block.
+            (
+                "j-7",
+                serde_json::json!({"verdict": "approve", "backend_verdict": "block",
+                    "findings": []}),
+                None,
+                vec![],
+                false,
+            ),
+        ];
+        for (id, result, raw, warnings, flagged) in cases {
+            let mut info = job(id);
+            info.kind = "challenge".into();
+            assert!(db.insert_job_within_limit(&info, "s", 9, now).unwrap());
+            let mut env = finished(id);
+            env.job.as_mut().unwrap().kind = "challenge".into();
+            env.result = Some(result.clone());
+            env.raw = raw.clone();
+            env.warnings = warnings;
+            db.finish(&env, now).unwrap();
+            let read = db.get(id).unwrap().unwrap().envelope.unwrap();
+            let unparsed = read.warnings.iter().any(|w| w == "output_unparseable");
+            assert_eq!(unparsed, flagged, "{id}: {read:?}");
+            if !flagged {
+                assert_eq!(read.result, Some(result), "{id}");
+                continue;
+            }
+            let got = read.raw.unwrap();
+            let (first, rest) = got.split_once('\n').unwrap_or((&got, ""));
+            let reply: serde_json::Value = serde_json::from_str(first).unwrap();
+            assert!(reply.get("snapshot").is_none(), "{id}: {reply}");
+            assert_eq!(rest, raw.as_deref().unwrap_or(""), "{id}");
+            if id == "j-5" {
+                assert_eq!(reply["coverage"], coverage, "{id}");
+                assert!(read.result.is_none(), "{id}");
+            } else {
+                assert!(read.result.unwrap().get("verdict").is_none(), "{id}");
+            }
         }
     }
 
@@ -1281,9 +1691,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("s.db")).unwrap();
         let now = 1_000_000;
-        db.register_server("mine", 1, Some(77), None, now).unwrap();
-        db.register_server("other", 2, Some(88), None, now).unwrap();
-        db.register_server("old", 3, Some(77), None, now - SERVER_STALE_MS - 1)
+        db.register_server("mine", 1, None, Some(77), None, now)
+            .unwrap();
+        db.register_server("other", 2, None, Some(88), None, now)
+            .unwrap();
+        db.register_server("old", 3, None, Some(77), None, now - SERVER_STALE_MS - 1)
             .unwrap();
         for (id, server) in [
             ("j-1", "mine"),
@@ -1314,7 +1726,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("s.db")).unwrap();
         let now = 1_000_000;
-        db.register_server("s", 1, Some(77), Some("t-early"), now)
+        db.register_server("s", 1, None, Some(77), Some("t-early"), now)
             .unwrap();
         assert!(
             db.insert_job_within_limit(&job("j-1"), "s", 99, now)
@@ -1342,9 +1754,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("s.db")).unwrap();
         let now = 1_000_000;
-        db.register_server("known", 1, Some(77), Some("t-1"), now)
+        db.register_server("known", 1, None, Some(77), Some("t-1"), now)
             .unwrap();
-        db.register_server("bare", 2, Some(88), None, now).unwrap();
+        db.register_server("bare", 2, None, Some(88), None, now)
+            .unwrap();
         for (id, server) in [("j-k", "known"), ("j-b", "bare")] {
             assert!(
                 db.insert_job_within_limit(&job(id), server, 99, now)
@@ -1362,7 +1775,7 @@ mod tests {
 
         // A stopped server's running job does not count toward the limit,
         // is not listed as running, and is failed as an orphan.
-        db.register_server("live", 4, Some(77), Some("t-1"), now)
+        db.register_server("live", 4, None, Some(77), Some("t-1"), now)
             .unwrap();
         assert!(
             db.insert_job_within_limit(&job("j-new"), "live", 1, now)
@@ -1382,7 +1795,7 @@ mod tests {
             .collect();
         assert_eq!(ids, ["j-new"]);
         let orphans = db
-            .fail_orphans(now, |r| finished(&r.info.id), |_| true)
+            .fail_orphans(now, |r| finished(&r.info.id), |_| true, |_| None)
             .unwrap();
         assert_eq!(
             orphans.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
@@ -1419,7 +1832,7 @@ mod tests {
         );
 
         // Old stopped records are removed at the next stop.
-        db.register_server("next", 3, Some(77), Some("t-1"), now)
+        db.register_server("next", 3, None, Some(77), Some("t-1"), now)
             .unwrap();
         db.stop_server("next", now + STOPPED_SERVER_KEEP_MS + 1)
             .unwrap();
@@ -1445,7 +1858,8 @@ mod tests {
             .unwrap();
         }
         let db = Db::open(&path).unwrap();
-        db.register_server("s", 1, Some(5), None, 10).unwrap();
+        db.register_server("s", 1, Some("t-1"), Some(5), None, 10)
+            .unwrap();
         db.insert_job_within_limit(&job("j-1"), "s", 9, 10).unwrap();
         db.mark_announced("j-1", 10).unwrap();
         // Opening again leaves the columns alone.

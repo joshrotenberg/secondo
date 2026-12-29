@@ -78,7 +78,7 @@ impl Target {
     }
 }
 
-/// What a review read and what it skipped.
+/// The diff input Secondo prepared for a review or challenge.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Coverage {
     /// Files whose changes are in the diff. When it was cut, the last one
@@ -530,6 +530,8 @@ pub(crate) fn commit_is_missing(workspace: &Path, git_dir: Option<&Path>, commit
     if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return false;
     }
+    // A checkout can still resolve objects after its Git directory moves.
+    let git_dir = git_dir.filter(|path| path.is_dir());
     let mut cmd = git_command(git_dir.unwrap_or(workspace));
     if git_dir.is_some() {
         cmd.args(["--git-dir", "."]);
@@ -1760,6 +1762,22 @@ pub fn collect_delegate(
     message: &str,
     diff_path: &Path,
 ) -> Result<DelegateChanges, ErrorInfo> {
+    let (changes, patch_error) =
+        collect_delegate_with_patch_status(start, branch, message, diff_path)?;
+    match patch_error {
+        Some(error) => Err(error),
+        None => Ok(changes),
+    }
+}
+
+/// Collect a delegate result and report a patch write failure alongside the
+/// branch and commit. When saving fails, `diff_bytes` is zero.
+pub fn collect_delegate_with_patch_status(
+    start: &DelegateStart,
+    branch: &str,
+    message: &str,
+    diff_path: &Path,
+) -> Result<(DelegateChanges, Option<ErrorInfo>), ErrorInfo> {
     // The backend could rewrite the worktree's `.git` file to point at a
     // repository whose config runs commands (fsmonitor, filters), so the
     // worktree commands name the git directory recorded at the start, and
@@ -2117,33 +2135,40 @@ pub fn collect_delegate(
         delegate_changed_paths(root, &start.base, &head).map_err(|e| fail("git diff failed", e))?;
     if changed_files.is_empty() {
         let _ = std::fs::write(diff_path, "");
-        return Ok(DelegateChanges {
-            removed_git_entries,
-            removed_symlinks,
-            unresolved_links,
-            left_out_under_copies,
-            left_out_copies_elsewhere,
-            ..DelegateChanges::default()
-        });
+        return Ok((
+            DelegateChanges {
+                removed_git_entries,
+                removed_symlinks,
+                unresolved_links,
+                left_out_under_copies,
+                left_out_copies_elsewhere,
+                ..DelegateChanges::default()
+            },
+            None,
+        ));
     }
     git(root, &["branch", "-f", branch, &head], &[])
         .map_err(|e| fail("could not create the branch", e))?;
     let stat = git_line(root, &["diff", "--shortstat", &start.base, &head], &[])
         .map_err(|e| fail("git diff --shortstat failed", e))?;
-    let diff_bytes = write_diff(root, &start.base, &head, diff_path, true)?;
-    Ok(DelegateChanges {
-        branch: Some(branch.to_string()),
-        head: Some(head),
-        changed_files,
-        stat,
-        diff_bytes,
-        removed_git_entries,
-        removed_symlinks,
-        unresolved_links,
-        squashed: own_commits_touch_links || own_history,
-        left_out_under_copies,
-        left_out_copies_elsewhere,
-    })
+    let patch = write_diff(root, &start.base, &head, diff_path, true);
+    let diff_bytes = patch.as_ref().copied().unwrap_or(0);
+    Ok((
+        DelegateChanges {
+            branch: Some(branch.to_string()),
+            head: Some(head),
+            changed_files,
+            stat,
+            diff_bytes,
+            removed_git_entries,
+            removed_symlinks,
+            unresolved_links,
+            squashed: own_commits_touch_links || own_history,
+            left_out_under_copies,
+            left_out_copies_elsewhere,
+        },
+        patch.err(),
+    ))
 }
 
 /// The changes on a branch collection made before, for a server that
@@ -3250,8 +3275,7 @@ pub enum BranchPrune {
     Deleted,
     /// Gone already.
     Missing,
-    /// Kept: it moved past the commit secondo made, or it is checked out,
-    /// rebased or bisected somewhere.
+    /// A deletion check kept the branch.
     Kept,
     /// The repository could not be read now (an unmounted volume, say);
     /// try again later.
@@ -3262,6 +3286,16 @@ pub enum BranchPrune {
 /// `commit`. `git branch -D` refuses a branch that a worktree has checked
 /// out or is rebasing or bisecting.
 pub fn prune_branch(workspace: &Path, branch: &str, commit: &str) -> BranchPrune {
+    prune_branch_if(workspace, branch, commit, || true)
+}
+
+/// Run the caller's final deletion check after confirming the branch tip.
+pub(crate) fn prune_branch_if(
+    workspace: &Path,
+    branch: &str,
+    commit: &str,
+    can_delete: impl FnOnce() -> bool,
+) -> BranchPrune {
     if !workspace.is_dir() || git(workspace, &["rev-parse", "--git-dir"], &[]).is_err() {
         return BranchPrune::Unavailable;
     }
@@ -3273,7 +3307,7 @@ pub fn prune_branch(workspace: &Path, branch: &str, commit: &str) -> BranchPrune
     ) else {
         return BranchPrune::Missing;
     };
-    if tip.trim() != commit {
+    if tip.trim() != commit || !can_delete() {
         return BranchPrune::Kept;
     }
     match git(workspace, &["branch", "-D", "--", branch], &[]) {
@@ -3605,11 +3639,15 @@ mod tests {
         let head = head.trim();
         run(repo.path(), &["branch", "secondo/j-1"]);
         assert_eq!(
+            prune_branch_if(repo.path(), "secondo/j-1", head, || false),
+            BranchPrune::Kept
+        );
+        assert_eq!(
             prune_branch(repo.path(), "secondo/j-1", head),
             BranchPrune::Deleted
         );
         assert_eq!(
-            prune_branch(repo.path(), "secondo/j-1", head),
+            prune_branch_if(repo.path(), "secondo/j-1", head, || false),
             BranchPrune::Missing
         );
 

@@ -125,7 +125,9 @@ fn write_mode(config: &Config, requested: Option<SandboxMode>) -> Result<(Write,
         SandboxMode::Full if config.allow_full_access() => Ok((Write::Full, false)),
         SandboxMode::Full => Err(ErrorInfo::new(
             ErrorCode::InvalidArgument,
-            "sandbox `full` needs `allow_full_access = true` in the user config file",
+            "sandbox `full` is off, and only the user turns it on: ask the user to set \
+             `allow_full_access = true` at the top level of the user config file. secondo_config \
+             does not set it",
         )),
         SandboxMode::ReadOnly => Err(ErrorInfo::new(
             ErrorCode::InvalidArgument,
@@ -165,7 +167,7 @@ struct Continuation {
     worktree_copy: Vec<String>,
 }
 
-fn continuation(
+async fn continuation(
     sup: &secondo_core::Supervisor,
     input: &DelegateInput,
     continue_from: &str,
@@ -185,14 +187,22 @@ fn continuation(
         ));
     }
     let resume = crate::context::resolve_continue(sup, id, input.backend, "secondo_delegate")?;
-    if let Some(newer) = sup.continued_by(id) {
+    if let Some(mut latest) = sup.continued_by(id) {
+        let mut seen = HashSet::from([id.to_string(), latest.clone()]);
+        while let Some(next) = sup.continued_by(&latest) {
+            if !seen.insert(next.clone()) {
+                return Err(invalid(format!(
+                    "job {id} cannot be continued because its continuation chain contains a cycle"
+                )));
+            }
+            latest = next;
+        }
         return Err(invalid(format!(
-            "job {id} was already continued by {newer}, whose session holds that work; continue \
-             {newer} instead"
+            "job {id} was already continued. Continue {latest}, which holds the latest session in the chain"
         ))
         .next_step(secondo_core::NextStep::tool(
             "secondo_delegate",
-            json!({"continue_from": newer}),
+            json!({"continue_from": latest}),
         )));
     }
     let record = sup.record(id)?;
@@ -226,31 +236,47 @@ fn continuation(
             )));
         }
     }
-    // Its result must still be in the repository: a pruned branch and a gc
-    // take the commit away.
+    // The recorded result commit must still be available in the repository.
     secondo_core::git::repo_root(&workspace)?;
     if secondo_core::git::resolve_commit(&workspace, &commit).is_none() {
         let short = commit.get(..12).unwrap_or(&commit);
-        let why = if result["commit"].is_string() {
-            format!(
-                "its result (commit {short}) is no longer in the repository: its branch secondo/{id} was removed"
-            )
+        let collected_commit = result["commit"].is_string();
+        let why = if collected_commit {
+            format!("its result (commit {short}) is no longer in the repository")
         } else {
             format!(
                 "it made no changes, and the commit it started from ({short}) is no longer in the repository"
             )
         };
-        return Err(invalid(format!(
-            "job {id} cannot be continued: {why}. Start a fresh delegate job"
-        ))
-        .next_step(secondo_core::NextStep::tool(
-            "secondo_delegate",
-            json!({
-                "continue_from": null,
-                "workspace": workspace.display().to_string(),
-                "backend": record.info.backend,
-            }),
-        )));
+        let message = format!("job {id} cannot be continued: {why}");
+        if collected_commit
+            && let Some(envelope) = record.envelope
+            && sup
+                .with_current_take(envelope)
+                .await
+                .result
+                .is_some_and(|result| result["take_uses_saved_patch"].as_bool() == Some(true))
+        {
+            return Err(invalid(format!(
+                "{message}. Retrieve the saved patch before starting a fresh delegate job"
+            ))
+            .next_step(secondo_core::NextStep::tool(
+                "secondo_job_result",
+                json!({"job_id": id}),
+            )));
+        }
+        return Err(
+            invalid(format!("{message}. Start a fresh delegate job")).next_step(
+                secondo_core::NextStep::tool(
+                    "secondo_delegate",
+                    json!({
+                        "continue_from": null,
+                        "workspace": workspace.display().to_string(),
+                        "backend": record.info.backend,
+                    }),
+                ),
+            ),
+        );
     }
     // A job that continued another carries the chain's start.
     let origin_base = result["chain_base"]
@@ -420,7 +446,7 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
     }
     let sup = Arc::clone(app.supervisor()?);
     let cont = match input.continue_from.as_deref() {
-        Some(c) => Some(continuation(&sup, &input, c)?),
+        Some(c) => Some(continuation(&sup, &input, c).await?),
         None => None,
     };
     let workspace = match &cont {
@@ -540,7 +566,8 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         &workspace,
         input.context_paths.as_deref(),
         input.from_job.as_deref(),
-    )?;
+    )
+    .await?;
 
     let id = sup.new_job_id();
     let dir = sup.job_dir(&id)?;
@@ -784,7 +811,14 @@ async fn start(app: &App, ctx: &Context, input: DelegateInput) -> Result<Envelop
         if let Some(job_dir) = diff_path.parent() {
             record_commands(backend, job_dir, &job_id, envelope);
         }
-        let _ = collect(&plan, &branch, &job_id, &diff_path, envelope, false);
+        let _ = collect(
+            &plan,
+            &branch,
+            &job_id,
+            &diff_path,
+            envelope,
+            CollectMode::Completed,
+        );
     }) as secondo_core::AfterRun;
     let (root, wt) = (start.repo_root.clone(), start.worktree.clone());
     let finish_claim = claimed.clone();
@@ -1019,7 +1053,11 @@ pub(crate) fn collect_orphan(
         id,
         &job_dir.join("diff.patch"),
         &mut collected,
-        branch_made,
+        if branch_made {
+            CollectMode::OrphanedBranch
+        } else {
+            CollectMode::OrphanedWorktree
+        },
     ) {
         return failed(envelope, why);
     }
@@ -1092,26 +1130,51 @@ fn record_commands(backend: BackendKind, job_dir: &Path, job_id: &str, envelope:
 /// The start of the warning [`collect`] adds when it fails.
 const COLLECT_FAILED: &str = "could not collect the changes";
 
+enum CollectMode {
+    Completed,
+    OrphanedWorktree,
+    OrphanedBranch,
+}
+
 fn collect(
     plan: &CollectPlan,
     branch: &str,
     job_id: &str,
     diff_path: &Path,
     envelope: &mut Envelope,
-    branch_made: bool,
+    mode: CollectMode,
 ) -> Result<(), String> {
     let start = &plan.start;
     let origin = plan.origin.as_ref();
     let worktree_copy = &plan.worktree_copy;
     let message = format!("secondo delegate {job_id}");
-    // A branch made before its server went away is taken as it is.
-    let changes = if branch_made {
-        git::branch_changes(start, branch, diff_path)
-    } else {
-        git::collect_delegate(start, branch, &message, diff_path)
+    // Orphan collection retries on patch errors while it still has the worktree.
+    let changes = match mode {
+        CollectMode::Completed => {
+            git::collect_delegate_with_patch_status(start, branch, &message, diff_path)
+        }
+        CollectMode::OrphanedWorktree => {
+            git::collect_delegate(start, branch, &message, diff_path).map(|changes| (changes, None))
+        }
+        // A branch made before its server went away is taken as it is.
+        CollectMode::OrphanedBranch => {
+            git::branch_changes(start, branch, diff_path).map(|changes| (changes, None))
+        }
     };
+    let branch_made = matches!(mode, CollectMode::OrphanedBranch);
     let fields = match changes {
-        Ok(changes) => {
+        Ok((changes, patch_error)) => {
+            let diff = changes
+                .branch
+                .as_ref()
+                .filter(|_| patch_error.is_none())
+                .map(|_| format!("secondo://jobs/{job_id}/diff"));
+            if let Some(error) = patch_error {
+                envelope.warnings.push(format!(
+                    "could not save the delegate patch: {}",
+                    error.message
+                ));
+            }
             if !changes.removed_git_entries.is_empty() {
                 envelope.warnings.push(format!(
                     "removed .git entries the run created inside the worktree, which secondo \
@@ -1253,7 +1316,7 @@ fn collect(
                 "changed_files": changes.changed_files,
                 "diff_stat": changes.stat,
                 "diff_bytes": changes.diff_bytes,
-                "diff": changes.branch.as_ref().map(|_| format!("secondo://jobs/{job_id}/diff")),
+                "diff": diff,
                 "take": take,
                 "take_note": take_note,
                 "continued_from": origin.map(|o| &o.job_id),
@@ -1410,7 +1473,7 @@ mod tests {
         assert!(write_mode(&config, Some(SandboxMode::ReadOnly)).is_err());
         let full = write_mode(&config, Some(SandboxMode::Full)).unwrap_err();
         assert!(
-            full.message.contains("allow_full_access"),
+            full.message.contains("allow_full_access") && full.message.contains("ask the user"),
             "{}",
             full.message
         );

@@ -84,11 +84,15 @@ impl App {
     /// the user file's job limits, so changes need no restart.
     pub(crate) fn config(&self, workspace: &Path) -> Result<crate::config::Config, ErrorInfo> {
         let config = crate::config::load(self.user_config.as_deref(), Some(workspace))?;
+        self.apply_job_limits(&config);
+        Ok(config)
+    }
+
+    fn apply_job_limits(&self, config: &crate::config::Config) {
         if let Ok(sup) = &self.supervisor {
-            let (max_jobs, idle) = limits(&config);
+            let (max_jobs, idle) = limits(config);
             sup.set_limits(max_jobs, idle);
         }
-        Ok(config)
     }
 
     pub(crate) fn supervisor(&self) -> Result<&Arc<Supervisor>, ErrorInfo> {
@@ -163,7 +167,7 @@ impl Reviews {
 /// `backends`; this adds what config allows and what the default picks.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Selection {
-    /// The top-level `backends` list, in order; `null` allows every one.
+    /// The top-level `backends` list, in order, when there is a list to report.
     pub allowed: Option<Vec<BackendKind>>,
     /// The file that sets `backends`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -174,9 +178,13 @@ pub struct Selection {
     /// A tool's own `backends` list, which wins over `allowed` for it, by
     /// tool.
     pub lists: std::collections::BTreeMap<String, Vec<BackendKind>>,
+    /// Backend settings that a `backends` list makes secondo ignore, one
+    /// sentence each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored: Vec<String>,
     /// For a review: `list_order` (the `backends` order) or
     /// `cross_provider` (the provider that is not the host, then the
-    /// host's own).
+    /// host's own). `unavailable` means the configuration could not be loaded.
     pub strategy: String,
     /// What a review that names no backend, with none configured, would
     /// use.
@@ -518,8 +526,8 @@ pub fn router(app: Arc<App>) -> McpRouter {
              work with untracked files (default), staged changes, the branch against a base, \
              or one commit. The backend reads a snapshot in a temporary worktree, so edits made \
              meanwhile do not change what is reviewed. Returns a verdict and findings with \
-             severity, file and lines, plus coverage: files reviewed, files skipped and why, \
-             and whether the diff was cut. Holds up to wait_seconds like secondo_ask.",
+             severity, file and lines, input coverage, and reviewer-reported coverage gaps. \
+             Input coverage records files in the diff, skips and truncation. Holds up to wait_seconds like secondo_ask.",
         )
         .read_only()
         .output_schema_for::<Envelope>()
@@ -633,7 +641,9 @@ pub fn router(app: Arc<App>) -> McpRouter {
 
     let job_cancel = ToolBuilder::new("secondo_job_cancel")
         .title("Cancel job")
-        .description("Free. Cancels a running job and kills its process tree.")
+        .description(
+            "Free. Cancels a running job and kills its process tree. Returns the job's current result.",
+        )
         .destructive()
         .idempotent()
         .output_schema_for::<Envelope>()
@@ -646,7 +656,7 @@ pub fn router(app: Arc<App>) -> McpRouter {
                 }
                 let mut envelope = match app.supervisor() {
                     Ok(sup) => match sup.cancel(&input.job_id).await {
-                        Ok(envelope) => envelope,
+                        Ok(envelope) => sup.with_current_take(envelope).await,
                         Err(e) => Envelope::error(e),
                     },
                     Err(e) => Envelope::error(e),
@@ -674,7 +684,9 @@ pub fn router(app: Arc<App>) -> McpRouter {
              it changes one setting in one file, keeping the file's comments, and refuses a \
              change that would make the file invalid. Changes apply to the next call; no \
              restart. Use it when the user asks to change how secondo behaves, for example \
-             `{\"set\": {\"key\": \"hooks.stop_review\", \"value\": true}}`.",
+             `{\"set\": {\"key\": \"hooks.stop_review\", \"value\": true}}`. It does not set \
+             `allow_extra_args` or `allow_full_access`: the user adds those to the user file \
+             by hand.",
             )
             .idempotent()
             .output_schema_for::<crate::config_tool::ConfigOutput>()
@@ -711,11 +723,14 @@ pub fn router(app: Arc<App>) -> McpRouter {
                             settings: Vec::new(),
                             changed: None,
                             user_only_keys: Vec::new(),
+                            ignored: Vec::new(),
                         },
                     };
-                    if output.changed.is_some() {
-                        // Apply new job limits now rather than at the next paid call.
-                        let _ = app.config(&app.default_workspace);
+                    // Apply the user limits now, independently of repository config.
+                    if output.changed.is_some()
+                        && let Ok(user) = crate::config::load(app.user_config.as_deref(), None)
+                    {
+                        app.apply_job_limits(&user);
                     }
                     let mut result = CallToolResult::from_serialize(&output)?;
                     result.is_error = !output.ok;
@@ -960,7 +975,8 @@ async fn start_ask(app: &App, ctx: &Context, input: AskInput) -> Result<Envelope
         &workspace,
         input.context_paths.as_deref(),
         input.from_job.as_deref(),
-    )?;
+    )
+    .await?;
 
     let job = ask_job(AskRequest {
         git_reads: None,
@@ -1061,8 +1077,9 @@ pub(crate) fn check_sandbox(
                 .to_string(),
         ),
         SandboxMode::Full if !config.allow_full_access() => refuse(
-            "sandbox `full` needs `allow_full_access = true` in the user config file, and is \
-             only for secondo_delegate"
+            "sandbox `full` is only for secondo_delegate; ask, review and challenge are \
+             read-only. For secondo_delegate it also needs `allow_full_access = true` in the \
+             user config file, which only the user sets"
                 .to_string(),
         ),
         SandboxMode::WorkspaceWrite | SandboxMode::Full => refuse(
@@ -1081,7 +1098,9 @@ pub(crate) fn check_extra_args(
     if !args.is_empty() && !config.allow_extra_args() {
         return Err(ErrorInfo::new(
             ErrorCode::InvalidArgument,
-            "`extra_args` is off; set `allow_extra_args = true` in the user config file to allow it",
+            "`extra_args` is off, and only the user turns it on: ask the user to set \
+             `allow_extra_args = true` at the top level of the user config file. secondo_config \
+             does not set it",
         ));
     }
     Ok(args)
@@ -1150,8 +1169,21 @@ pub(crate) fn resolve_workspace(
 /// The selection layers for the default workspace. A config that does not
 /// load counts as empty; paid calls report its error.
 pub(crate) async fn selection(app: &App, host: Option<&str>) -> Selection {
-    let config = app.config(&app.default_workspace).unwrap_or_default();
-    selection_for(&config, &app.probe, host).await
+    match app.config(&app.default_workspace) {
+        Ok(config) => selection_for(&config, &app.probe, host).await,
+        Err(error) => Selection {
+            allowed: None,
+            allowed_by: None,
+            configured: Default::default(),
+            lists: Default::default(),
+            ignored: Vec::new(),
+            strategy: "unavailable".into(),
+            default: DefaultChoice {
+                backend: None,
+                reason: error.message,
+            },
+        },
+    }
 }
 
 /// The selection layers for one config.
@@ -1184,6 +1216,7 @@ pub(crate) async fn selection_for(
         allowed_by: config.backends().map(|_| config.backends_source()),
         configured,
         lists,
+        ignored: config.ignored_backends(),
         strategy: if config.backends_for(Verb::Review).is_some() {
             "list_order".into()
         } else {
@@ -1196,7 +1229,7 @@ pub(crate) async fn selection_for(
 /// The backend a call with no backend would use, and why.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct DefaultChoice {
-    /// `None` when no allowed backend is installed.
+    /// `None` when a backend could not be selected.
     pub backend: Option<BackendKind>,
     /// Why, in a sentence.
     pub reason: String,
@@ -1339,7 +1372,8 @@ fn skip(kind: BackendKind, reason: &str) -> secondo_core::Skipped {
 fn mode_unknown_host() -> ErrorInfo {
     ErrorInfo::new(
         ErrorCode::InvalidArgument,
-        "`mode` cross or fresh needs to know the host's provider, and this client did not say; leave out `mode` or name `backend`",
+        "`mode` cross or fresh requires a client with a known provider. Omit `mode`. \
+         You can name a provider with `backend`.",
     )
 }
 
@@ -1413,6 +1447,11 @@ pub(crate) async fn default_choice(
                     why.push("it is the provider that is not the host".into());
                 } else if relation(host, kind) == Some("fresh") {
                     why.push("the host's own provider, in a fresh context".into());
+                } else {
+                    why.push(
+                        "the client provider is unknown, so Secondo tries Codex before Claude Code"
+                            .into(),
+                    );
                 }
                 if mode != Mode::Any {
                     why.push(format!(
@@ -1801,6 +1840,13 @@ pub(crate) fn render_markdown(envelope: &Envelope, supervisor: Option<&Superviso
             render_delegate_handoff(&mut out, result);
         }
         render_findings(&mut out, result);
+        if envelope
+            .job
+            .as_ref()
+            .is_some_and(|job| job.kind == "review")
+        {
+            render_reviewer_gaps(&mut out, result);
+        }
     }
     if let Some(raw) = &envelope.raw {
         let _ = writeln!(out, "\nUnparsed backend output:\n\n```\n{raw}\n```");
@@ -1822,11 +1868,21 @@ pub(crate) fn render_markdown(envelope: &Envelope, supervisor: Option<&Superviso
 }
 
 fn render_delegate_handoff(out: &mut String, result: &serde_json::Value) {
+    let earlier = result["continued_from"].as_str();
     if let Some(branch) = result["branch"].as_str() {
         let _ = writeln!(out, "\nBranch: {}", code_span(branch));
     }
     if let Some(diff) = result["diff"].as_str() {
-        let _ = writeln!(out, "\nDiff: {}", code_span(diff));
+        if let Some(job) = earlier {
+            let _ = writeln!(
+                out,
+                "\nDiff since job {}: {}",
+                code_span(job),
+                code_span(diff)
+            );
+        } else {
+            let _ = writeln!(out, "\nDiff: {}", code_span(diff));
+        }
     }
     if let Some(note) = result["take_note"].as_str() {
         let _ = writeln!(out, "\n{note}");
@@ -1835,10 +1891,16 @@ fn render_delegate_handoff(out: &mut String, result: &serde_json::Value) {
         .as_array()
         .filter(|commands| !commands.is_empty())
     {
-        let _ = writeln!(
-            out,
-            "\nTo bring in the changes, choose one of these commands:\n"
-        );
+        let saved_patch =
+            result["take_uses_saved_patch"].as_bool() == Some(true) || result["branch"].is_null();
+        let instruction = match (earlier, saved_patch) {
+            (Some(_), true) => {
+                "To apply this continuation's saved patch, choose one of these commands."
+            }
+            (Some(_), false) => "To apply the whole delegate chain, choose one of these commands.",
+            (None, _) => "To bring in the changes, choose one of these commands:",
+        };
+        let _ = writeln!(out, "\n{instruction}\n");
         for command in commands.iter().filter_map(serde_json::Value::as_str) {
             let _ = writeln!(out, "- {}", code_span(command));
         }
@@ -1992,12 +2054,15 @@ fn render_findings(out: &mut String, result: &serde_json::Value) {
         }
     }
     if let Some(coverage) = result.get("coverage") {
-        let reviewed = coverage
+        let included = coverage
             .get("files_reviewed")
             .and_then(|f| f.as_array())
             .map_or(0, Vec::len);
-        let noun = if reviewed == 1 { "file" } else { "files" };
-        let _ = write!(out, "\nCoverage: {reviewed} {noun} reviewed");
+        let noun = if included == 1 { "file" } else { "files" };
+        let _ = write!(
+            out,
+            "\nThe prepared diff includes changes from {included} {noun}."
+        );
         let skipped = coverage
             .get("files_skipped")
             .and_then(|f| f.as_array())
@@ -2019,10 +2084,10 @@ fn render_findings(out: &mut String, result: &serde_json::Value) {
                     )
                 })
                 .collect();
-            let _ = write!(out, "; skipped {}", list.join(", "));
+            let _ = write!(out, " Skipped {}.", list.join(", "));
         }
         if coverage.get("truncated").and_then(|t| t.as_bool()) == Some(true) {
-            let _ = write!(out, "; the diff was cut at its size limit");
+            let _ = write!(out, " The diff was cut at its size limit");
             if !cut.is_empty() {
                 let noun = if cut.len() == 1 { "file" } else { "files" };
                 let _ = write!(
@@ -2031,8 +2096,29 @@ fn render_findings(out: &mut String, result: &serde_json::Value) {
                     cut.len()
                 );
             }
+            let _ = write!(out, ".");
         }
-        let _ = writeln!(out, ".");
+        let _ = writeln!(out);
+    }
+}
+
+fn render_reviewer_gaps(out: &mut String, result: &serde_json::Value) {
+    match secondo_backends::findings::reported_coverage_gaps(result) {
+        Some([]) => {
+            let _ = writeln!(out, "\nThe reviewer reported no coverage gaps.");
+        }
+        Some(gaps) => {
+            let _ = writeln!(out, "\n**Reviewer-reported coverage gaps**");
+            for gap in gaps {
+                let path = code_span(gap["path"].as_str().unwrap_or_default());
+                let status = gap["status"].as_str().unwrap_or_default();
+                let reason = gap["reason"].as_str().unwrap_or_default();
+                let _ = writeln!(out, "- {path} ({status}). {reason}");
+            }
+        }
+        None => {
+            let _ = writeln!(out, "\nReviewer-reported coverage is unknown.");
+        }
     }
 }
 
@@ -2110,6 +2196,28 @@ mod tests {
     }
 
     #[test]
+    fn reviewer_coverage_distinguishes_unknown_from_no_reported_gaps() {
+        for result in [
+            json!({}),
+            json!({"coverage_gaps": null}),
+            json!({"coverage_gaps": [{"path": "test.txt", "status": "unknown", "reason": "?"}]}),
+        ] {
+            let mut out = String::new();
+            render_reviewer_gaps(&mut out, &result);
+            assert!(
+                out.contains("Reviewer-reported coverage is unknown."),
+                "{out}"
+            );
+        }
+        let mut out = String::new();
+        render_reviewer_gaps(&mut out, &json!({"coverage_gaps": []}));
+        assert!(
+            out.contains("The reviewer reported no coverage gaps."),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn coverage_text_counts_files_cut_by_the_size_limit() {
         let result = json!({
             "coverage": {
@@ -2137,7 +2245,7 @@ mod tests {
         render_findings(&mut out, &result);
         assert!(
             out.contains(
-                "Coverage: 1 file reviewed; skipped logo.png (binary); the diff was cut at its \
+                "The prepared diff includes changes from 1 file. Skipped logo.png (binary). The diff was cut at its \
                  size limit, which left out 2 more files (coverage.files_skipped, reason size_limit)."
             ),
             "{out}"
@@ -2230,6 +2338,49 @@ mod tests {
         );
         assert!(report.contains("not installed (optional)"), "{report}");
         assert_eq!(result["setup"]["actions"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn config_edit_refreshes_user_limits_with_an_invalid_default_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(
+            dir.path().join(crate::config::REPO_FILE),
+            "wait_seconds = [",
+        )
+        .unwrap();
+        let user = dir.path().join("config.toml");
+        std::fs::write(&user, "idle_timeout_seconds = 15\n").unwrap();
+
+        let mut app = test_app(dir.path());
+        app.user_config = Some(user.clone());
+        let sup = Arc::clone(app.supervisor().unwrap());
+        sup.set_limits(sup.max_jobs(), Duration::from_millis(15));
+        let mut client = TestClient::from_router(router(Arc::new(app)));
+        client.initialize().await;
+
+        let changed = client
+            .call_tool_json(
+                "secondo_config",
+                json!({
+                    "workspace": other,
+                    "set": {"key": "idle_timeout_seconds", "value": 1}
+                }),
+            )
+            .await;
+        assert_eq!(changed["ok"], true, "{changed}");
+        assert_eq!(changed["changed"]["after"], 1, "{changed}");
+        let user_config = crate::config::load(Some(&user), None).unwrap();
+        assert_eq!(sup.idle_timeout(), limits(&user_config).1);
+
+        let invalid = client
+            .call_tool("secondo_ask", json!({"question": "why?"}))
+            .await;
+        assert!(invalid.is_error);
+        let invalid = invalid.structured_content.unwrap();
+        let message = invalid["error"]["message"].as_str().unwrap();
+        assert!(message.contains(crate::config::REPO_FILE), "{invalid}");
     }
 
     #[tokio::test]
@@ -2589,6 +2740,51 @@ mod tests {
         assert!(!result.is_error, "{:?}", result.structured_content);
     }
 
+    /// #585: the calling agent cannot turn on what only the user may. The
+    /// refusal gives the file and the line, and reading still works.
+    #[tokio::test]
+    async fn config_set_refuses_the_keys_only_the_user_turns_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.toml");
+        let mut app = test_app(dir.path());
+        app.user_config = Some(user.clone());
+        let mut client = TestClient::from_router(router(Arc::new(app)));
+        client.initialize().await;
+        for key in ["allow_extra_args", "allow_full_access"] {
+            for file in ["user", "repository"] {
+                let result = client
+                    .call_tool(
+                        "secondo_config",
+                        json!({"set": {"key": key, "value": true, "file": file}}),
+                    )
+                    .await;
+                assert!(result.is_error, "{key} in {file}");
+                let content = result.structured_content.unwrap();
+                assert_eq!(content["error"]["code"], "invalid_argument", "{content}");
+                let message = content["error"]["message"].as_str().unwrap();
+                assert!(message.contains("ask the user"), "{message}");
+                assert!(message.contains(&format!("{key} = true")), "{message}");
+                assert!(message.contains(&user.display().to_string()), "{message}");
+                assert!(content["changed"].is_null(), "{content}");
+            }
+        }
+        assert!(!user.exists(), "nothing was written");
+        assert!(!dir.path().join(".secondo.toml").exists());
+
+        // The user's own line is read back.
+        std::fs::write(&user, "allow_extra_args = true\n").unwrap();
+        let result = client.call_tool("secondo_config", json!({})).await;
+        assert!(!result.is_error, "{:?}", result.structured_content);
+        let content = result.structured_content.unwrap();
+        let settings = content["settings"].as_array().unwrap();
+        assert!(
+            settings
+                .iter()
+                .any(|s| s["key"] == "allow_extra_args" && s["value"] == true),
+            "{content}"
+        );
+    }
+
     #[tokio::test]
     async fn ask_refuses_when_an_ancestor_is_a_running_job() {
         use secondo_core::db::Db;
@@ -2600,7 +2796,7 @@ mod tests {
         let parent = secondo_core::parent_pid().unwrap();
         app.ancestors = vec![parent];
         let db = Db::open(&dir.path().join("state").join("state.db")).unwrap();
-        db.register_server("s-other", 1, None, None, i64::MAX / 2)
+        db.register_server("s-other", 1, None, None, None, i64::MAX / 2)
             .unwrap();
         let info = JobInfo {
             id: "j-outer".into(),

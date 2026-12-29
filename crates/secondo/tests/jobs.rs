@@ -472,6 +472,71 @@ async fn cancel_kills_the_process_tree() {
 }
 
 #[tokio::test]
+async fn repeating_a_delegate_cancel_refreshes_its_saved_patch_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = "#version codex-cli 0.177.4\n#write made.txt=partial work\n#hang\n";
+    let mut server = Server::start(dir.path(), &claude_script(), codex, &[]).await;
+    let (running, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "write a note and wait", "backend": "codex", "wait_seconds": 0}),
+        )
+        .await;
+    assert!(!is_error, "{running}");
+    let id = running["job"]["id"].as_str().unwrap();
+    let relative_worktree = format!("state/worktrees/{id}");
+    assert_eq!(
+        server
+            .wait_for_file(&format!("{relative_worktree}/made.txt"))
+            .await,
+        "partial work\n"
+    );
+    let (cancelled, is_error, _) = server
+        .call("secondo_job_cancel", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{cancelled}");
+    assert_eq!(cancelled["job"]["state"], "cancelled");
+    let branch = cancelled["result"]["branch"].as_str().unwrap();
+    assert_eq!(
+        git(&work, &["show", &format!("{branch}:made.txt")]),
+        "partial work\n"
+    );
+    assert!(!dir.path().join(relative_worktree).exists());
+
+    let state = dir.path().join("state");
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute("UPDATE jobs SET finished_at = 1 WHERE id = ?1", [id])
+        .unwrap();
+    let sup =
+        secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state.clone())).unwrap();
+    assert_eq!(
+        sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO)
+            .branches_deleted,
+        1
+    );
+    std::fs::remove_file(state.join("jobs").join(id).join("diff.patch")).unwrap();
+    let (retrieved, is_error, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert_eq!(code_of(&retrieved, is_error), "job_cancelled");
+    assert!(retrieved["result"]["take"].is_null(), "{retrieved}");
+    assert!(retrieved["result"]["diff"].is_null(), "{retrieved}");
+
+    let (repeated, is_error, _) = server
+        .call("secondo_job_cancel", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{repeated}");
+    assert_eq!(repeated["ok"], true);
+    assert_eq!(repeated["job"]["state"], "cancelled");
+    assert!(repeated["error"].is_null(), "{repeated}");
+    assert_eq!(repeated["result"], retrieved["result"], "{repeated}");
+    assert_eq!(repeated["warnings"], retrieved["warnings"], "{repeated}");
+    server.close().await;
+}
+
+#[tokio::test]
 async fn closing_stdin_cancels_running_jobs() {
     let dir = tempfile::tempdir().unwrap();
     let mut server = Server::start(dir.path(), "#child\n#hang\n", &codex_script(), &[]).await;
@@ -852,6 +917,72 @@ async fn review_returns_findings_and_removes_the_worktree() {
 }
 
 #[tokio::test]
+async fn review_reports_model_coverage_gaps_separately_from_prepared_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    std::fs::write(work.join("tests.txt"), "a test case\n").unwrap();
+    git(&work, &["add", "--", "notes.txt", "tests.txt"]);
+    let gaps = json!([
+        {"path": "notes.txt", "status": "partial", "reason": "Read the changed line only"},
+        {"path": "tests.txt", "status": "unexamined", "reason": "Time limit"},
+    ]);
+    let findings = json!({
+        "verdict": "approve",
+        "summary": "The part I inspected looks consistent.",
+        "findings": [],
+        "coverage_gaps": gaps,
+    });
+    let claude = format!(
+        "#version 2.1.353 (Claude Code)\n{}\n",
+        json!({"type": "result", "subtype": "success", "is_error": false, "structured_output": findings})
+    );
+    let codex = format!(
+        "#version codex-cli 0.177.4\n{}\n{}\n",
+        json!({"type": "item.completed", "item": {"type": "agent_message",
+            "phase": "final_answer", "text": findings.to_string()}}),
+        json!({"type": "turn.completed"})
+    );
+    let mut server = Server::start(dir.path(), &claude, &codex, &[]).await;
+    for backend in ["claude", "codex"] {
+        let (reply, _) = server
+            .request(
+                "tools/call",
+                json!({"name": "secondo_review", "arguments": {"backend": backend, "target": "staged"}}),
+            )
+            .await;
+        let envelope = &reply["structuredContent"];
+        assert_eq!(envelope["ok"], true, "{envelope}");
+        let result = &envelope["result"];
+        assert_eq!(result["verdict"], "approve");
+        assert_eq!(
+            result["coverage"]["files_reviewed"],
+            json!(["notes.txt", "tests.txt"])
+        );
+        assert_eq!(result["coverage"]["files_skipped"], json!([]));
+        assert_eq!(result["coverage"]["truncated"], false);
+        assert_eq!(result["coverage_gaps"], gaps);
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("The prepared diff includes changes from 2 files."),
+            "{text}"
+        );
+        assert!(text.contains("Reviewer-reported coverage gaps"), "{text}");
+        assert!(
+            text.contains("`tests.txt` (unexamined). Time limit"),
+            "{text}"
+        );
+        let (stored, _, _) = server
+            .call(
+                "secondo_job_result",
+                json!({"job_id": envelope["job"]["id"]}),
+            )
+            .await;
+        assert_eq!(stored["result"], *result);
+    }
+    server.close().await;
+}
+
+#[tokio::test]
 async fn working_tree_snapshots_keep_unstaged_case_only_renames() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
@@ -1158,6 +1289,116 @@ async fn an_unparseable_review_keeps_its_coverage() {
 }
 
 #[tokio::test]
+async fn malformed_findings_are_raw_without_a_structured_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let malformed = json!({"verdict": "approve", "summary": "Malformed reply", "findings": null});
+    let claude = format!(
+        "#version 2.1.353 (Claude Code)\n{}\n",
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": "",
+            "structured_output": malformed})
+    );
+    let unknown_verdict =
+        json!({"verdict": "pending", "summary": "Malformed reply", "findings": []});
+    let codex = format!(
+        "#version codex-cli 0.177.4\n{}\n{}\n",
+        json!({"type": "item.completed", "item": {"type": "agent_message",
+            "phase": "final_answer", "text": unknown_verdict.to_string()}}),
+        json!({"type": "turn.completed"})
+    );
+    let mut server = Server::start(dir.path(), &claude, &codex, &[]).await;
+    for (tool, arguments, raw) in [
+        ("secondo_review", json!({"backend": "claude"}), malformed),
+        (
+            "secondo_challenge",
+            json!({"backend": "codex", "subject": {"target": "working_tree"}}),
+            unknown_verdict,
+        ),
+    ] {
+        let (reply, _) = server
+            .request("tools/call", json!({"name": tool, "arguments": arguments}))
+            .await;
+        let envelope = &reply["structuredContent"];
+        assert_eq!(envelope["ok"], true, "{envelope}");
+        assert!(envelope["result"].get("verdict").is_none(), "{envelope}");
+        assert_eq!(
+            envelope["result"]["coverage"]["files_reviewed"],
+            json!(["notes.txt"])
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(envelope["raw"].as_str().unwrap()).unwrap(),
+            raw
+        );
+        assert!(
+            envelope["warnings"]
+                .to_string()
+                .contains("output_unparseable"),
+            "{envelope}"
+        );
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("Verdict:"), "{text}");
+    }
+    server.close().await;
+}
+
+#[tokio::test]
+async fn a_backend_error_keeps_prepared_coverage_without_adding_findings() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    std::fs::write(work.join("extra.txt"), "extra input\n").unwrap();
+    let claude = format!(
+        "#version 2.1.353 (Claude Code)\n{}\n#exit 1\n",
+        json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+            "result": "synthetic backend failure"})
+    );
+    let codex = format!(
+        "#version codex-cli 0.177.4\n{}\n#exit 1\n",
+        json!({"type": "turn.failed", "error": {"message": "synthetic backend failure"}})
+    );
+    let mut server = Server::start(dir.path(), &claude, &codex, &[]).await;
+    for backend in ["claude", "codex"] {
+        for (tool, arguments) in [
+            ("secondo_review", json!({"backend": backend})),
+            (
+                "secondo_challenge",
+                json!({"backend": backend, "subject": {"target": "working_tree"}}),
+            ),
+        ] {
+            let (reply, _) = server
+                .request("tools/call", json!({"name": tool, "arguments": arguments}))
+                .await;
+            let envelope = &reply["structuredContent"];
+            assert_eq!(reply["isError"], true, "{envelope}");
+            assert_eq!(envelope["job"]["state"], "failed", "{envelope}");
+            assert_eq!(envelope["error"]["code"], "backend_failed", "{envelope}");
+            let result = &envelope["result"];
+            assert_eq!(
+                result["coverage"]["files_reviewed"],
+                json!(["extra.txt", "notes.txt"]),
+                "{envelope}"
+            );
+            assert!(
+                result.get("verdict").is_none() && result.get("findings").is_none(),
+                "{result}"
+            );
+            let text = reply["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.contains("The prepared diff includes changes from 2 files."),
+                "{text}"
+            );
+            let (stored, _, _) = server
+                .call(
+                    "secondo_job_result",
+                    json!({"job_id": envelope["job"]["id"]}),
+                )
+                .await;
+            assert_eq!(stored["result"], *result);
+        }
+    }
+    server.close().await;
+}
+
+#[tokio::test]
 async fn config_native_falls_back_to_claude_when_codex_is_missing() {
     let dir = tempfile::tempdir().unwrap();
     work_repo(dir.path());
@@ -1265,6 +1506,43 @@ async fn native_review_runs_codex_exec_review_on_the_snapshot() {
             .contains("the default backend claude was not used"),
         "{envelope}"
     );
+    server.close().await;
+}
+
+#[tokio::test]
+async fn native_review_skips_resolving_unused_context() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n{CODEX_NATIVE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+
+    for (field, value, expected_error) in [
+        ("context_paths", json!(["missing.txt"]), "invalid_argument"),
+        ("from_job", json!("j-deadbeef"), "job_not_found"),
+    ] {
+        let mut input = json!({"backend": "codex", "native": true});
+        input[field] = value;
+        let (review, is_error, _) = server.call("secondo_review", input.clone()).await;
+        assert!(!is_error, "native review with {field}: {review}");
+        assert_eq!(review["result"]["reviewer"], "codex exec review");
+        assert!(review["warnings"].to_string().contains("were not passed"));
+
+        input["native"] = json!(false);
+        let (review, is_error, _) = server.call("secondo_review", input).await;
+        assert!(is_error, "prompt-based review with {field}: {review}");
+        assert_eq!(review["error"]["code"], expected_error);
+    }
+
+    std::fs::write(dir.path().join("config.toml"), "[review]\nnative = true\n").unwrap();
+    let (review, is_error, _) = server
+        .call(
+            "secondo_review",
+            json!({"backend": "codex", "context_paths": ["missing.txt"], "from_job": "j-deadbeef"}),
+        )
+        .await;
+    assert!(!is_error, "configured native review: {review}");
+    assert_eq!(review["result"]["reviewer"], "codex exec review");
+    assert!(review["warnings"].to_string().contains("were not passed"));
     server.close().await;
 }
 
@@ -1501,6 +1779,105 @@ async fn from_job_and_context_paths_reach_the_prompt() {
 }
 
 #[tokio::test]
+async fn context_file_budget_omissions_reach_the_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let work = dir.path().join("work");
+    let full = "x".repeat(256 * 1024);
+    std::fs::write(work.join("plan.txt"), format!("{full}\nFinal condition\n")).unwrap();
+    for path in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(work.join(path), &full).unwrap();
+    }
+    std::fs::write(work.join("notes.txt"), "Extra notes\n").unwrap();
+
+    let (result, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({
+                "question": "Review the supplied plan and notes",
+                "backend": "claude",
+                "context_paths": ["plan.txt", "a.txt", "b.txt", "c.txt", "notes.txt"]
+            }),
+        )
+        .await;
+    assert!(!is_error, "{result}");
+    let clipped = "context_paths: plan.txt was cut at 256 KiB";
+    let skipped = "context_paths: notes.txt left out; the files passed the 1 MiB total";
+    assert_eq!(result["warnings"], json!([clipped, skipped]));
+
+    let prompt = server.file("secondo-fake-claude.stdin").unwrap();
+    assert!(
+        prompt.contains(&format!("--- end of plan.txt ---\n[{clipped}]")),
+        "the backend should be told that plan.txt was clipped"
+    );
+    assert!(
+        prompt.contains(&format!("[{skipped}]")),
+        "the backend should be told that notes.txt was skipped"
+    );
+    assert!(!prompt.contains("Final condition"));
+    assert!(!prompt.contains("Extra notes"));
+    server.close().await;
+}
+
+#[tokio::test]
+async fn from_job_refreshes_a_pruned_delegate_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n#write made.txt=delegated\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (delegate, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "add a file", "backend": "codex", "include_uncommitted": false}),
+        )
+        .await;
+    assert!(!is_error, "{delegate}");
+    let id = delegate["job"]["id"].as_str().unwrap();
+    let state = dir.path().join("state");
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute("UPDATE jobs SET finished_at = 1 WHERE id = ?1", [id])
+        .unwrap();
+    let patch = state.join("jobs").join(id).join("diff.patch");
+    let sup = secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state)).unwrap();
+    assert_eq!(
+        sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO)
+            .branches_deleted,
+        1
+    );
+
+    let input = json!({"question": "summarize the job", "backend": "claude", "from_job": id});
+    let (first, is_error, _) = server.call("secondo_ask", input.clone()).await;
+    assert!(!is_error, "{first}");
+    let prompt = server.file("secondo-fake-claude.stdin").unwrap();
+    assert!(prompt.contains("diff.patch"), "{prompt}");
+
+    std::fs::remove_file(patch).unwrap();
+    let (current, is_error, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{current}");
+    assert!(current["result"]["diff"].is_null(), "{current}");
+    assert!(current["result"]["take"].is_null(), "{current}");
+
+    let (second, is_error, _) = server.call("secondo_ask", input).await;
+    assert!(!is_error, "{second}");
+    let prompt = server.file("secondo-fake-claude.stdin").unwrap();
+    assert!(
+        prompt.contains("Result of an earlier secondo job"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("saved patch is unavailable"), "{prompt}");
+    assert!(!prompt.contains("take the diff instead"), "{prompt}");
+    assert!(!prompt.contains("diff.patch"), "{prompt}");
+    assert!(
+        !prompt.contains(&format!("secondo://jobs/{id}/diff")),
+        "{prompt}"
+    );
+    server.close().await;
+}
+
+#[tokio::test]
 async fn user_config_sets_backend_and_model_defaults() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -1554,12 +1931,11 @@ async fn extra_args_need_the_user_opt_in() {
     let call = json!({"question": "q", "backend": "codex", "extra_args": ["--oss"]});
     let (envelope, is_error, _) = server.call("secondo_ask", call.clone()).await;
     assert!(is_error);
-    assert!(
-        envelope["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("allow_extra_args")
-    );
+    // The refusal sends the caller to the user, not to secondo_config (#585).
+    let message = envelope["error"]["message"].as_str().unwrap();
+    assert!(message.contains("allow_extra_args"), "{message}");
+    assert!(message.contains("ask the user"), "{message}");
+    assert!(!message.contains("; set `allow_extra_args"), "{message}");
 
     // A repository file cannot opt in.
     std::fs::write(
@@ -1595,6 +1971,11 @@ fn hook(dir: &Path, host: &str, event: &Value, extra_env: &[(&str, &str)]) -> (S
         .args(["hook", "--host", host])
         .env("SECONDO_STATE_DIR", dir.join("state"))
         .env("SECONDO_CONFIG", dir.join("config.toml"))
+        // The hosts' plugin installs: never the real ones.
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude-home"))
+        .env("CODEX_HOME", dir.join("codex-home"))
+        .env_remove("PLUGIN_ROOT")
+        .env_remove("CLAUDE_PLUGIN_ROOT")
         .env_remove("SECONDO_DEPTH")
         .env_remove("SECONDO_DISABLE")
         .stdin(Stdio::piped())
@@ -1788,6 +2169,80 @@ fn hooks_exit_zero_and_never_create_state() {
     child.stdin.take().unwrap().write_all(b"{not json").unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success() && out.stdout.is_empty());
+}
+
+/// A session start says when the plugin the host loaded does not match the
+/// binary, with no state database and whatever the hook settings say, and
+/// says nothing when they match, after compaction or at depth 1.
+#[test]
+fn session_start_says_when_the_plugin_does_not_match() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("work")).unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[hooks]\nsession = false\ninbox = false\n",
+    )
+    .unwrap();
+    let root = dir.path().join("plugin");
+    std::fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(root.join(".codex-plugin")).unwrap();
+    let manifest = |version: &str| {
+        for d in [".claude-plugin", ".codex-plugin"] {
+            std::fs::write(
+                root.join(d).join("plugin.json"),
+                format!(r#"{{"name":"secondo","version":"{version}"}}"#),
+            )
+            .unwrap();
+        }
+    };
+    let start = |source: &str| {
+        json!({
+            "session_id": "s-1",
+            "cwd": dir.path().join("work"),
+            "hook_event_name": "SessionStart",
+            "source": source
+        })
+    };
+    let root_env = root.to_str().unwrap();
+    manifest("0.0.1");
+    for (host, var) in [("claude", "CLAUDE_PLUGIN_ROOT"), ("codex", "PLUGIN_ROOT")] {
+        let (out, ok) = hook(dir.path(), host, &start("startup"), &[(var, root_env)]);
+        assert!(ok, "{out}");
+        let v: Value = serde_json::from_str(out.trim()).unwrap();
+        let shown = v["systemMessage"].as_str().unwrap();
+        assert!(shown.contains("plugin version 0.0.1 differs"), "{shown}");
+        assert!(
+            shown.contains(&format!("secondo plugin install --host {host}")),
+            "{shown}"
+        );
+        let told = context(&out);
+        assert!(told.contains("offer to run the fix"), "{told}");
+        assert!(told.contains("unless they say yes"), "{told}");
+    }
+    assert!(!dir.path().join("state").exists(), "the hook created state");
+    let (out, _) = hook(
+        dir.path(),
+        "claude",
+        &start("compact"),
+        &[("CLAUDE_PLUGIN_ROOT", root_env)],
+    );
+    assert_eq!(out, "");
+    let (out, _) = hook(
+        dir.path(),
+        "claude",
+        &start("startup"),
+        &[("CLAUDE_PLUGIN_ROOT", root_env), ("SECONDO_DEPTH", "1")],
+    );
+    assert_eq!(out, "");
+    // The release's own version, as the GitHub marketplace serves it.
+    manifest(env!("CARGO_PKG_VERSION"));
+    let (out, _) = hook(
+        dir.path(),
+        "claude",
+        &start("resume"),
+        &[("CLAUDE_PLUGIN_ROOT", root_env)],
+    );
+    assert_eq!(out, "");
 }
 
 #[tokio::test]
@@ -2138,6 +2593,7 @@ async fn a_branch_made_before_the_server_died_gets_its_patch_and_result() {
     assert!(patch.contains("+partial work"), "{patch}");
 
     // An older recovered result has no recorded commit to pin its take to.
+    let pinned_take = take[0].clone();
     let legacy_take = take[0]
         .as_str()
         .unwrap()
@@ -2160,7 +2616,152 @@ async fn a_branch_made_before_the_server_died_gets_its_patch_and_result() {
             .contains("take commands follow the current branch tip"),
         "{legacy}"
     );
+
+    // Restore the pinned take in the saved result, then expire its commit
+    // while leaving a branch with the same name at a different tip.
+    envelope["result"]["take"][0] = pinned_take;
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET envelope = ?1 WHERE id = ?2",
+            [envelope.to_string(), id.clone()],
+        )
+        .unwrap();
+    git(&work, &["branch", "-f", &branch, "HEAD"]);
+    git(
+        &work,
+        &[
+            "reflog",
+            "expire",
+            "--expire=now",
+            "--expire-unreachable=now",
+            "--all",
+        ],
+    );
+    git(&work, &["gc", "-q", "--prune=now"]);
+    let (expired, _, _) = third
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert_eq!(
+        expired["result"]["take_uses_saved_patch"], true,
+        "{expired}"
+    );
+    assert_eq!(expired["result"]["branch"], Value::Null, "{expired}");
+    assert_eq!(expired["result"]["diff"], envelope["result"]["diff"]);
+    assert_eq!(
+        git(&work, &["rev-parse", &branch]),
+        git(&work, &["rev-parse", "HEAD"])
+    );
+    let patch_path = state.join("jobs").join(&id).join("diff.patch");
+    git(&work, &["apply", "--check", patch_path.to_str().unwrap()]);
+
+    std::fs::write(&patch_path, "").unwrap();
+    let (incomplete, _, _) = third
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert_eq!(incomplete["result"]["take"], Value::Null, "{incomplete}");
+    assert_eq!(incomplete["result"]["diff"], Value::Null, "{incomplete}");
+    assert!(
+        incomplete["warnings"]
+            .to_string()
+            .contains("unavailable or incomplete"),
+        "{incomplete}"
+    );
     third.close().await;
+}
+
+#[tokio::test]
+async fn a_recovered_delegate_offers_its_patch_after_the_starting_snapshot_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex =
+        format!("#version codex-cli 0.177.4\n#write made.txt=recovered edit\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (mut envelope, is_error, _) = server
+        .call("secondo_delegate", json!({"task": "add a file"}))
+        .await;
+    assert!(!is_error, "{envelope}");
+    let id = envelope["job"]["id"].as_str().unwrap().to_string();
+    let branch = envelope["result"]["branch"].as_str().unwrap().to_string();
+    let base = envelope["result"]["base"].as_str().unwrap().to_string();
+    assert_eq!(envelope["result"]["includes_uncommitted"], true);
+
+    // Recreate the same result tree on a different parent, as if the
+    // branch moved before collection and recovery recorded that tip.
+    let other = dir.path().join("other");
+    git(
+        &work,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            other.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    std::fs::copy(work.join("notes.txt"), other.join("notes.txt")).unwrap();
+    std::fs::write(other.join("made.txt"), "recovered edit\n").unwrap();
+    git(&other, &["add", "-A"]);
+    git(&other, &["commit", "-qm", "replacement result"]);
+    let head = git(&other, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&work, &["branch", "-f", &branch, &head]);
+    git(&work, &["worktree", "remove", other.to_str().unwrap()]);
+
+    let take = envelope["result"]["take"][0]
+        .as_str()
+        .unwrap()
+        .replace(envelope["result"]["commit"].as_str().unwrap(), &head);
+    envelope["result"]["commit"] = Value::Null;
+    envelope["result"]["take"] = json!([take]);
+    let state = dir.path().join("state");
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET envelope = ?1 WHERE id = ?2",
+            [envelope.to_string(), id.clone()],
+        )
+        .unwrap();
+
+    git(
+        &work,
+        &[
+            "reflog",
+            "expire",
+            "--expire=now",
+            "--expire-unreachable=now",
+            "--all",
+        ],
+    );
+    git(&work, &["gc", "-q", "--prune=now"]);
+    assert_eq!(git(&work, &["rev-parse", &branch]).trim(), head);
+    assert!(
+        !std::process::Command::new("git")
+            .args(["cat-file", "-e", &base])
+            .current_dir(&work)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let (result, _, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert_eq!(result["result"]["take_uses_saved_patch"], true, "{result}");
+    assert_eq!(result["result"]["branch"], branch, "{result}");
+    assert!(
+        result["warnings"].to_string().contains("starting commit"),
+        "{result}"
+    );
+    assert!(
+        result["result"]["take_note"]
+            .as_str()
+            .unwrap()
+            .contains("uncommitted changes")
+    );
+    let patch = state.join("jobs").join(&id).join("diff.patch");
+    git(&work, &["apply", "--check", patch.to_str().unwrap()]);
+    server.close().await;
 }
 
 #[cfg(unix)]
@@ -2327,6 +2928,14 @@ async fn sandbox_inherit_only_in_a_snapshot_and_no_write_sandboxes() {
         assert_eq!(envelope["error"]["code"], "invalid_argument", "{sandbox}");
         let message = envelope["error"]["message"].as_str().unwrap();
         assert!(message.contains(words), "{message}");
+        // A read-only tool does not ask for an opt-in it cannot use.
+        assert!(!message.contains("ask the user"), "{message}");
+        if sandbox == "full" {
+            assert!(
+                message.contains("only for secondo_delegate") && message.contains("read-only"),
+                "{message}"
+            );
+        }
     }
     assert_eq!(
         worktrees_left(dir.path()),
@@ -3954,16 +4563,30 @@ async fn delegate_result_offers_the_saved_patch_after_the_collected_commit_expir
     );
 
     let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
-    let (retrieved, is_error, _) = server
-        .call("secondo_job_result", json!({"job_id": id}))
+    let (reply, _) = server
+        .request(
+            "tools/call",
+            json!({"name": "secondo_job_result", "arguments": {"job_id": id}}),
+        )
         .await;
-    assert!(!is_error, "{retrieved}");
+    let retrieved = &reply["structuredContent"];
+    assert_eq!(retrieved["ok"], true, "{retrieved}");
     let result = &retrieved["result"];
     assert_eq!(result["branch"], branch);
     assert_eq!(result["commit"], commit);
+    assert_eq!(result["take_uses_saved_patch"], true);
     assert_eq!(result["take"].as_array().unwrap().len(), 1, "{result}");
     assert!(result["take"][0].as_str().unwrap().contains("diff.patch"));
     assert!(result["take_note"].as_str().unwrap().contains(first_id));
+    let text = reply["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains(&format!("Diff since job `{first_id}`:")),
+        "{text}"
+    );
+    assert!(
+        text.contains("apply this continuation's saved patch"),
+        "{text}"
+    );
     assert!(
         retrieved["warnings"]
             .to_string()
@@ -4007,12 +4630,32 @@ async fn delegate_result_offers_the_saved_patch_after_the_collected_commit_expir
         "second pass"
     );
     assert_eq!(git(&work, &["status", "--porcelain"]), "");
+
+    // Moving the Git directory leaves the same checkout available.
+    git(
+        &work,
+        &["worktree", "remove", "--force", apply_in.to_str().unwrap()],
+    );
+    let moved_git = dir.path().join("relocated git directory");
+    git(
+        &work,
+        &["init", "--separate-git-dir", moved_git.to_str().unwrap()],
+    );
+    assert!(!Path::new(result["repository"].as_str().unwrap()).is_dir());
+    let (relocated, is_error, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{relocated}");
+    assert_eq!(relocated["result"], retrieved["result"], "{relocated}");
+    assert_eq!(relocated["warnings"], retrieved["warnings"]);
+
     std::fs::remove_file(patch).unwrap();
     let (no_patch, is_error, _) = server
         .call("secondo_job_result", json!({"job_id": id}))
         .await;
     assert!(!is_error, "{no_patch}");
     assert!(no_patch["result"]["take"].is_null(), "{no_patch}");
+    assert!(no_patch["result"]["diff"].is_null(), "{no_patch}");
     assert!(
         no_patch["warnings"]
             .to_string()
@@ -4163,6 +4806,201 @@ async fn an_oversized_diff_is_an_error_not_a_partial_patch() {
 }
 
 #[tokio::test]
+async fn delegate_keeps_its_git_handoff_when_the_patch_cannot_be_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!(
+        "#version codex-cli 0.177.4\n#write saved-note.txt=synthetic edit\n#sleep 2000\n{CODEX_FIXTURE}"
+    );
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (started, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "add a note", "backend": "codex", "include_uncommitted": false, "wait_seconds": 0}),
+        )
+        .await;
+    assert!(!is_error, "{started}");
+    let id = started["job"]["id"].as_str().unwrap();
+    let patch = dir
+        .path()
+        .join("state")
+        .join("jobs")
+        .join(id)
+        .join("diff.patch");
+    std::fs::create_dir(&patch).unwrap();
+
+    let (finished, is_error, _) = server
+        .call(
+            "secondo_job_result",
+            json!({"job_id": id, "wait_seconds": 10}),
+        )
+        .await;
+    assert!(!is_error, "{finished}");
+    let branch = format!("secondo/{id}");
+    let commit = git(&work, &["rev-parse", "--verify", &branch]);
+    let commit = commit.trim();
+    assert_eq!(
+        git(&work, &["show", &format!("{commit}:saved-note.txt")]).trim(),
+        "synthetic edit"
+    );
+    let result = &finished["result"];
+    assert_eq!(result["branch"], branch, "{finished}");
+    assert_eq!(result["commit"], commit);
+    assert_eq!(result["changed_files"], json!(["saved-note.txt"]));
+    let base = result["base"].as_str().unwrap();
+    assert_eq!(
+        result["take"][0],
+        format!("git cherry-pick {base}..{commit}")
+    );
+    assert_eq!(result["diff"], Value::Null);
+    assert_eq!(result["diff_bytes"], 0);
+    assert!(
+        finished["warnings"]
+            .to_string()
+            .contains("could not save the delegate patch"),
+        "{finished}"
+    );
+
+    // An empty file left by a failed write is not a complete saved patch.
+    std::fs::remove_dir(&patch).unwrap();
+    std::fs::write(&patch, "").unwrap();
+    let response = server
+        .raw_request(
+            "resources/read",
+            json!({"uri": format!("secondo://jobs/{id}/diff")}),
+        )
+        .await;
+    assert_eq!(response["error"]["code"], -32602, "{response}");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn a_delegate_diff_is_unavailable_until_collection_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let codex = "#version codex-cli 0.177.4\n#write first.txt=first edit\n#write second.txt=second edit\n#hang\n";
+    let mut server = Server::start(dir.path(), &claude_script(), codex, &[]).await;
+    let (running, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "add two notes", "backend": "codex", "include_uncommitted": false, "wait_seconds": 0}),
+        )
+        .await;
+    assert!(!is_error, "{running}");
+    assert_eq!(running["job"]["state"], "running");
+    let id = running["job"]["id"].as_str().unwrap();
+    server
+        .wait_for_file(&format!("state/worktrees/{id}/second.txt"))
+        .await;
+
+    // Model the first complete file diff reaching disk before collection ends.
+    let partial = "diff --git a/first.txt b/first.txt\nnew file mode 100644\n--- /dev/null\n+++ b/first.txt\n@@ -0,0 +1 @@\n+first edit\n";
+    std::fs::write(
+        dir.path().join(format!("state/jobs/{id}/diff.patch")),
+        partial,
+    )
+    .unwrap();
+    let uri = json!({"uri": format!("secondo://jobs/{id}/diff")});
+    let premature = server.raw_request("resources/read", uri.clone()).await;
+    assert_eq!(premature["error"]["code"], -32602, "{premature}");
+
+    // Cancellation collects the work the fake backend already wrote.
+    let (cancelled, is_error, _) = server
+        .call("secondo_job_cancel", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{cancelled}");
+    assert_eq!(cancelled["job"]["state"], "cancelled");
+    let (complete, _) = server.request("resources/read", uri).await;
+    let diff = complete["contents"][0]["text"].as_str().unwrap();
+    assert!(
+        diff.contains("+first edit") && diff.contains("+second edit"),
+        "{diff}"
+    );
+    server.close().await;
+}
+
+#[tokio::test]
+async fn a_truncated_saved_delegate_diff_is_neither_served_nor_offered_for_take() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    git(&work, &["restore", "--", "notes.txt"]);
+    std::fs::write(work.join("second.txt"), "second seed\n").unwrap();
+    git(&work, &["add", "--", "second.txt"]);
+    git(&work, &["commit", "-qm", "second file"]);
+    let codex = format!(
+        "#version codex-cli 0.177.4\n#write notes.txt=first edit\n#write second.txt=second edit\n{CODEX_FIXTURE}"
+    );
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (original, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "edit both files", "backend": "codex", "include_uncommitted": false}),
+        )
+        .await;
+    assert!(!is_error, "{original}");
+    let id = original["job"]["id"].as_str().unwrap();
+    let state = dir.path().join("state");
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute("UPDATE jobs SET finished_at = 1 WHERE id = ?1", [id])
+        .unwrap();
+    let patch = state.join("jobs").join(id).join("diff.patch");
+    let sup = secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state)).unwrap();
+    assert_eq!(
+        sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO)
+            .branches_deleted,
+        1
+    );
+    let (pruned, is_error, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{pruned}");
+    assert!(pruned["result"]["branch"].is_null(), "{pruned}");
+    assert_eq!(pruned["result"]["take_uses_saved_patch"], true);
+
+    let complete = std::fs::read_to_string(&patch).unwrap();
+    let (first_diff, _) = complete.split_once("\ndiff --git ").unwrap();
+    let shorter = format!("{first_diff}\n");
+    std::fs::write(&patch, &shorter).unwrap();
+    // A syntactically valid patch can still omit an entire file.
+    git(&work, &["apply", "--check", patch.to_str().unwrap()]);
+    let uri = &pruned["result"]["diff"];
+    let response = server
+        .raw_request("resources/read", json!({"uri": uri}))
+        .await;
+    assert!(response.get("result").is_none(), "{response}");
+    assert_eq!(response["error"]["code"], -32602, "{response}");
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!(
+            "expected {} bytes, found {}",
+            complete.len(),
+            shorter.len()
+        )),
+        "{message}"
+    );
+    let (incomplete, is_error, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert!(!is_error, "{incomplete}");
+    assert!(incomplete["result"]["take"].is_null(), "{incomplete}");
+    assert!(incomplete["result"]["diff"].is_null(), "{incomplete}");
+    assert!(
+        incomplete["warnings"].to_string().contains("incomplete"),
+        "{incomplete}"
+    );
+
+    std::fs::write(&patch, &complete).unwrap();
+    let (read, _) = server.request("resources/read", json!({"uri": uri})).await;
+    assert_eq!(read["contents"][0]["text"], complete);
+    let (restored, _, _) = server
+        .call("secondo_job_result", json!({"job_id": id}))
+        .await;
+    assert_eq!(restored, pruned);
+    server.close().await;
+}
+
+#[tokio::test]
 async fn a_non_utf8_diff_reports_where_to_find_the_original_patch() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
@@ -4205,6 +5043,63 @@ async fn a_non_utf8_diff_reports_where_to_find_the_original_patch() {
         "{message}"
     );
     assert_eq!(std::fs::read(&path).unwrap(), patch);
+    server.close().await;
+}
+
+#[tokio::test]
+async fn untruncated_review_and_challenge_diffs_must_match_the_recorded_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let second = work.join("second.txt");
+    std::fs::write(&second, "second seed\n").unwrap();
+    git(&work, &["add", "--", "second.txt"]);
+    git(&work, &["commit", "-qm", "second file"]);
+    std::fs::write(&second, "second edit\n").unwrap();
+    let claude = format!("#version 2.1.353 (Claude Code)\n{CLAUDE_REVIEW}");
+    let mut server = Server::start(dir.path(), &claude, &codex_script(), &[]).await;
+
+    for (tool, arguments) in [
+        (
+            "secondo_review",
+            json!({"backend": "claude", "target": "working_tree"}),
+        ),
+        (
+            "secondo_challenge",
+            json!({"backend": "claude", "subject": {"target": "working_tree"}}),
+        ),
+    ] {
+        let (envelope, is_error, _) = server.call(tool, arguments).await;
+        assert!(!is_error, "{tool}: {envelope}");
+        let coverage = &envelope["result"]["coverage"];
+        assert_eq!(coverage["truncated"], false, "{coverage}");
+        assert_eq!(
+            coverage["files_reviewed"],
+            json!(["notes.txt", "second.txt"])
+        );
+        let id = envelope["job"]["id"].as_str().unwrap();
+        let uri = format!("secondo://jobs/{id}/diff");
+        let patch = dir.path().join("state/jobs").join(id).join("diff.patch");
+        let complete = std::fs::read_to_string(&patch).unwrap();
+        assert_eq!(coverage["diff_bytes"], complete.len());
+        let (first, _) = complete.split_once("\ndiff --git ").unwrap();
+        std::fs::write(&patch, format!("{first}\n")).unwrap();
+
+        let response = server
+            .raw_request("resources/read", json!({"uri": uri}))
+            .await;
+        assert!(response.get("result").is_none(), "{tool}: {response}");
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("recorded size"),
+            "{response}"
+        );
+        std::fs::write(patch, &complete).unwrap();
+        let (restored, _) = server.request("resources/read", json!({"uri": uri})).await;
+        assert_eq!(restored["contents"][0]["text"], complete);
+    }
     server.close().await;
 }
 
@@ -4847,6 +5742,57 @@ async fn cleanup_removes_leftover_worktrees_and_expired_branches() {
     server.close().await;
 }
 
+#[tokio::test]
+async fn cleanup_keeps_an_expired_delegate_branch_until_its_patch_is_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=delegated\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (envelope, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "edit the note", "backend": "codex", "include_uncommitted": false}),
+        )
+        .await;
+    assert!(!is_error, "{envelope}");
+    let id = envelope["job"]["id"].as_str().unwrap();
+    let result = &envelope["result"];
+    let branch = result["branch"].as_str().unwrap();
+    let commit = result["commit"].as_str().unwrap();
+    server.close().await;
+
+    let state = dir.path().join("state");
+    rusqlite::Connection::open(state.join("state.db"))
+        .unwrap()
+        .execute("UPDATE jobs SET finished_at = 1 WHERE id = ?1", [id])
+        .unwrap();
+    let patch = state.join("jobs").join(id).join("diff.patch");
+    let original = std::fs::read(&patch).unwrap();
+    assert_eq!(result["diff_bytes"], original.len());
+    std::fs::remove_file(&patch).unwrap();
+    let sup = secondo_core::Supervisor::open(secondo_core::SupervisorConfig::new(state)).unwrap();
+
+    for contents in [None, Some(&original[..original.len() - 1])] {
+        if let Some(contents) = contents {
+            std::fs::write(&patch, contents).unwrap();
+        }
+        let cleanup = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
+        assert_eq!(cleanup.branches_deleted, 0, "{cleanup:?}");
+        assert_eq!(cleanup.branches_kept, 1, "{cleanup:?}");
+        assert_eq!(git(&work, &["rev-parse", branch]).trim(), commit);
+        let stored = sup.record(id).unwrap().envelope.unwrap().result.unwrap();
+        assert_eq!(stored, *result);
+    }
+
+    std::fs::write(&patch, original).unwrap();
+    let cleanup = sup.cleanup_with(Some(Duration::ZERO), Duration::ZERO);
+    assert_eq!(cleanup.branches_deleted, 1, "{cleanup:?}");
+    assert!(git(&work, &["branch", "--list", branch]).trim().is_empty());
+    let stored = sup.record(id).unwrap().envelope.unwrap().result.unwrap();
+    assert!(stored["branch"].is_null(), "{stored}");
+    assert_eq!(stored["take_uses_saved_patch"], true);
+}
+
 #[cfg(any(unix, windows))]
 #[tokio::test]
 async fn pruned_take_applies_the_relocated_patch_from_a_subdirectory() {
@@ -5397,6 +6343,72 @@ async fn a_continuation_that_saved_no_session_leaves_the_chain_open() {
 }
 
 #[tokio::test]
+async fn a_retry_without_a_session_starts_from_the_collected_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n#write first.txt=first edit\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (initial, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "add a file", "include_uncommitted": false}),
+        )
+        .await;
+    assert!(!is_error, "{initial}");
+    let script = dir.path().join("secondo-fake-codex.script");
+    std::fs::write(
+        &script,
+        "#version codex-cli 0.177.4\n#write saved.txt=partial edit\n#exit 3\n",
+    )
+    .unwrap();
+    let (failed, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "add a second file", "continue_from": initial["job"]["id"]}),
+        )
+        .await;
+    assert!(is_error, "{failed}");
+    assert!(failed["job"]["session"].is_null(), "{failed}");
+    let commit = failed["result"]["commit"].as_str().unwrap();
+    let branch = failed["result"]["branch"].as_str().unwrap();
+    assert_eq!(
+        git(&work, &["show", &format!("{commit}:saved.txt")]),
+        "partial edit\n"
+    );
+
+    // The follow-up should use the collected commit even if its branch moved.
+    git(&work, &["branch", "-f", branch, "HEAD"]);
+    let (refused, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "use the saved edit", "continue_from": failed["job"]["id"]}),
+        )
+        .await;
+    assert!(is_error, "{refused}");
+    assert_eq!(refused["error"]["code"], "session_not_found");
+    let retry = &refused["error"]["next_step"]["arguments"];
+    assert_eq!(retry["base"], commit, "{refused}");
+    assert_eq!(retry["from_job"], failed["job"]["id"]);
+    assert!(retry.get("continue_from").is_none(), "{retry}");
+
+    std::fs::write(
+        &script,
+        format!("#version codex-cli 0.177.4\n#copy saved.txt=seen.txt\n{CODEX_FIXTURE}"),
+    )
+    .unwrap();
+    let (retried, is_error, _) = server.call("secondo_delegate", retry.clone()).await;
+    assert!(!is_error, "{retried}");
+    assert_eq!(retried["result"]["base"], commit);
+    assert_eq!(retried["result"]["changed_files"], json!(["seen.txt"]));
+    let retried_commit = retried["result"]["commit"].as_str().unwrap();
+    assert_eq!(
+        git(&work, &["show", &format!("{retried_commit}:seen.txt")]),
+        "partial edit\n"
+    );
+    server.close().await;
+}
+
+#[tokio::test]
 async fn continuing_a_job_whose_commit_is_gone_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
@@ -5427,10 +6439,130 @@ async fn continuing_a_job_whose_commit_is_gone_says_so() {
         message.contains("no longer in the repository") && !message.contains("base"),
         "{message}"
     );
-    assert!(
-        envelope["error"]["next_step"]["arguments"]["continue_from"].is_null(),
-        "{envelope}"
+    let step = &envelope["error"]["next_step"];
+    assert_eq!(step["tool"], "secondo_job_result", "{envelope}");
+    assert_eq!(step["arguments"], json!({"job_id": first_id}));
+    let (recovered, is_error, _) = server
+        .call(step["tool"].as_str().unwrap(), step["arguments"].clone())
+        .await;
+    assert!(!is_error, "{recovered}");
+    assert_eq!(
+        recovered["result"]["take_uses_saved_patch"], true,
+        "{recovered}"
     );
+
+    let patch = dir
+        .path()
+        .join("state")
+        .join("jobs")
+        .join(&first_id)
+        .join("diff.patch");
+    std::fs::remove_file(patch).unwrap();
+    let (without_patch, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "again", "continue_from": first_id}),
+        )
+        .await;
+    assert!(is_error, "{without_patch}");
+    let step = &without_patch["error"]["next_step"];
+    assert_eq!(step["tool"], "secondo_delegate", "{without_patch}");
+    assert!(
+        step["arguments"]["continue_from"].is_null(),
+        "{without_patch}"
+    );
+    server.close().await;
+}
+
+#[tokio::test]
+async fn continuation_reports_an_expired_commit_after_the_branch_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    let codex = format!("#version codex-cli 0.177.4\n#write notes.txt=first pass\n{CODEX_FIXTURE}");
+    let mut server = Server::start(dir.path(), &claude_script(), &codex, &[]).await;
+    let (first, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "edit the note", "include_uncommitted": false}),
+        )
+        .await;
+    assert!(!is_error, "{first}");
+    let id = first["job"]["id"].as_str().unwrap();
+    let branch = first["result"]["branch"].as_str().unwrap();
+    let base = first["result"]["base"].as_str().unwrap();
+    let commit = first["result"]["commit"].as_str().unwrap();
+    assert_eq!(git(&work, &["rev-parse", branch]).trim(), commit);
+
+    git(&work, &["branch", "-f", branch, base]);
+    git(&work, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&work, &["gc", "-q", "--prune=now"]);
+    assert_eq!(git(&work, &["rev-parse", branch]).trim(), base);
+
+    let (rejected, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "continue the edit", "continue_from": id}),
+        )
+        .await;
+    assert!(is_error, "{rejected}");
+    assert_eq!(rejected["error"]["code"], "invalid_argument", "{rejected}");
+    let message = rejected["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!(
+            "commit {}) is no longer in the repository. Retrieve the saved patch",
+            &commit[..12]
+        )),
+        "{message}"
+    );
+    server.close().await;
+}
+
+#[tokio::test]
+async fn retrying_a_stale_delegate_points_to_the_latest_job_in_the_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    work_repo(dir.path());
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+    let script = dir.path().join("secondo-fake-codex.script");
+    let mut chain = Vec::new();
+    for path in ["first.txt", "second.txt", "third.txt"] {
+        std::fs::write(
+            &script,
+            format!("#version codex-cli 0.177.4\n#write {path}=delegate edit\n{CODEX_FIXTURE}"),
+        )
+        .unwrap();
+        let task = format!("add {path}");
+        let args = match chain.last() {
+            Some(previous) => json!({"task": task, "continue_from": previous}),
+            None => json!({"task": task, "backend": "codex", "include_uncommitted": false}),
+        };
+        let (job, is_error, _) = server.call("secondo_delegate", args).await;
+        assert!(!is_error, "{job}");
+        assert_eq!(job["result"]["changed_files"], json!([path]), "{job}");
+        chain.push(job["job"]["id"].as_str().unwrap().to_owned());
+    }
+
+    let (rejected, is_error, _) = server
+        .call(
+            "secondo_delegate",
+            json!({"task": "add a fourth file", "continue_from": chain[0]}),
+        )
+        .await;
+    assert!(is_error, "{rejected}");
+    let retry = &rejected["error"]["next_step"];
+    assert_eq!(retry["tool"], "secondo_delegate", "{rejected}");
+    assert_eq!(retry["arguments"]["continue_from"], chain[2], "{rejected}");
+
+    std::fs::write(
+        &script,
+        format!("#version codex-cli 0.177.4\n#write fourth.txt=continued edit\n{CODEX_FIXTURE}"),
+    )
+    .unwrap();
+    let (continued, is_error, _) = server
+        .call("secondo_delegate", retry["arguments"].clone())
+        .await;
+    assert!(!is_error, "{continued}");
+    assert_eq!(continued["result"]["continued_from"], chain[2]);
+    assert_eq!(continued["result"]["changed_files"], json!(["fourth.txt"]));
     server.close().await;
 }
 
@@ -5705,7 +6837,14 @@ async fn delegate_text_handoff_survives_worktree_removal() {
     );
     assert!(text.contains(&format!("`{example}`")), "{text}");
     assert!(text.contains(&format!("Branch: `{branch}`")), "{text}");
-    assert!(text.contains(result["diff"].as_str().unwrap()), "{text}");
+    assert!(
+        text.contains(&format!(
+            "Diff since job `{first_id}`: `{}`",
+            result["diff"].as_str().unwrap()
+        )),
+        "{text}"
+    );
+    assert!(text.contains("apply the whole delegate chain"), "{text}");
     let take = result["take"].as_array().unwrap();
     assert_eq!(take.len(), 2, "{result}");
     for command in take {
@@ -5743,12 +6882,72 @@ async fn delegate_text_handoff_survives_worktree_removal() {
     assert!(text.contains("`notes.txt:2`"), "{text}");
     assert!(!text.contains(&target), "{text}");
     assert!(!text.contains("Branch:"), "{text}");
-    assert!(text.contains(result["diff"].as_str().unwrap()), "{text}");
+    assert!(
+        text.contains(&format!("Diff since job `{first_id}`:")),
+        "{text}"
+    );
+    assert!(
+        text.contains("apply this continuation's saved patch"),
+        "{text}"
+    );
     assert!(
         text.contains(result["take_note"].as_str().unwrap()),
         "{text}"
     );
     assert!(text.contains(result["take"][0].as_str().unwrap()), "{text}");
+
+    let patch = dir
+        .path()
+        .join("state/jobs")
+        .join(id.as_str().unwrap())
+        .join("diff.patch");
+    let backup = patch.with_extension("backup");
+    std::fs::rename(&patch, &backup).unwrap();
+    let (missing, _) = server
+        .request(
+            "tools/call",
+            json!({"name": "secondo_job_result", "arguments": {"job_id": id}}),
+        )
+        .await;
+    let missing_envelope = &missing["structuredContent"];
+    let missing_result = &missing_envelope["result"];
+    assert_eq!(missing_envelope["ok"], true, "{missing}");
+    assert!(missing_result["take"].is_null(), "{missing}");
+    assert!(missing_result["take_note"].is_null(), "{missing}");
+    assert!(missing_result["diff"].is_null(), "{missing}");
+    assert!(
+        missing_result.get("take_uses_saved_patch").is_none(),
+        "{missing}"
+    );
+    let text = missing["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("saved patch is unavailable"), "{text}");
+    assert!(
+        text.contains(&format!("branch {branch} no longer exists")),
+        "{text}"
+    );
+    assert!(!text.contains("take the diff instead"), "{text}");
+    assert!(
+        !text.contains("apply this continuation's saved patch"),
+        "{text}"
+    );
+    let (resource, _) = server
+        .request(
+            "resources/read",
+            json!({"uri": format!("secondo://jobs/{}/result", id.as_str().unwrap())}),
+        )
+        .await;
+    let envelope: Value =
+        serde_json::from_str(resource["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope, *missing_envelope);
+
+    std::fs::rename(backup, patch).unwrap();
+    let (restored, _) = server
+        .request(
+            "tools/call",
+            json!({"name": "secondo_job_result", "arguments": {"job_id": id}}),
+        )
+        .await;
+    assert_eq!(restored, pruned);
     server.close().await;
 }
 
@@ -6195,6 +7394,46 @@ async fn a_dismissed_finding_is_not_raised_again_until_undone() {
 }
 
 #[tokio::test]
+async fn backends_reports_selection_unavailable_with_invalid_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = work_repo(dir.path());
+    std::fs::write(dir.path().join("config.toml"), "backends = [\"claude\"]\n").unwrap();
+    let claude_dir = dir.path().join("claude-home").display().to_string();
+    let mut server = Server::start(
+        dir.path(),
+        &claude_script(),
+        &codex_script(),
+        &[("CLAUDE_CONFIG_DIR", &claude_dir)],
+    )
+    .await;
+
+    let (valid, is_error, _) = server.call("secondo_backends", json!({})).await;
+    assert!(!is_error, "{valid}");
+    assert_eq!(
+        valid["selection"]["default"]["backend"], "claude",
+        "{valid}"
+    );
+
+    std::fs::write(work.join(".secondo.toml"), "wait_seconds = [\n").unwrap();
+    let (blocked, is_error, _) = server.call("secondo_backends", json!({})).await;
+    assert!(!is_error, "{blocked}");
+    let backends = blocked["backends"].as_array().unwrap();
+    assert_eq!(backends.len(), 2, "{blocked}");
+    assert!(
+        backends.iter().all(|backend| backend["installed"] == true),
+        "{blocked}"
+    );
+    assert_eq!(blocked["selection"]["strategy"], "unavailable", "{blocked}");
+    assert!(
+        blocked["selection"]["default"]["backend"].is_null(),
+        "{blocked}"
+    );
+    let reason = blocked["selection"]["default"]["reason"].as_str().unwrap();
+    assert!(reason.contains(".secondo.toml"), "{reason}");
+    server.close().await;
+}
+
+#[tokio::test]
 async fn backends_pins_a_project_to_one_provider() {
     let dir = tempfile::tempdir().unwrap();
     let work = work_repo(dir.path());
@@ -6267,6 +7506,75 @@ async fn a_pinned_backend_that_is_missing_is_reported_as_missing() {
     let (envelope, is_error, _) = server.call("secondo_review", json!({})).await;
     assert!(is_error, "{envelope}");
     assert_eq!(envelope["error"]["code"], "backend_missing", "{envelope}");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn backends_explains_generic_client_defaults_and_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let claude_dir = dir.path().join("claude-home").display().to_string();
+    let mut server = Server::start(
+        dir.path(),
+        &claude_script(),
+        &codex_script(),
+        &[("CLAUDE_CONFIG_DIR", &claude_dir)],
+    )
+    .await;
+
+    let (initial, is_error, _) = server.call("secondo_backends", json!({})).await;
+    assert!(!is_error, "{initial}");
+    let default = &initial["selection"]["default"];
+    assert_eq!(default["backend"], "codex", "{default}");
+    let reason = default["reason"].as_str().unwrap();
+    assert!(reason.contains("client provider is unknown"), "{reason:?}");
+    assert!(reason.contains("Codex before Claude Code"), "{reason:?}");
+
+    std::fs::write(
+        dir.path().join("secondo-fake-codex.script"),
+        format!("#version codex-cli 0.177.4\n#signed-out\n{CODEX_FIXTURE}"),
+    )
+    .unwrap();
+    let (fallback, is_error, _) = server.call("secondo_backends", json!({})).await;
+    assert!(!is_error, "{fallback}");
+    let default = &fallback["selection"]["default"];
+    assert_eq!(default["backend"], "claude", "{default}");
+    let reason = default["reason"].as_str().unwrap();
+    assert!(reason.contains("Codex before Claude Code"), "{reason:?}");
+    assert!(reason.contains("codex is signed out"), "{reason:?}");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn generic_client_mode_error_explains_a_working_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), &claude_script(), &codex_script(), &[]).await;
+
+    for mode in ["cross", "fresh"] {
+        for input in [
+            json!({"question": "Read the note", "mode": mode}),
+            json!({"question": "Read the note", "mode": mode, "backend": "claude"}),
+        ] {
+            let (result, is_error, _) = server.call("secondo_ask", input).await;
+            assert!(is_error, "{result}");
+            assert_eq!(result["error"]["code"], "invalid_argument", "{result}");
+            let message = result["error"]["message"].as_str().unwrap();
+            assert!(message.contains("Omit `mode`."), "{message}");
+            assert!(
+                message.contains("name a provider with `backend`"),
+                "{message}"
+            );
+        }
+    }
+
+    let (retried, is_error, _) = server
+        .call(
+            "secondo_ask",
+            json!({"question": "Read the note", "backend": "claude"}),
+        )
+        .await;
+    assert!(!is_error, "{retried}");
+    assert_eq!(retried["job"]["state"], "completed", "{retried}");
+    assert_eq!(retried["job"]["backend"], "claude", "{retried}");
     server.close().await;
 }
 
