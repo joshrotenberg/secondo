@@ -548,7 +548,8 @@ pub(crate) fn working_tree_state(cwd: &Path) -> Option<TreeState> {
 ///   could not be told from another after conversion;
 /// - a changed path that is not a regular file, unless it is missing and
 ///   the status says deleted;
-/// - a changed file that could not be read to its end.
+/// - a changed file that could not be read to its end;
+/// - a conversion between the files and what git stages ([`may_convert`]).
 fn tree_state(top: PathBuf, status: Vec<u8>) -> Option<TreeState> {
     let top_text = top.to_str()?.to_string();
     let paths = status_paths(&status);
@@ -574,6 +575,9 @@ fn tree_state(top: PathBuf, status: Vec<u8>) -> Option<TreeState> {
         if !usual {
             return None;
         }
+    }
+    if may_convert(&top, &paths) {
+        return None;
     }
 
     let v2 = fingerprint_git(
@@ -633,6 +637,73 @@ fn tree_state(top: PathBuf, status: Vec<u8>) -> Option<TreeState> {
         kinds,
         target,
     })
+}
+
+/// Whether git may stage something other than the bytes of the files at
+/// `paths`, or that cannot be told: `core.autocrlf` is anything but
+/// `false`, or a path has an end-of-line, filter, ident or encoding
+/// attribute. The target is made from the bytes of the files, so with a
+/// conversion the same bytes and status can stand for another diff: a
+/// change of `core.autocrlf` alone changes what a review is shown (#592).
+fn may_convert(top: &Path, paths: &[StatusPath<'_>]) -> bool {
+    /// The most path bytes given to one `git check-attr`, to stay under
+    /// the command-line limit.
+    const PATH_BYTES_PER_CALL: usize = 8_000;
+    let autocrlf = fingerprint_git(
+        top,
+        &["config", "--default", "false", "--get", "core.autocrlf"],
+    );
+    if autocrlf.is_none_or(|value| value.trim_ascii() != b"false") {
+        return true;
+    }
+    // Valid UTF-8, as `tree_state` has checked; a path that is not counts
+    // as converted.
+    let Ok(names) = paths
+        .iter()
+        .map(|(_, path, _)| std::str::from_utf8(path))
+        .collect::<Result<Vec<&str>, _>>()
+    else {
+        return true;
+    };
+    let mut at = 0;
+    while at < names.len() {
+        let mut args = vec![
+            "check-attr",
+            "-z",
+            "text",
+            "crlf",
+            "eol",
+            "filter",
+            "ident",
+            "working-tree-encoding",
+            "--",
+        ];
+        let mut bytes = 0;
+        while at < names.len() && (bytes == 0 || bytes + names[at].len() < PATH_BYTES_PER_CALL) {
+            bytes += names[at].len() + 1;
+            args.push(names[at]);
+            at += 1;
+        }
+        let Some(out) = fingerprint_git(top, &args) else {
+            return true;
+        };
+        // `<path> NUL <attribute> NUL <value> NUL`, once for each pair.
+        let fields: Vec<&[u8]> = out.split(|b| *b == 0).collect();
+        let answers = fields.len().saturating_sub(1) / 3;
+        if fields.len() % 3 != 1 || answers != (args.len() - 9) * 6 {
+            return true;
+        }
+        for answer in fields.chunks(3).filter(|answer| answer.len() == 3) {
+            // `-text` says no conversion; anything else that is set, or
+            // set to a value, may be one.
+            let plain = answer[2] == b"unspecified"
+                || (answer[2] == b"unset" && matches!(answer[1], b"text" | b"crlf"));
+            if !plain {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl TreeState {
@@ -1457,6 +1528,60 @@ mod tests {
             assert!(working_tree_state(&odd).is_some());
         }
         assert!(tree_state(work.clone(), b"?? caf\xe9.txt\0".to_vec()).is_none());
+    }
+
+    /// With a conversion between the files and what git stages, the same
+    /// bytes and status can stand for another diff, so such a tree names
+    /// no target: a review recorded under `core.autocrlf` one way is not
+    /// a review of the tree under the other (#592).
+    #[test]
+    fn a_tree_git_may_convert_names_no_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        test_git(&work, &["init", "-q", "-b", "main"]);
+        test_git(&work, &["config", "core.autocrlf", "true"]);
+        std::fs::write(work.join("notes.txt"), "one\r\n").unwrap();
+        std::fs::write(work.join("image.png"), "png 1\n").unwrap();
+        test_git(&work, &["add", "-A"]);
+        test_git(&work, &["commit", "-q", "-m", "first"]);
+        std::fs::write(work.join("notes.txt"), "one\r\ntwo\r\n").unwrap();
+        let target = || working_tree_state(&work).map(|state| state.target);
+
+        // The same files and the same status under either setting, and
+        // another diff: with `true`, no target at all.
+        assert_eq!(target(), None, "core.autocrlf = true");
+        test_git(&work, &["config", "core.autocrlf", "input"]);
+        assert_eq!(target(), None, "core.autocrlf = input");
+        test_git(&work, &["config", "core.autocrlf", "false"]);
+        let plain = target().expect("no conversion");
+        test_git(&work, &["config", "core.autocrlf", "true"]);
+        assert_eq!(target(), None, "core.autocrlf = true again");
+        test_git(&work, &["config", "core.autocrlf", "false"]);
+        assert_eq!(target(), Some(plain.clone()));
+
+        // An attribute on a changed path that converts it.
+        let attributes = work.join(".git/info/attributes");
+        std::fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+        for line in [
+            "*.txt text",
+            "*.txt text=auto",
+            "*.txt eol=crlf",
+            "*.txt filter=lfs",
+            "*.txt ident",
+            "*.txt working-tree-encoding=UTF-16",
+        ] {
+            std::fs::write(&attributes, format!("{line}\n")).unwrap();
+            assert_eq!(target(), None, "{line}");
+        }
+        // One on another path does not, and `-text` is no conversion.
+        std::fs::write(&attributes, "*.md text\n*.txt -text\n").unwrap();
+        assert_eq!(target(), Some(plain.clone()));
+        // Of several changed paths, one is enough.
+        std::fs::write(work.join("image.png"), "png 2\n").unwrap();
+        assert!(target().is_some());
+        std::fs::write(&attributes, "*.png filter=lfs\n").unwrap();
+        assert_eq!(target(), None, "one path of two");
     }
 
     /// A link is hashed by its target and never followed, and nothing but

@@ -123,6 +123,11 @@ skipped:
   path that is a symbolic link or anything but a regular file, a file that
   cannot be read, an unstaged case-only rename, or a path that is not
   valid UTF-8;
+- nor is one that git may convert when it stages it: `core.autocrlf` set
+  to anything but `false` (the default of Git for Windows is `true`), or a
+  changed path with a `text`, `eol`, `filter`, `ident` or
+  `working-tree-encoding` attribute. The same files can then stand for
+  another diff;
 - an edit made while the review ran, or after it, is another tree, and so
   is the same tree after HEAD moved, a file mode changed or the index
   changed;
