@@ -1,0 +1,93 @@
+{
+ "ok": true,
+ "job": {
+  "id": "j-44ef32fa",
+  "kind": "review",
+  "state": "completed",
+  "backend": "codex",
+  "workspace": "/work/repo",
+  "resolved": {
+   "sandbox": "read_only",
+   "cli_version": "0.180.0"
+  },
+  "created_at": "2026-12-29T23:30:46Z",
+  "duration_ms": 36178
+ },
+ "result": {
+  "verdict": "block",
+  "summary": "The change introduces four regressions, including lost counter updates under concurrency, incorrect pagination, broken missing-file handling, and unreliable file cleanup.",
+  "findings": [
+   {
+    "severity": "critical",
+    "confidence": 1,
+    "verified": true,
+    "title": "Concurrent increments can silently lose counter updates",
+    "file": "store.py",
+    "line_start": 39,
+    "line_end": 41,
+    "body": "Removing `_lock` makes the read-modify-write sequence unsafe. Two threads can read the same current value and overwrite each other's increments, permanently losing counts. The returned value can also reflect another thread's update.",
+    "recommendation": "Restore `with _lock:` around the entire read, update, and return sequence.",
+    "id": "f-1",
+    "fingerprint": "275b47b8f360d4d2"
+   },
+   {
+    "severity": "high",
+    "confidence": 1,
+    "verified": true,
+    "title": "Pagination skips the first page",
+    "file": "store.py",
+    "line_start": 11,
+    "line_end": 11,
+    "body": "The documented API uses 1-based page numbers, but the new offset treats them as zero-based. Requesting page 1 with a page size of 10 starts at index 10, making the first 10 items inaccessible through valid page numbers.",
+    "recommendation": "Restore `start = (page_number - 1) * page_size`.",
+    "id": "f-2",
+    "fingerprint": "5c566dc919ff2013"
+   },
+   {
+    "severity": "high",
+    "confidence": 1,
+    "verified": true,
+    "title": "Loading a missing store now raises FileNotFoundError",
+    "file": "store.py",
+    "line_start": 25,
+    "line_end": 26,
+    "body": "Removing the exception handler causes `load()` to raise when the store file does not exist, violating its documented empty-store behavior and breaking first-time initialization.",
+    "recommendation": "Restore the `FileNotFoundError` handler that returns an empty dictionary.",
+    "id": "f-3",
+    "fingerprint": "a475305f4ee636ba"
+   },
+   {
+    "severity": "low",
+    "confidence": 1,
+    "verified": true,
+    "title": "Loading no longer guarantees file closure",
+    "file": "store.py",
+    "line_start": 25,
+    "line_end": 26,
+    "body": "The file is opened without a context manager or explicit close. Cleanup now depends on object finalization, which can be delayed, particularly when a JSON parsing exception retains the traceback.",
+    "recommendation": "Restore `with open(path) as f:` around `json.load(f)` to guarantee closure on success and failure.",
+    "id": "f-4",
+    "fingerprint": "19640feec9dfdb1e"
+   }
+  ],
+  "coverage_gaps": [],
+  "target": "uncommitted changes, including untracked files",
+  "snapshot": "a4d97aabe9c2ccbeb499c9ea44a6d2420099e471",
+  "coverage": {
+   "files_reviewed": [
+    "store.py"
+   ],
+   "files_skipped": [],
+   "truncated": false,
+   "diff_bytes": 1151
+  }
+ },
+ "usage": {
+  "input_tokens": 36515,
+  "output_tokens": 586,
+  "cached_input_tokens": 23872
+ },
+ "warnings": [
+  "Codex reported an error and then completed its turn: Reconnecting... 2/5 (stream disconnected before completion: Attack attempt detected); Reconnecting... 3/5 (stream disconnected before completion: Attack attempt detected); Reconnecting... 4/5 (stream disconnected before completion: Attack attempt detected); Reconnecting... 5/5 (stream disconnected before completion: Attack attempt detected)"
+ ]
+}
