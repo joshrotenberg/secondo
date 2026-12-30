@@ -1,0 +1,78 @@
+{
+ "ok": true,
+ "job": {
+  "id": "j-d508b0d3",
+  "kind": "review",
+  "state": "completed",
+  "backend": "claude",
+  "workspace": "/work/repo",
+  "resolved": {
+   "model": "claude-fable-5-2",
+   "sandbox": "read_only"
+  },
+  "created_at": "2026-12-29T22:51:55Z",
+  "duration_ms": 11042
+ },
+ "result": {
+  "verdict": "block",
+  "summary": "The change introduces three regressions in store.py: paging is off by one page, load() crashes on a missing file and leaks the file handle, and increment() is no longer thread-safe. Each contradicts the function's own docstring. Nothing was run; findings are from reading the code and diff.",
+  "findings": [
+   {
+    "severity": "critical",
+    "confidence": 0.97,
+    "verified": true,
+    "title": "page() is off by one page: page 1 skips the first page_size items",
+    "file": "store.py",
+    "line_start": 11,
+    "line_end": 11,
+    "body": "The docstring says `page_number` is 1-based, but the start index changed from `(page_number - 1) * page_size` to `page_number * page_size`. `page(items, 1, 10)` now returns items[10:20] instead of items[0:10]. The first page of data is unreachable with any valid page number, and the last page comes back empty. This breaks every caller of the paging path.",
+    "recommendation": "Restore `start = (page_number - 1) * page_size`.",
+    "id": "f-1",
+    "fingerprint": "16c134dee4c63cf4"
+   },
+   {
+    "severity": "high",
+    "confidence": 0.95,
+    "verified": true,
+    "title": "load() raises on a missing file and leaks the file handle",
+    "file": "store.py",
+    "line_start": 25,
+    "line_end": 26,
+    "body": "The docstring says \"A missing file is an empty store\", but the `try/except FileNotFoundError: return {}` was removed. `load()` now raises FileNotFoundError on first run, before any save has created the file. The `with` block was also dropped, so the handle from `open(path)` is never closed explicitly; it leaks until garbage collection, including when `json.load` raises on malformed content.",
+    "recommendation": "Restore `try: with open(path) as f: data = json.load(f)` and `except FileNotFoundError: return {}`.",
+    "id": "f-2",
+    "fingerprint": "67adaadec2abecbe"
+   },
+   {
+    "severity": "high",
+    "confidence": 0.9,
+    "verified": true,
+    "title": "increment() no longer holds the lock: lost updates under concurrency",
+    "file": "store.py",
+    "line_start": 39,
+    "line_end": 41,
+    "body": "The docstring says \"Safe to call from threads\", but `with _lock:` was removed. The read (`_counts.get`), add and write are now separate unsynchronised steps, so two threads can read the same `current` and one increment is silently lost. The returned value can also reflect another thread's write. `snapshot()` still takes `_lock`, which no longer coordinates with any writer.",
+    "recommendation": "Restore the `with _lock:` block around the read-modify-write and the return.",
+    "id": "f-3",
+    "fingerprint": "79d497220c542f41"
+   }
+  ],
+  "coverage_gaps": [],
+  "target": "uncommitted changes, including untracked files",
+  "snapshot": "6c7e06fa2e9b936871b0a28c9b44aa6591470ddc",
+  "coverage": {
+   "files_reviewed": [
+    "store.py"
+   ],
+   "files_skipped": [],
+   "truncated": false,
+   "diff_bytes": 1151
+  }
+ },
+ "usage": {
+  "input_tokens": 18031,
+  "output_tokens": 1074,
+  "cached_input_tokens": 8327,
+  "cost_usd": 0.1998574
+ }
+}
