@@ -846,7 +846,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--model", help="passed to secondo_review as given")
     parser.add_argument("--effort", help="passed to secondo_review as given")
     parser.add_argument("--timeout-seconds", type=int, default=DEFAULT_TIMEOUT_SECONDS)
-    parser.add_argument("--variant", help="results go to RUNDIR/<single>@<variant>/")
+    parser.add_argument("--variant", help="results go to RUNDIR/<single>@<variant>/; names a different binary or context")
     parser.add_argument("--context-file", type=Path, help="text passed as the `context` argument")
     parser.add_argument("--force", action="store_true", help="run cases that already succeeded")
     parser.add_argument(
@@ -866,8 +866,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.timeout_seconds <= 0:
         parser.error("--timeout-seconds must be positive")
-    if bool(args.variant) != bool(args.context_file):
-        parser.error("--variant and --context-file go together")
+    if args.context_file and not args.variant:
+        parser.error("--context-file needs --variant")
     try:
         run_key(args.single, args.variant)
     except ValueError as err:
