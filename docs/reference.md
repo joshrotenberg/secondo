@@ -208,6 +208,41 @@ its model, so for Codex `job.resolved.model` is only the model you passed or
 configured in secondo (`[review.codex] model`, say). Codex's native reviewer
 reports no token counts; its `usage` is zero.
 
+## Errors
+
+A failed job call returns `ok: false` and an `error` with a `code`, a
+`message` and a `retryable` flag. Use the returned flag to decide whether the
+same call may succeed on retry. The table gives the default by code. For
+example, `backend_failed` can be retryable if the backend's output stopped
+after it began answering.
+
+`error.next_step`, when present, gives the next tool and its `arguments` or a
+shell `command` to run. It can suggest changing arguments or using a
+different tool even when `retryable` is false. A job that's still running
+returns a top-level `next_step` with a `secondo_job_result` call to collect it.
+
+| Code | Meaning | Retryable by default | What to do |
+|---|---|---|---|
+| `backend_missing` | Secondo cannot find the selected CLI. | No | Run `secondo doctor` to check `PATH` and the backend override. Install the CLI or select an installed backend. |
+| `backend_signed_out` | The selected CLI needs to sign in. | No | Sign in to that CLI or choose a signed-in backend. |
+| `backend_failed` | The CLI failed or ended without a complete result. | No | Read the message and inspect the job log if a job ID was returned. Check the returned `retryable` flag. |
+| `workspace_unresolved` | Secondo cannot resolve the requested workspace. | No | Pass the absolute path of an existing directory accessible to `secondo serve`. |
+| `not_a_repository` | The requested operation needs a Git repository. | No | Pass a workspace inside the repository you want to use. |
+| `nothing_to_review` | The selected target contains no changes to review. | No | Check which changes are staged and select the appropriate review target. |
+| `worktree_failed` | Git could not create the job's temporary worktree. | No | Read the Git error in the message. Check the ref or path it names before retrying. |
+| `session_not_found` | The requested session or job has no resumable backend session. | No | Check the ID, workspace and backend, or start a new call without `continue_from`. |
+| `job_timeout` | The job hit its hard time limit or its inactivity limit. | Yes | Check the log and the applicable `timeout_seconds` or `idle_timeout_seconds`. |
+| `job_cancelled` | The job was cancelled. | No | Start a new job if you still want the operation to run. |
+| `concurrency_limit` | All job slots are busy. | Yes | Use `secondo_job_status` to see current jobs, or pass `wait_for_slot_seconds` on the next call. |
+| `job_not_found` | The server cannot find the supplied job ID. | No | Verify the ID with `secondo_job_status` and check that the instance uses the same state directory. |
+| `job_not_owned` | A running job belongs to another session's secondo server. | No | Cancel it from the session that started it. |
+| `recursion_refused` | The call is disallowed inside another Secondo job. | No | Run the call from the host session. |
+| `invalid_argument` | An argument or combination of arguments is invalid. | No | Correct the input named in the error message. |
+| `setup_error` | A setup problem prevents the operation from running. | No | Run `secondo doctor` or `secondo_backends` and address the reported problem. |
+| `internal` | A Secondo operation such as reading a file, updating state or spawning a process failed. | Yes | Check the message. If the error persists, gather a feedback report. |
+
+For setup and common job symptoms, see [Troubleshooting](troubleshooting.md).
+
 ## Reviews
 
 `[review] trigger` (`manual`, `auto` or `both`), `auto_min_lines` and

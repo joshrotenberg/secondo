@@ -1,8 +1,11 @@
 //! Checks that the test suite keeps up with the surface: every error code
-//! and every MCP tool has a test, and every test named in docs/testing.md
-//! exists.
+//! is documented and has a test, every MCP tool has a test, and every test
+//! named in docs/testing.md exists.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use secondo_core::ErrorCode;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -62,8 +65,7 @@ fn snake(name: &str) -> String {
     out
 }
 
-#[test]
-fn every_error_code_has_a_test() {
+fn error_variants() -> Vec<String> {
     let envelope =
         std::fs::read_to_string(root().join("crates/secondo-core/src/envelope.rs")).unwrap();
     let body = envelope
@@ -73,11 +75,11 @@ fn every_error_code_has_a_test() {
         .split('}')
         .next()
         .unwrap();
-    let variants: Vec<&str> = body
+    let variants: Vec<String> = body
         .lines()
         .map(|l| l.split("//").next().unwrap().trim())
         .filter(|l| l.ends_with(','))
-        .map(|l| l.trim_end_matches(','))
+        .map(|l| l.trim_end_matches(',').to_owned())
         .collect();
     assert!(
         variants
@@ -86,10 +88,15 @@ fn every_error_code_has_a_test() {
         "{variants:?}"
     );
     assert!(variants.len() >= 17, "{variants:?}");
+    variants
+}
+
+#[test]
+fn every_error_code_has_a_test() {
     let sources = all_sources();
     let mut missing = Vec::new();
-    for v in &variants {
-        let code = snake(v);
+    for v in error_variants() {
+        let code = snake(&v);
         let quoted = format!("\"{code}\"");
         let path = format!("ErrorCode::{v}");
         // An assertion that names the code, in an integration test (as
@@ -108,6 +115,40 @@ fn every_error_code_has_a_test() {
         }
     }
     assert!(missing.is_empty(), "error codes with no test: {missing:?}");
+}
+
+#[test]
+fn the_error_reference_matches_error_codes_and_retry_defaults() {
+    let expected: BTreeMap<_, _> = error_variants()
+        .into_iter()
+        .map(|variant| {
+            let name = snake(&variant);
+            let code: ErrorCode = serde_json::from_value(serde_json::json!(name)).unwrap();
+            (name, code.retryable())
+        })
+        .collect();
+
+    let doc = std::fs::read_to_string(root().join("docs/reference.md")).unwrap();
+    let mut errors = doc.lines().skip_while(|line| *line != "## Errors");
+    assert_eq!(errors.next(), Some("## Errors"), "missing Errors section");
+    let mut documented = BTreeMap::new();
+    for row in errors.take_while(|line| !line.starts_with("## ")) {
+        if !row.starts_with("| `") {
+            continue;
+        }
+        let mut cells = row.split('|').skip(1).map(str::trim);
+        let code = cells.next().unwrap().trim_matches('`');
+        let retryable = match cells.nth(1) {
+            Some("Yes") => true,
+            Some("No") => false,
+            _ => panic!("invalid retry default in {row}"),
+        };
+        assert!(
+            documented.insert(code.to_owned(), retryable).is_none(),
+            "duplicate {code}"
+        );
+    }
+    assert_eq!(documented, expected);
 }
 
 #[test]
