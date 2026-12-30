@@ -4,8 +4,9 @@ A benchmark of real shipped bugs for agent code review. It measures what
 `secondo_review` catches, what it reports that matches nothing, and what a
 review costs, per reviewer setup.
 
-Status: first version. The first baseline is in
-`results/2026-12-30-martian-20/`.
+Status: first version. Results so far are in `results/`:
+`2026-12-30-martian-50/` has the current prompt on all 50 Martian cases,
+the tuning runs and the held-out check.
 
 Nothing here runs in CI and nothing here is called by the secondo binary.
 Every run calls real models through the `claude` and `codex` CLIs and spends
@@ -80,8 +81,36 @@ golden list does not have.
 | `prepare.py` | builds the two-commit repository for a case |
 | `mcp_client.py`, `run.py` | drive `secondo serve` and store results |
 | `judge.py`, `score.py` | match findings to golden comments and compute scores |
+| `verify.py` | second pass: another backend scores each finding through `secondo_ask` |
+| `mine_history.py` | rebuilds `cases/secondo.jsonl` from the fix history |
 | `tests/` | unit tests for the parts that call no model (`python3 -m unittest discover bench/tests`) |
 | `results/` | committed summaries of runs |
 | `runs/` | raw run output, not committed |
 
 Python 3.10 or later, standard library only.
+
+## Running it
+
+The runner uses the `claude` and `codex` CLIs as they are signed in on the
+machine. With `codex` signed in to a ChatGPT plan the Codex runs use the
+plan. With an API key they bill per token.
+
+```bash
+cargo build --release
+python3 bench/run.py --cases bench/cases/martian.jsonl --single claude \
+    --out bench/runs/local --jobs 3 --max-usd 20 --secondo target/release/secondo
+python3 bench/run.py --cases bench/cases/martian.jsonl --single codex \
+    --out bench/runs/local --jobs 3 --secondo target/release/secondo
+python3 bench/score.py --cases bench/cases/martian.jsonl --run bench/runs/local
+```
+
+- `--ids-file` or `--id` limits a run to some cases. A run can be stopped
+  and started again: cases that finished are skipped.
+- `--max-usd` stops a Claude run at a cost. Codex reports no cost, so
+  `--max-input-tokens` is its limit.
+- The gpt judge needs `OPENAI_API_KEY`. `--judges claude --rule claude`
+  scores with the `claude` CLI alone.
+- `--variant NAME` stores a run as `<single>@NAME`, for a different binary
+  or, with `--context-file`, for extra text passed as `context`.
+- The first run clones the five upstream repositories into
+  `bench/runs/cache` (about 1 GB) and prepares each case (40 to 280 MB).
