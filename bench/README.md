@@ -4,7 +4,8 @@ A benchmark of real shipped bugs for agent code review. It measures what
 `secondo_review` catches, what it reports that matches nothing, and what a
 review costs, per reviewer setup.
 
-Status: first version. The numbers it produces are in `results/`.
+Status: first version. The first baseline is in
+`results/2026-12-30-martian-20/`.
 
 Nothing here runs in CI and nothing here is called by the secondo binary.
 Every run calls real models through the `claude` and `codex` CLIs and spends
