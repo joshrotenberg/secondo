@@ -712,14 +712,15 @@ impl Supervisor {
     }
 
     /// Whether a job's recorded backend process still runs: the same PID
-    /// with the same start time. Where neither can be checked (Windows),
-    /// the orphan sweep's stop is trusted.
+    /// with the same start time. A backend that exited and was not reaped
+    /// yet keeps both, so `running` is asked, not `alive` (#610). Where
+    /// neither can be checked (Windows), the orphan sweep's stop is trusted.
     fn backend_running(&self, id: &str) -> bool {
         let Ok(Some((pid, started))) = self.db.pid_identity(id) else {
             return false;
         };
         cfg!(unix)
-            && crate::alive(pid)
+            && crate::running(pid)
             && started.is_none_or(|s| crate::start_time(pid).as_deref() == Some(s.as_str()))
     }
 
@@ -1642,6 +1643,8 @@ fn sweep_orphans_with(db: &Db, now: i64, stop: impl Fn(u32)) {
         return;
     };
     for o in orphans {
+        // `alive`, not `running`: a backend that exited and was not reaped
+        // may have left processes in its group, which are stopped too.
         if let (Some(pid), Some(started)) = (o.pid, o.pid_started.as_deref())
             && crate::alive(pid)
             && crate::start_time(pid).as_deref() == Some(started)
@@ -2048,6 +2051,93 @@ mod sweep_tests {
         let stopped = sweep(&db, now, &mut child);
         assert_eq!(stopped, [pid]);
         assert_eq!(db.get("j-1").unwrap().unwrap().info.state, JobState::Failed);
+    }
+
+    /// A supervisor with the job `j-1` of a server that went away, failed
+    /// by the sweep, the job's worktree directory and its claim. The job's
+    /// recorded backend is `backend`, with its start time.
+    fn failed_job_with_backend(dir: &Path, backend: u32) -> (Arc<Supervisor>, PathBuf) {
+        let sup = Supervisor::open(SupervisorConfig::new(dir.join("state"))).unwrap();
+        let info = JobInfo {
+            id: "j-1".to_string(),
+            kind: "delegate".to_string(),
+            state: JobState::Running,
+            backend: "claude".to_string(),
+            workspace: dir.display().to_string(),
+            resolved: Resolved::default(),
+            session: None,
+            host_session: None,
+            created_at: rfc3339_now(),
+            duration_ms: None,
+        };
+        // A second ago, so the job finished before any cleanup grace.
+        let now = now_ms() - 1_000;
+        assert!(
+            sup.db
+                .insert_job_within_limit(&info, "s-gone", 9, now)
+                .unwrap()
+        );
+        let started = crate::start_time(backend);
+        assert!(started.is_some(), "the backend's start time");
+        sup.db.set_pid("j-1", backend, started.as_deref()).unwrap();
+        // The sweep only records what it would stop.
+        sweep_orphans_with(&sup.db, now, |_| {});
+        assert_eq!(
+            sup.db.get("j-1").unwrap().unwrap().info.state,
+            JobState::Failed
+        );
+        let worktree = sup.worktree_dir("j-1");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(claim_file(&worktree), "j-1").unwrap();
+        (sup, worktree)
+    }
+
+    /// #610: a failed job's backend that exited but was not reaped yet (its
+    /// server was killed, and init reaps on a timer) cannot write to the
+    /// worktree. It does not hold the claim, and cleanup removes the
+    /// worktree.
+    #[test]
+    fn a_zombie_backend_does_not_hold_its_jobs_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut backend = std::process::Command::new("true").spawn().unwrap();
+        for _ in 0..100 {
+            if !crate::running(backend.id()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(crate::alive(backend.id()), "not reaped yet");
+        assert!(!crate::running(backend.id()), "the backend did not exit");
+        let (sup, worktree) = failed_job_with_backend(dir.path(), backend.id());
+        let running = sup.backend_running("j-1");
+        let claimed = sup.worktree_claimed(&worktree);
+        let report = sup.cleanup_with(None, Duration::ZERO);
+        backend.wait().unwrap();
+        assert!(!running, "a zombie backend counted as running");
+        assert!(!claimed, "a zombie backend held the claim");
+        assert_eq!(report.worktrees_removed, 1);
+        assert!(!worktree.exists(), "cleanup left the worktree");
+    }
+
+    /// #344: a failed job's backend that is still stopping may write to the
+    /// worktree. It holds the claim, and cleanup leaves the worktree.
+    #[test]
+    fn a_live_backend_holds_its_failed_jobs_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut backend = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let (sup, worktree) = failed_job_with_backend(dir.path(), backend.id());
+        let running = sup.backend_running("j-1");
+        let claimed = sup.worktree_claimed(&worktree);
+        let report = sup.cleanup_with(None, Duration::ZERO);
+        backend.kill().unwrap();
+        backend.wait().unwrap();
+        assert!(running, "a live backend did not count as running");
+        assert!(claimed, "a live backend did not hold the claim");
+        assert_eq!(report.worktrees_removed, 0);
+        assert!(worktree.exists(), "cleanup removed the worktree");
     }
 }
 
