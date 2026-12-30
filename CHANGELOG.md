@@ -2,6 +2,30 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.0] - 2026-12-30
+
+### Bug Fixes
+
+- **mcp:** Report a Codex error event as a warning when the turn completes ([#600](https://github.com/joshrotenberg/secondo/pull/600))
+- **review:** Flag malformed findings in stored results ([#581](https://github.com/joshrotenberg/secondo/pull/581))
+- **review:** Read backend_verdict only on a normalized approval ([#582](https://github.com/joshrotenberg/secondo/pull/582))
+- **mcp:** Do not count a zombie backend as running in startup cleanup ([#611](https://github.com/joshrotenberg/secondo/pull/611))
+- **config:** Say when a tool's backend is ignored because backends does not allow it ([#580](https://github.com/joshrotenberg/secondo/pull/580))
+- **mcp:** Keep the job of a live server whose heartbeat is stale ([#599](https://github.com/joshrotenberg/secondo/pull/599))
+- **config:** Refuse to set allow_extra_args and allow_full_access through secondo_config ([#601](https://github.com/joshrotenberg/secondo/pull/601))
+- **mcp:** Refuse a continue_from session ID that could be read as a flag ([#603](https://github.com/joshrotenberg/secondo/pull/603))
+- **delegate:** Keep the worktree when collection fails ([#608](https://github.com/joshrotenberg/secondo/pull/608))
+
+### Features
+
+- **hooks:** Say at session start when the plugin files do not match the secondo binary ([#578](https://github.com/joshrotenberg/secondo/pull/578))
+
+### Performance
+
+- **review:** Avoid repeat stop requests for edits to a skipped binary ([#503](https://github.com/joshrotenberg/secondo/pull/503))
+
+
+
 ## [0.4.2] - 2026-12-21
 
 ### Features
