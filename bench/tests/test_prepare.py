@@ -86,9 +86,10 @@ class PrepareTest(unittest.TestCase):
         out = prepare.prepare(self.case, self.dest, self.cache)
         self.assertEqual(out, self.dest)
 
-        log = git(self.dest, "log", "--all", "--format=%s|%an|%ae|%cn|%ce|%aI|%cI").splitlines()
+        # Git versions differ in how they spell UTC in ISO 8601 output.
+        log = git(self.dest, "log", "--all", "--format=%s|%an|%ae|%cn|%ce|%at|%ct").splitlines()
         ident = "secondo bench|bench@example.invalid"
-        date = "2000-01-01T00:00:00+00:00"
+        date = "946684800"  # 2000-01-01 00:00:00 UTC
         self.assertEqual(
             log,
             [f"change|{ident}|{ident}|{date}|{date}", f"base|{ident}|{ident}|{date}|{date}"],
