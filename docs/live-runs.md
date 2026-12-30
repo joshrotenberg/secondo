@@ -33,10 +33,8 @@ all three edits.
 | 2026-12-19 | Linux 6.12 x86_64 (Fly Sprite) | main ae11ea8 | 2.1.319, haiku | not run | Claude pass | Claude 13.1, 2.1, 6.4, 20.2 s |
 | 2026-12-19 | Linux 6.12 x86_64 (Fly Sprite) | main 53bc19d | not run | 0.163.0, CLI default model | Codex fail (environment) | Codex's sandbox cannot start on a Sprite: every command fails with `bwrap: Unexpected capabilities but not setuid`, read-only included. Secondo returned the CLI's answer as given. |
 
-Codex on Linux needs a host where bubblewrap runs unprivileged, such as a
-normal VM or a Linux desktop. Claude Code's Bash sandbox also uses
-bubblewrap on Linux, so delegate's write limits cannot be checked on a
-Sprite either.
+See [Linux sandbox troubleshooting](troubleshooting.md#the-backend-sandbox-cannot-start-on-linux)
+for this environment failure.
 
 ## Codex hooks
 
@@ -58,8 +56,6 @@ was put back after the run.
   `{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"..."}}`,
   the shape secondo prints. The model quoted the text back, so Codex adds
   `additionalContext` to the turn.
-- Codex approves a plugin's hooks against a hash of the whole plugin
-  directory. Any change under `crates/secondo/plugins/codex/`, a skill edit included,
-  turns the hooks off until they are approved again; `codex exec` then
-  prints only `hook: <Event> Failed` (#199).
+- A plugin change invalidated hook trust (#199). See
+  [Codex hook troubleshooting](troubleshooting.md#codex-hooks-stop-firing-after-a-plugin-update).
 - Codex clamps a SessionEnd hook to 3 seconds; the plugin asks for 3 (#200).

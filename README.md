@@ -206,6 +206,7 @@ environment variables are in [docs/configuration.md](docs/configuration.md).
 - [Delegate](docs/delegate.md)
 - [Hooks](docs/hooks.md)
 - [Configuration](docs/configuration.md)
+- [Troubleshooting](docs/troubleshooting.md)
 - [Releases](https://github.com/joshrotenberg/secondo/releases)
 - [Architecture decision records](docs/adr/)
 

@@ -6,6 +6,7 @@ User reference:
 - [delegate.md](delegate.md): `secondo_delegate` (experimental)
 - [hooks.md](hooks.md): session, inbox and stop review hooks
 - [configuration.md](configuration.md): config files, precedence, environment variables
+- [troubleshooting.md](troubleshooting.md): common setup and job problems
 
 For people working on secondo:
 
